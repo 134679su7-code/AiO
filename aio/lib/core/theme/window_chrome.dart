@@ -45,6 +45,24 @@ class WindowChrome {
     } catch (_) {}
   }
 
+  static Future<bool> launchWindowsUpdater({
+    required String scriptPath,
+    required String jobFile,
+    required String workDir,
+  }) async {
+    if (!Platform.isWindows) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>('launchUpdater', {
+        'scriptPath': scriptPath,
+        'jobFile': jobFile,
+        'workDir': workDir,
+      });
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Future<void> sync({
     required bool isDark,
     required Color bg,

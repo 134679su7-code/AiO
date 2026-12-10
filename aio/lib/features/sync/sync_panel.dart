@@ -870,24 +870,24 @@ class SyncPanel extends StatelessWidget {
                       : scheme.onSurfaceVariant,
                 ),
               ),
-              if (!dev.isSelf) ...[
-                const SizedBox(width: 4),
-                IconButton(
-                  tooltip: '注销设备',
-                  visualDensity: VisualDensity.compact,
-                  constraints: const BoxConstraints(
-                    minWidth: 28,
-                    minHeight: 28,
-                  ),
-                  padding: EdgeInsets.zero,
-                  icon: Icon(
-                    Icons.close_rounded,
-                    size: 16,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                  onPressed: () => _confirmRemoveDevice(context, dev),
+              const SizedBox(width: 4),
+              IconButton(
+                tooltip: dev.isSelf ? '断开 / 注销本机' : '注销设备',
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints(
+                  minWidth: 28,
+                  minHeight: 28,
                 ),
-              ],
+                padding: EdgeInsets.zero,
+                icon: Icon(
+                  Icons.close_rounded,
+                  size: 16,
+                  color: scheme.onSurfaceVariant,
+                ),
+                onPressed: dev.isSelf
+                    ? () => _confirmDisconnect(context)
+                    : () => _confirmRemoveDevice(context, dev),
+              ),
             ],
           ),
         ],

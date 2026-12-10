@@ -32,6 +32,17 @@ std::string WideToUtf8(const std::wstring& wide) {
   return out;
 }
 
+std::wstring Utf8ToWide(const std::string& utf8) {
+  if (utf8.empty()) return {};
+  int len = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
+                                static_cast<int>(utf8.size()), nullptr, 0);
+  if (len <= 0) return {};
+  std::wstring out(static_cast<size_t>(len), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()),
+                      out.data(), len);
+  return out;
+}
+
 }  // namespace
 
 struct AioKeyPatchState {
@@ -317,6 +328,35 @@ bool FlutterWindow::OnCreate() {
         } else if (call.method_name() == "prepareExit") {
           this->RemoveTrayIcon();
           result->Success();
+        } else if (call.method_name() == "launchUpdater") {
+          bool ok = false;
+          if (const auto* args =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto get_str = [&](const char* k) -> std::wstring {
+              auto it = args->find(flutter::EncodableValue(k));
+              if (it == args->end()) return {};
+              if (const auto* s = std::get_if<std::string>(&it->second)) {
+                return Utf8ToWide(*s);
+              }
+              return {};
+            };
+            std::wstring script = get_str("scriptPath");
+            std::wstring job = get_str("jobFile");
+            std::wstring work_dir = get_str("workDir");
+            if (!script.empty() && !job.empty()) {
+              std::wstring params =
+                  L"-NoProfile -NonInteractive -InputFormat None "
+                  L"-ExecutionPolicy Bypass -WindowStyle Hidden -File \"" +
+                  script + L"\" -JobFile \"" + job + L"\"";
+              HINSTANCE h = ::ShellExecuteW(
+                  nullptr, L"open",
+                  L"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                  params.c_str(),
+                  work_dir.empty() ? nullptr : work_dir.c_str(), SW_HIDE);
+              ok = reinterpret_cast<INT_PTR>(h) > 32;
+            }
+          }
+          result->Success(flutter::EncodableValue(ok));
         } else {
           result->NotImplemented();
         }

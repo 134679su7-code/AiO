@@ -12,7 +12,7 @@ import 'package:aio/src/rust/api/sync.dart' as rust_sync;
 
 class AioAppVersion {
   static const String fallbackVersionName = '1.0.0';
-  static const int fallbackVersionCode = 8;
+  static const int fallbackVersionCode = 9;
 }
 
 class AvailableUpdateInfo {
@@ -436,32 +436,39 @@ try {
 
     await scriptFile.writeAsString(ps, flush: true);
     await WindowChrome.prepareExit();
-    // Launching powershell.exe directly with ProcessStartMode.detached fails on Windows
-    // due to invalid std handles; routing via `cmd /c start "" /b` detaches reliably.
-    await Process.start(
-      'cmd.exe',
-      [
-        '/c',
-        'start',
-        '""',
-        '/b',
-        'powershell.exe',
-        '-NoProfile',
-        '-NonInteractive',
-        '-InputFormat',
-        'None',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-WindowStyle',
-        'Hidden',
-        '-File',
-        scriptFile.path,
-        '-JobFile',
-        jobFile.path,
-      ],
-      mode: ProcessStartMode.detached,
-      workingDirectory: helperDir.path,
+    // Prefer native Win32 ShellExecuteW(SW_HIDE) so detached PowerShell starts with
+    // clean OS handles and zero console flash; fall back to `cmd /c start` if needed.
+    final launched = await WindowChrome.launchWindowsUpdater(
+      scriptPath: scriptFile.path,
+      jobFile: jobFile.path,
+      workDir: helperDir.path,
     );
+    if (!launched) {
+      await Process.start(
+        'cmd.exe',
+        [
+          '/c',
+          'start',
+          '""',
+          '/b',
+          'powershell.exe',
+          '-NoProfile',
+          '-NonInteractive',
+          '-InputFormat',
+          'None',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-WindowStyle',
+          'Hidden',
+          '-File',
+          scriptFile.path,
+          '-JobFile',
+          jobFile.path,
+        ],
+        mode: ProcessStartMode.detached,
+        workingDirectory: helperDir.path,
+      );
+    }
     exit(0);
   }
 }
