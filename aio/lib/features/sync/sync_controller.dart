@@ -376,6 +376,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
           a[i].transferredBytes != b[i].transferredBytes ||
           a[i].totalBytes != b[i].totalBytes ||
           a[i].speedBps != b[i].speedBps ||
+          a[i].routeKind != b[i].routeKind ||
           a[i].error != b[i].error) {
         return true;
       }

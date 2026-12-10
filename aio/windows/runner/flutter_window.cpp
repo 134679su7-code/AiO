@@ -309,6 +309,14 @@ bool FlutterWindow::OnCreate() {
                                       ArgbToColorRef(border));
           }
           result->Success();
+        } else if (call.method_name() == "setMinimizeToTray") {
+          if (const auto* enabled = std::get_if<bool>(call.arguments())) {
+            this->SetMinimizeToTrayOnClose(*enabled);
+          }
+          result->Success();
+        } else if (call.method_name() == "prepareExit") {
+          this->RemoveTrayIcon();
+          result->Success();
         } else {
           result->NotImplemented();
         }

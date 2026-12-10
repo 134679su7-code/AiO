@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
@@ -40,6 +41,9 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
   void initState() {
     super.initState();
     widget.music.addListener(_onMusicTick);
+    if (Platform.isWindows) {
+      HardwareKeyboard.instance.addHandler(_onDesktopKey);
+    }
     _syncLineKeys();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _scrollToActiveLine(jump: true);
@@ -48,9 +52,36 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
 
   @override
   void dispose() {
+    if (Platform.isWindows) {
+      HardwareKeyboard.instance.removeHandler(_onDesktopKey);
+    }
     widget.music.removeListener(_onMusicTick);
     _lyricScroll.dispose();
     super.dispose();
+  }
+
+  bool _onDesktopKey(KeyEvent event) {
+    if (event is! KeyDownEvent) return false;
+    if (ModalRoute.of(context)?.isCurrent != true) return false;
+    final focusCtx = FocusManager.instance.primaryFocus?.context;
+    if (focusCtx != null &&
+        (focusCtx.widget is EditableText ||
+            focusCtx.findAncestorWidgetOfExactType<EditableText>() != null)) {
+      return false;
+    }
+    final key = event.logicalKey;
+    final ctrl = HardwareKeyboard.instance.isControlPressed;
+    if (key == LogicalKeyboardKey.space) {
+      widget.music.togglePlayPause();
+      return true;
+    } else if (ctrl && key == LogicalKeyboardKey.arrowRight) {
+      widget.music.next();
+      return true;
+    } else if (ctrl && key == LogicalKeyboardKey.arrowLeft) {
+      widget.music.previous();
+      return true;
+    }
+    return false;
   }
 
   void _syncLineKeys() {
@@ -500,55 +531,143 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
       );
     }
 
+    final track = widget.music.currentTrack;
+    final offsetMs = track == null ? 0 : widget.appState.lyricOffsetMs(track.id);
+    final offsetSecText = offsetMs == 0
+        ? '0.0s'
+        : '${offsetMs > 0 ? '+' : ''}${(offsetMs / 1000.0).toStringAsFixed(1)}s';
+
     return LayoutBuilder(
       builder: (ctx, constraints) {
         final padY = math.max(80.0, constraints.maxHeight * 0.44);
-        return NotificationListener<ScrollNotification>(
-          onNotification: (notification) {
-            if (notification is ScrollStartNotification &&
-                notification.dragDetails != null) {
-              _pauseAutoScrollUntil =
-                  DateTime.now().add(const Duration(seconds: 3));
-            }
-            return false;
-          },
-          child: ShaderMask(
-            shaderCallback: (rect) => const LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [
-                Colors.transparent,
-                Colors.black,
-                Colors.black,
-                Colors.transparent,
-              ],
-              stops: [0.0, 0.12, 0.88, 1.0],
-            ).createShader(rect),
-            blendMode: BlendMode.dstIn,
-            child: SingleChildScrollView(
-              key: _lyricViewportKey,
-              controller: _lyricScroll,
-              physics: const BouncingScrollPhysics(
-                parent: AlwaysScrollableScrollPhysics(),
-              ),
-              padding: EdgeInsets.symmetric(vertical: padY, horizontal: 16),
-              child: Column(
-                crossAxisAlignment: alignLeft
-                    ? CrossAxisAlignment.start
-                    : CrossAxisAlignment.stretch,
-                children: [
-                  for (var i = 0; i < lines.length; i++)
-                    _buildLyricBlock(
-                      context,
-                      key: _lineKeys[i],
-                      line: lines[i],
-                      isActive: i == active,
-                      alignLeft: alignLeft,
-                    ),
-                ],
+        return Stack(
+          children: [
+            NotificationListener<ScrollNotification>(
+              onNotification: (notification) {
+                if (notification is ScrollStartNotification &&
+                    notification.dragDetails != null) {
+                  _pauseAutoScrollUntil =
+                      DateTime.now().add(const Duration(seconds: 3));
+                }
+                return false;
+              },
+              child: ShaderMask(
+                shaderCallback: (rect) => const LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    Colors.transparent,
+                    Colors.black,
+                    Colors.black,
+                    Colors.transparent,
+                  ],
+                  stops: [0.0, 0.12, 0.88, 1.0],
+                ).createShader(rect),
+                blendMode: BlendMode.dstIn,
+                child: SingleChildScrollView(
+                  key: _lyricViewportKey,
+                  controller: _lyricScroll,
+                  physics: const BouncingScrollPhysics(
+                    parent: AlwaysScrollableScrollPhysics(),
+                  ),
+                  padding: EdgeInsets.symmetric(vertical: padY, horizontal: 16),
+                  child: Column(
+                    crossAxisAlignment: alignLeft
+                        ? CrossAxisAlignment.start
+                        : CrossAxisAlignment.stretch,
+                    children: [
+                      for (var i = 0; i < lines.length; i++)
+                        _buildLyricBlock(
+                          context,
+                          key: _lineKeys[i],
+                          line: lines[i],
+                          isActive: i == active,
+                          alignLeft: alignLeft,
+                        ),
+                    ],
+                  ),
+                ),
               ),
             ),
-          ),
+            if (track != null)
+              Positioned(
+                right: 4,
+                bottom: 4,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: scheme.surface.withValues(alpha: 0.78),
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(
+                      color: offsetMs != 0
+                          ? scheme.primary.withValues(alpha: 0.45)
+                          : scheme.outlineVariant.withValues(alpha: 0.6),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        tooltip: '歌词提前 0.5s',
+                        visualDensity: VisualDensity.compact,
+                        constraints: const BoxConstraints(
+                          minWidth: 28,
+                          minHeight: 28,
+                        ),
+                        padding: EdgeInsets.zero,
+                        icon: const Icon(Icons.remove_rounded, size: 15),
+                        onPressed: () async {
+                          await widget.appState
+                              .setLyricOffsetMs(track.id, offsetMs - 500);
+                          widget.music.refreshLyricOffset();
+                        },
+                      ),
+                      InkWell(
+                        borderRadius: BorderRadius.circular(10),
+                        onTap: offsetMs == 0
+                            ? null
+                            : () async {
+                                await widget.appState
+                                    .setLyricOffsetMs(track.id, 0);
+                                widget.music.refreshLyricOffset();
+                              },
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 5,
+                            vertical: 4,
+                          ),
+                          child: Text(
+                            offsetSecText,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: offsetMs != 0
+                                  ? scheme.primary
+                                  : scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '歌词延后 0.5s',
+                        visualDensity: VisualDensity.compact,
+                        constraints: const BoxConstraints(
+                          minWidth: 28,
+                          minHeight: 28,
+                        ),
+                        padding: EdgeInsets.zero,
+                        icon: const Icon(Icons.add_rounded, size: 15),
+                        onPressed: () async {
+                          await widget.appState
+                              .setLyricOffsetMs(track.id, offsetMs + 500);
+                          widget.music.refreshLyricOffset();
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
         );
       },
     );

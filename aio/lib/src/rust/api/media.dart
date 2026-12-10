@@ -60,6 +60,24 @@ Future<Uint8List?> getNovelCover({
   coverPath: coverPath,
 );
 
+Future<List<NovelSearchMatch>> searchNovelText({
+  required String absPath,
+  required String format,
+  required String query,
+  required int maxResults,
+}) => RustLib.instance.api.crateApiMediaSearchNovelText(
+  absPath: absPath,
+  format: format,
+  query: query,
+  maxResults: maxResults,
+);
+
+String convertChineseScript({required String text, required String mode}) =>
+    RustLib.instance.api.crateApiMediaConvertChineseScript(
+      text: text,
+      mode: mode,
+    );
+
 Future<List<ComicPageInfo>> listComicPages({
   required String absPath,
   required String kind,

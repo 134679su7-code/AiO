@@ -7,11 +7,12 @@ import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/src/rust/api/sync.dart' as rust_sync;
 
 class AioAppVersion {
   static const String fallbackVersionName = '1.0.0';
-  static const int fallbackVersionCode = 6;
+  static const int fallbackVersionCode = 7;
 }
 
 class AvailableUpdateInfo {
@@ -379,6 +380,7 @@ try {
       ],
       mode: ProcessStartMode.detached,
     );
+    await WindowChrome.prepareExit();
     exit(0);
   }
 }

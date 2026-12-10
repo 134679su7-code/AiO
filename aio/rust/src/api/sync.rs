@@ -46,12 +46,14 @@ pub struct SyncTransferItem {
     pub category: String,
     pub title: String,
     pub rel_path: String,
-    /// "downloading" | "queued" | "completed" | "offline" | "failed"
+    /// "downloading" | "queued" | "completed" | "offline" | "wifi_wait" | "failed"
     pub state: String,
     pub transferred_bytes: u64,
     pub total_bytes: u64,
     pub speed_bps: u64,
     pub source_device: String,
+    /// "direct" (P2P UDP) | "relay" (VPS relay) | ""
+    pub route_kind: String,
     pub error: Option<String>,
     pub updated_at_ms: i64,
 }

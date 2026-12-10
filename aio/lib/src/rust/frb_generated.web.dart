@@ -92,6 +92,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<NovelItem> dco_decode_list_novel_item(dynamic raw);
 
   @protected
+  List<NovelSearchMatch> dco_decode_list_novel_search_match(dynamic raw);
+
+  @protected
   List<PendingOfflineItem> dco_decode_list_pending_offline_item(dynamic raw);
 
   @protected
@@ -117,6 +120,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   NovelItem dco_decode_novel_item(dynamic raw);
+
+  @protected
+  NovelSearchMatch dco_decode_novel_search_match(dynamic raw);
 
   @protected
   NovelTocResult dco_decode_novel_toc_result(dynamic raw);
@@ -244,6 +250,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<NovelItem> sse_decode_list_novel_item(SseDeserializer deserializer);
 
   @protected
+  List<NovelSearchMatch> sse_decode_list_novel_search_match(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<PendingOfflineItem> sse_decode_list_pending_offline_item(
     SseDeserializer deserializer,
   );
@@ -277,6 +288,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   NovelItem sse_decode_novel_item(SseDeserializer deserializer);
+
+  @protected
+  NovelSearchMatch sse_decode_novel_search_match(SseDeserializer deserializer);
 
   @protected
   NovelTocResult sse_decode_novel_toc_result(SseDeserializer deserializer);
@@ -436,6 +450,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_novel_search_match(
+    List<NovelSearchMatch> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_pending_offline_item(
     List<PendingOfflineItem> self,
     SseSerializer serializer,
@@ -479,6 +499,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_novel_item(NovelItem self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_novel_search_match(
+    NovelSearchMatch self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_novel_toc_result(

@@ -1,3 +1,6 @@
+import 'dart:io';
+
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
@@ -35,6 +38,56 @@ class AioShell extends StatefulWidget {
 
 class _AioShellState extends State<AioShell> {
   int _tabIndex = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    if (Platform.isWindows) {
+      HardwareKeyboard.instance.addHandler(_handleDesktopMediaKeys);
+    }
+  }
+
+  @override
+  void dispose() {
+    if (Platform.isWindows) {
+      HardwareKeyboard.instance.removeHandler(_handleDesktopMediaKeys);
+    }
+    super.dispose();
+  }
+
+  bool _isTextInputFocused() {
+    final focusCtx = FocusManager.instance.primaryFocus?.context;
+    if (focusCtx == null) return false;
+    if (focusCtx.widget is EditableText) return true;
+    return focusCtx.findAncestorWidgetOfExactType<EditableText>() != null;
+  }
+
+  bool _handleDesktopMediaKeys(KeyEvent event) {
+    if (event is! KeyDownEvent) return false;
+    if (_isTextInputFocused()) return false;
+    if (widget.music.currentTrack == null) return false;
+
+    final key = event.logicalKey;
+    final ctrl = HardwareKeyboard.instance.isControlPressed;
+    final isTopRoute = ModalRoute.of(context)?.isCurrent == true;
+
+    if (key == LogicalKeyboardKey.mediaPlayPause) {
+      widget.music.togglePlayPause();
+      return true;
+    } else if (key == LogicalKeyboardKey.mediaTrackNext ||
+        (ctrl && key == LogicalKeyboardKey.arrowRight && isTopRoute)) {
+      widget.music.next();
+      return true;
+    } else if (key == LogicalKeyboardKey.mediaTrackPrevious ||
+        (ctrl && key == LogicalKeyboardKey.arrowLeft && isTopRoute)) {
+      widget.music.previous();
+      return true;
+    } else if (key == LogicalKeyboardKey.space && isTopRoute) {
+      widget.music.togglePlayPause();
+      return true;
+    }
+    return false;
+  }
 
   void _openSettings() => setState(() => _tabIndex = 3);
 
@@ -162,6 +215,9 @@ class _AioShellState extends State<AioShell> {
       builder: (context, _) {
         final theme = Theme.of(context);
         WindowChrome.syncFromTheme(theme);
+        WindowChrome.syncMinimizeToTray(
+          widget.appState.device.minimizeToTrayOnClose,
+        );
         final size = MediaQuery.sizeOf(context);
         // Desktop & Tablet Landscape use left NavigationRail;
         // Phone & Tablet Portrait use bottom NavigationBar + top-right sync dot.

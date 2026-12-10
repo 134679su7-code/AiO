@@ -2,6 +2,7 @@
 #define RUNNER_WIN32_WINDOW_H_
 
 #include <windows.h>
+#include <shellapi.h>
 
 #include <functional>
 #include <memory>
@@ -52,6 +53,18 @@ class Win32Window {
   // If true, closing this window will quit the application.
   void SetQuitOnClose(bool quit_on_close);
 
+  // If true, clicking the window close button hides AiO into the system tray.
+  void SetMinimizeToTrayOnClose(bool enabled);
+
+  // Restores the window from the system tray and brings it to front.
+  void RestoreFromTray();
+
+  // Removes the tray icon cleanly (e.g. before self-updating or quitting).
+  void RemoveTrayIcon();
+
+  // Exits the application cleanly, bypassing minimize-to-tray.
+  void ExitApplication();
+
   // Applies custom Windows 11 DWM title bar colors.
   void ApplyTitleBarColors(bool is_dark, COLORREF caption_bg,
                            COLORREF caption_text, COLORREF border_color);
@@ -94,7 +107,15 @@ class Win32Window {
   // Update the window frame's theme to match the system theme.
   static void UpdateTheme(HWND const window);
 
+  void EnsureTrayIcon();
+  void ShowTrayContextMenu();
+
   bool quit_on_close_ = false;
+  bool minimize_to_tray_on_close_ = true;
+  bool force_quit_ = false;
+  bool tray_icon_added_ = false;
+  HICON tray_hicon_ = nullptr;
+  UINT taskbar_created_msg_ = 0;
 
   // window handle for top level window.
   HWND window_handle_ = nullptr;

@@ -64,6 +64,10 @@ pub struct GlobalStateBlob {
     pub enc_payload: String, // XChaCha20-Poly1305 encrypted settings + progress + playlists
     pub updated_by: String,
     pub updated_at_ms: i64,
+    /// Devices that have already generated or acknowledged this revision.
+    /// Once every registered device in the room is in `delivered_to`, the blob is purged from cloud.
+    #[serde(default)]
+    pub delivered_to: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -71,6 +75,9 @@ pub struct RoomData {
     pub devices: HashMap<String, DeviceRecord>,
     pub items: HashMap<String, CatalogItem>,
     pub global_state: Option<GlobalStateBlob>,
+    /// Monotonic state revision counter preserved even after `global_state` is purged.
+    #[serde(default)]
+    pub last_state_revision: u64,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -272,11 +279,44 @@ fn build_snapshot(room: &RoomData) -> SnapshotResponse {
     }
 }
 
+fn build_snapshot_for(room: &RoomData, requester_device_id: &str) -> SnapshotResponse {
+    let gs = room.global_state.as_ref().and_then(|g| {
+        if g.delivered_to.iter().any(|d| d == requester_device_id) {
+            None
+        } else {
+            Some(g.clone())
+        }
+    });
+    SnapshotResponse {
+        devices: room.devices.values().cloned().collect(),
+        items: room.items.values().cloned().collect(),
+        global_state: gs,
+        server_time_ms: now_ms(),
+    }
+}
+
+/// Deletes the pending encrypted state blob immediately once every registered device has synced it.
+fn purge_global_state_if_fully_delivered(room: &mut RoomData) -> bool {
+    let Some(gs) = room.global_state.as_ref() else {
+        return false;
+    };
+    let all_delivered = room
+        .devices
+        .keys()
+        .all(|dev_id| gs.delivered_to.iter().any(|d| d == dev_id));
+    if all_delivered {
+        room.global_state = None;
+        true
+    } else {
+        false
+    }
+}
+
 async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
         "service": "aio-coordinator",
-        "version": "0.2.0",
+        "version": "0.3.0",
         "update_proxy_enabled": state.github_repo.is_some(),
         "time_ms": now_ms(),
     }))
@@ -689,7 +729,7 @@ async fn register_device(
                 last_seen_ms: now_ms(),
             },
         );
-        build_snapshot(room)
+        build_snapshot_for(room, &req.device_id)
     };
     state.persist().await;
     state
@@ -826,7 +866,7 @@ async fn push_manifest(
             }
         }
 
-        build_snapshot(room)
+        build_snapshot_for(room, &req.device_id)
     };
 
     if changed {
@@ -895,45 +935,101 @@ struct PushGlobalStateReq {
     enc_payload: String,
 }
 
+#[derive(Deserialize)]
+struct AckGlobalStateReq {
+    device_id: String,
+    revision: u64,
+}
+
 async fn push_global_state(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(req): Json<PushGlobalStateReq>,
 ) -> Result<Json<GlobalStateBlob>, StatusCode> {
     let room_key = extract_room_token(&headers)?;
-    let (blob, accepted) = {
+    let (blob, accepted, has_pending_peers) = {
         let mut guard = state.store.write().await;
         let room = guard.rooms.entry(room_key.clone()).or_default();
-        let cur_rev = room.global_state.as_ref().map(|g| g.revision).unwrap_or(0);
-        if req.revision >= cur_rev {
+        let cur_rev = room
+            .last_state_revision
+            .max(room.global_state.as_ref().map(|g| g.revision).unwrap_or(0));
+        if req.revision >= cur_rev || room.global_state.is_none() {
             let next_rev = req.revision.max(cur_rev + 1);
-            let b = GlobalStateBlob {
-                revision: next_rev,
-                enc_payload: req.enc_payload,
-                updated_by: req.device_id.clone(),
-                updated_at_ms: now_ms(),
-            };
-            room.global_state = Some(b.clone());
-            (b, true)
+            room.last_state_revision = next_rev;
+            let has_other_devices = room.devices.keys().any(|id| id != &req.device_id);
+            let now = now_ms();
+            if has_other_devices {
+                let b = GlobalStateBlob {
+                    revision: next_rev,
+                    enc_payload: req.enc_payload,
+                    updated_by: req.device_id.clone(),
+                    updated_at_ms: now,
+                    delivered_to: vec![req.device_id.clone()],
+                };
+                room.global_state = Some(b.clone());
+                (b, true, true)
+            } else {
+                // Single device in room: already synced everywhere, retain nothing in cloud.
+                room.global_state = None;
+                let resp_blob = GlobalStateBlob {
+                    revision: next_rev,
+                    enc_payload: String::new(),
+                    updated_by: req.device_id.clone(),
+                    updated_at_ms: now,
+                    delivered_to: vec![req.device_id.clone()],
+                };
+                (resp_blob, true, false)
+            }
         } else {
-            (room.global_state.clone().unwrap(), false)
+            (room.global_state.clone().unwrap(), false, false)
         }
     };
     if accepted {
         state.persist().await;
-        state
-            .broadcast_event(
-                &room_key,
-                WsPushEvent {
-                    event: "state_updated".to_string(),
-                    device_id: Some(req.device_id),
-                    revision: Some(blob.revision),
-                    server_time_ms: now_ms(),
-                },
-            )
-            .await;
+        if has_pending_peers {
+            state
+                .broadcast_event(
+                    &room_key,
+                    WsPushEvent {
+                        event: "state_updated".to_string(),
+                        device_id: Some(req.device_id),
+                        revision: Some(blob.revision),
+                        server_time_ms: now_ms(),
+                    },
+                )
+                .await;
+        }
     }
     Ok(Json(blob))
+}
+
+async fn ack_global_state(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AckGlobalStateReq>,
+) -> Result<StatusCode, StatusCode> {
+    let room_key = extract_room_token(&headers)?;
+    let mut changed = false;
+    {
+        let mut guard = state.store.write().await;
+        if let Some(room) = guard.rooms.get_mut(&room_key) {
+            if let Some(gs) = room.global_state.as_mut() {
+                if req.revision >= gs.revision
+                    && !gs.delivered_to.iter().any(|d| d == &req.device_id)
+                {
+                    gs.delivered_to.push(req.device_id.clone());
+                    changed = true;
+                }
+            }
+            if purge_global_state_if_fully_delivered(room) {
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        state.persist().await;
+    }
+    Ok(StatusCode::OK)
 }
 
 #[derive(Deserialize)]
@@ -1100,6 +1196,7 @@ async fn main() {
         .route("/api/v1/manifest/push", post(push_manifest))
         .route("/api/v1/manifest/ack_holder", post(ack_holder))
         .route("/api/v1/state/push", post(push_global_state))
+        .route("/api/v1/state/ack", post(ack_global_state))
         .route("/api/v1/update/latest", get(get_latest_update))
         .route("/api/v1/update/download/{platform}", get(download_update))
         .route("/api/v1/ws", get(ws_handler))
@@ -1110,5 +1207,54 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     if let Err(e) = axum::serve(listener, app).await {
         warn!("Server error: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_dev(id: &str) -> DeviceRecord {
+        DeviceRecord {
+            device_id: id.to_string(),
+            enc_name: String::new(),
+            node_id: String::new(),
+            iroh_addr_json: String::new(),
+            subscribed_categories: vec![],
+            online: true,
+            last_seen_ms: 0,
+        }
+    }
+
+    #[test]
+    fn purges_global_state_once_all_devices_ack() {
+        let mut room = RoomData::default();
+        room.devices.insert("dev_a".into(), mk_dev("dev_a"));
+        room.devices.insert("dev_b".into(), mk_dev("dev_b"));
+        room.devices.insert("dev_c".into(), mk_dev("dev_c"));
+        room.last_state_revision = 5;
+        room.global_state = Some(GlobalStateBlob {
+            revision: 5,
+            enc_payload: "ciphertext".into(),
+            updated_by: "dev_a".into(),
+            updated_at_ms: 1000,
+            delivered_to: vec!["dev_a".into()],
+        });
+
+        // dev_a already has it -> snapshot omits payload
+        assert!(build_snapshot_for(&room, "dev_a").global_state.is_none());
+        // dev_b has not acked yet -> snapshot returns payload
+        assert!(build_snapshot_for(&room, "dev_b").global_state.is_some());
+
+        // dev_b acks -> dev_c still offline/unacked -> still retained
+        room.global_state.as_mut().unwrap().delivered_to.push("dev_b".into());
+        assert!(!purge_global_state_if_fully_delivered(&mut room));
+        assert!(room.global_state.is_some());
+
+        // dev_c acks -> all 3 devices delivered -> purged immediately!
+        room.global_state.as_mut().unwrap().delivered_to.push("dev_c".into());
+        assert!(purge_global_state_if_fully_delivered(&mut room));
+        assert!(room.global_state.is_none());
+        assert_eq!(room.last_state_revision, 5);
     }
 }

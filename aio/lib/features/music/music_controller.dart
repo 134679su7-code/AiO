@@ -35,6 +35,8 @@ class MusicController extends ChangeNotifier {
   final Random _rng = Random();
 
   Future<Uri?> Function(MusicTrack track)? artUriResolver;
+  int Function(String trackId)? lyricOffsetProvider;
+  void Function(MusicTrack track)? onTrackPlayed;
 
   List<MusicTrack> get queue => List.unmodifiable(_queue);
   int get currentIndex => _currentIndex;
@@ -154,6 +156,17 @@ class MusicController extends ChangeNotifier {
     notifyListeners();
   }
 
+  int get currentLyricOffsetMs {
+    final t = currentTrack;
+    if (t == null) return 0;
+    return lyricOffsetProvider?.call(t.id) ?? 0;
+  }
+
+  void refreshLyricOffset() {
+    _updateActiveLyric(_position.inMilliseconds);
+    notifyListeners();
+  }
+
   Future<void> _loadAndPlayCurrent() async {
     await init();
     final player = _player;
@@ -168,6 +181,7 @@ class MusicController extends ChangeNotifier {
     try {
       await player.setFilePath(track.absPath);
       _androidHandler?.updateNowPlaying(track);
+      onTrackPlayed?.call(track);
       _loadLyricsAsync(track);
       _loadLockscreenArtAsync(track);
       await player.play();
@@ -207,9 +221,10 @@ class MusicController extends ChangeNotifier {
       _activeLyricIndex = -1;
       return;
     }
+    final effectiveMs = posMs + currentLyricOffsetMs;
     int idx = -1;
     for (int i = 0; i < _lyrics.length; i++) {
-      if (_lyrics[i].timeMs.toInt() <= posMs + 120) {
+      if (_lyrics[i].timeMs.toInt() <= effectiveMs + 120) {
         idx = i;
       } else {
         break;

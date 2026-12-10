@@ -118,18 +118,21 @@ class SyncQueueSheet extends StatelessWidget {
 
         final String headerSubtitle;
         if (!sync.isEnabled) {
-          headerSubtitle = '当前为纯本地离线模式';
+          headerSubtitle = '离线';
         } else if (downloading != null) {
+          final route = downloading.routeKind == 'direct'
+              ? ' · P2P 直连'
+              : (downloading.routeKind == 'relay' ? ' · 中继' : '');
           headerSubtitle = speedText.isNotEmpty
-              ? '正在同步 · 剩余 $activeCount 项 · $speedText'
-              : '正在同步 · 剩余 $activeCount 项';
+              ? '剩余 $activeCount 项 · $speedText$route'
+              : '剩余 $activeCount 项$route';
         } else if (offlineCount > 0) {
-          headerSubtitle = '有 $offlineCount 项等待源设备上线后自动拉取';
+          headerSubtitle = '$offlineCount 项待源设备上线';
         } else if (sync.isOnline) {
           final onlineCount = st.devices.where((d) => d.online).length;
-          headerSubtitle = '私有云实时在线 · $onlineCount/${st.devices.length} 台设备在线';
+          headerSubtitle = '$onlineCount/${st.devices.length} 台设备在线';
         } else {
-          headerSubtitle = st.lastError ?? '正在建立加密通道…';
+          headerSubtitle = st.lastError ?? '连接中…';
         }
 
         return DraggableScrollableSheet(
@@ -466,6 +469,32 @@ class SyncQueueSheet extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
+              if (task.routeKind == 'direct' || task.routeKind == 'relay') ...[
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: (task.routeKind == 'direct'
+                            ? const Color(0xFF34C759)
+                            : const Color(0xFF0A84FF))
+                        .withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(7),
+                  ),
+                  child: Text(
+                    task.routeKind == 'direct' ? 'P2P' : '中继',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      color: task.routeKind == 'direct'
+                          ? const Color(0xFF28A745)
+                          : const Color(0xFF0A84FF),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+              ],
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                 decoration: BoxDecoration(

@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 class WindowChrome {
   static const _channel = MethodChannel('com.aio.media.aio/window_chrome');
   static String? _lastSignature;
+  static bool? _lastMinimizeToTray;
   static bool _initialized = false;
 
   static void ensureInitialized() {
@@ -25,6 +26,23 @@ class WindowChrome {
         }
       }
     });
+  }
+
+  static Future<void> syncMinimizeToTray(bool enabled) async {
+    if (!Platform.isWindows) return;
+    ensureInitialized();
+    if (_lastMinimizeToTray == enabled) return;
+    _lastMinimizeToTray = enabled;
+    try {
+      await _channel.invokeMethod<void>('setMinimizeToTray', enabled);
+    } catch (_) {}
+  }
+
+  static Future<void> prepareExit() async {
+    if (!Platform.isWindows) return;
+    try {
+      await _channel.invokeMethod<void>('prepareExit');
+    } catch (_) {}
   }
 
   static Future<void> sync({

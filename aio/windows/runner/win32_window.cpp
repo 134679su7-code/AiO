@@ -26,6 +26,10 @@ namespace {
 #endif
 
 constexpr const wchar_t kWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
+constexpr UINT kWmTrayIcon = WM_APP + 101;
+constexpr UINT kTrayIconId = 1;
+constexpr UINT kTrayCmdShow = 1001;
+constexpr UINT kTrayCmdExit = 1002;
 
 /// Registry key for app theme preference.
 ///
@@ -189,6 +193,10 @@ bool Win32Window::Create(const std::wstring& title,
   }
 
   UpdateTheme(window);
+  taskbar_created_msg_ = ::RegisterWindowMessageW(L"TaskbarCreated");
+  if (minimize_to_tray_on_close_) {
+    EnsureTrayIcon();
+  }
 
   return OnCreate();
 }
@@ -222,8 +230,41 @@ Win32Window::MessageHandler(HWND hwnd,
                             UINT const message,
                             WPARAM const wparam,
                             LPARAM const lparam) noexcept {
+  if (taskbar_created_msg_ != 0 && message == taskbar_created_msg_) {
+    if (minimize_to_tray_on_close_ || !::IsWindowVisible(hwnd)) {
+      tray_icon_added_ = false;
+      EnsureTrayIcon();
+    }
+    return 0;
+  }
+
   switch (message) {
+    case WM_CLOSE:
+      if (minimize_to_tray_on_close_ && !force_quit_) {
+        EnsureTrayIcon();
+        ::ShowWindow(hwnd, SW_HIDE);
+        return 0;
+      }
+      break;
+
+    case WM_ENDSESSION:
+      if (wparam) {
+        RemoveTrayIcon();
+      }
+      return 0;
+
+    case kWmTrayIcon: {
+      const UINT ev = static_cast<UINT>(lparam);
+      if (ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK) {
+        RestoreFromTray();
+      } else if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
+        ShowTrayContextMenu();
+      }
+      return 0;
+    }
+
     case WM_DESTROY:
+      RemoveTrayIcon();
       window_handle_ = nullptr;
       Destroy();
       if (quit_on_close_) {
@@ -285,6 +326,7 @@ Win32Window::MessageHandler(HWND hwnd,
 }
 
 void Win32Window::Destroy() {
+  RemoveTrayIcon();
   OnDestroy();
 
   if (window_handle_) {
@@ -324,6 +366,102 @@ HWND Win32Window::GetHandle() {
 
 void Win32Window::SetQuitOnClose(bool quit_on_close) {
   quit_on_close_ = quit_on_close;
+}
+
+void Win32Window::SetMinimizeToTrayOnClose(bool enabled) {
+  minimize_to_tray_on_close_ = enabled;
+  if (!window_handle_) return;
+  if (enabled) {
+    EnsureTrayIcon();
+  } else if (::IsWindowVisible(window_handle_)) {
+    RemoveTrayIcon();
+  }
+}
+
+void Win32Window::EnsureTrayIcon() {
+  if (tray_icon_added_ || !window_handle_) return;
+  if (!tray_hicon_) {
+    int cx = ::GetSystemMetrics(SM_CXSMICON);
+    int cy = ::GetSystemMetrics(SM_CYSMICON);
+    tray_hicon_ = reinterpret_cast<HICON>(::LoadImageW(
+        ::GetModuleHandle(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+        cx, cy, LR_DEFAULTCOLOR));
+  }
+  NOTIFYICONDATAW nid{};
+  nid.cbSize = sizeof(nid);
+  nid.hWnd = window_handle_;
+  nid.uID = kTrayIconId;
+  nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+  nid.uCallbackMessage = kWmTrayIcon;
+  nid.hIcon = tray_hicon_
+                  ? tray_hicon_
+                  : ::LoadIconW(::GetModuleHandle(nullptr),
+                                MAKEINTRESOURCEW(IDI_APP_ICON));
+  wcsncpy_s(nid.szTip, L"AiO", _TRUNCATE);
+  if (::Shell_NotifyIconW(NIM_ADD, &nid)) {
+    tray_icon_added_ = true;
+  }
+}
+
+void Win32Window::RemoveTrayIcon() {
+  if (tray_icon_added_ && window_handle_) {
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = window_handle_;
+    nid.uID = kTrayIconId;
+    ::Shell_NotifyIconW(NIM_DELETE, &nid);
+  }
+  tray_icon_added_ = false;
+  if (tray_hicon_) {
+    ::DestroyIcon(tray_hicon_);
+    tray_hicon_ = nullptr;
+  }
+}
+
+void Win32Window::RestoreFromTray() {
+  if (!window_handle_) return;
+  ::ShowWindow(window_handle_, SW_SHOW);
+  if (::IsIconic(window_handle_)) {
+    ::ShowWindow(window_handle_, SW_RESTORE);
+  }
+  ::SetForegroundWindow(window_handle_);
+  if (child_content_ != nullptr) {
+    ::SetFocus(child_content_);
+  }
+}
+
+void Win32Window::ExitApplication() {
+  force_quit_ = true;
+  RemoveTrayIcon();
+  if (window_handle_) {
+    ::DestroyWindow(window_handle_);
+  } else {
+    ::PostQuitMessage(0);
+  }
+}
+
+void Win32Window::ShowTrayContextMenu() {
+  if (!window_handle_) return;
+  HMENU menu = ::CreatePopupMenu();
+  if (!menu) return;
+  ::AppendMenuW(menu, MF_STRING, kTrayCmdShow, L"\u6253\u5F00 AiO");
+  ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  ::AppendMenuW(menu, MF_STRING, kTrayCmdExit, L"\u9000\u51FA AiO");
+
+  ::SetForegroundWindow(window_handle_);
+  POINT pt{};
+  ::GetCursorPos(&pt);
+  UINT cmd = ::TrackPopupMenu(
+      menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0,
+      window_handle_, nullptr);
+  ::DestroyMenu(menu);
+  ::PostMessageW(window_handle_, WM_NULL, 0, 0);
+
+  if (cmd == kTrayCmdShow) {
+    RestoreFromTray();
+  } else if (cmd == kTrayCmdExit) {
+    ExitApplication();
+  }
 }
 
 bool Win32Window::OnCreate() {

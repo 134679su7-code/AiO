@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 class ComicPageInfo {
   final int index;
@@ -455,6 +455,31 @@ class NovelItem {
           hasEmbeddedCover == other.hasEmbeddedCover &&
           sizeBytes == other.sizeBytes &&
           modifiedMs == other.modifiedMs;
+}
+
+class NovelSearchMatch {
+  final int chapterIndex;
+  final String chapterTitle;
+  final String snippet;
+
+  const NovelSearchMatch({
+    required this.chapterIndex,
+    required this.chapterTitle,
+    required this.snippet,
+  });
+
+  @override
+  int get hashCode =>
+      chapterIndex.hashCode ^ chapterTitle.hashCode ^ snippet.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is NovelSearchMatch &&
+          runtimeType == other.runtimeType &&
+          chapterIndex == other.chapterIndex &&
+          chapterTitle == other.chapterTitle &&
+          snippet == other.snippet;
 }
 
 class NovelTocResult {

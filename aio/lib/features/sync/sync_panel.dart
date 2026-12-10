@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/features/sync/qr_code_dialog.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/src/rust/api/sync.dart';
 
@@ -42,7 +43,26 @@ class SyncPanel extends StatelessWidget {
     if (cats.contains('novel')) names.add('小说');
     if (cats.contains('comic')) names.add('漫画');
     if (cats.contains('music')) names.add('音乐');
-    return names.isEmpty ? '未订阅任何分类' : names.join(' · ');
+    return names.isEmpty ? '未订阅' : names.join(' · ');
+  }
+
+  Future<void> _scanAndJoin(BuildContext context) async {
+    try {
+      final scanned = await QrScannerBridge.scan();
+      if (scanned == null || scanned.trim().isEmpty) return;
+      await sync.connectWithPairingCode(scanned.trim());
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('配对成功')),
+        );
+      }
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('扫码配对失败：${_friendlyError(e)}')),
+        );
+      }
+    }
   }
 
   Future<void> _showConnectServerDialog(BuildContext context) async {
@@ -70,139 +90,130 @@ class SyncPanel extends StatelessWidget {
               children: [
                 Icon(Icons.cloud_outlined, color: Color(0xFF0A84FF), size: 22),
                 SizedBox(width: 10),
-                Text('连接私有云同步', style: TextStyle(fontSize: 18)),
+                Text('连接服务器', style: TextStyle(fontSize: 18)),
               ],
             ),
             content: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 420),
+              constraints: const BoxConstraints(maxWidth: 400),
               child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '输入你自建的 AiO 协调服务器地址。所有书名、进度与文件均在本地端到端加密，服务器无法窥探明文。',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        height: 1.5,
-                        color: scheme.onSurfaceVariant,
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextField(
+                    controller: serverCtrl,
+                    decoration: InputDecoration(
+                      labelText: '协调服务器',
+                      hintText: 'http://IP:18443',
+                      border: const OutlineInputBorder(),
+                      isDense: true,
+                      suffixIcon: IconButton(
+                        tooltip: '粘贴',
+                        icon: const Icon(Icons.content_paste_rounded, size: 18),
+                        onPressed: () async {
+                          final clip = await Clipboard.getData('text/plain');
+                          if (clip?.text != null &&
+                              clip!.text!.trim().isNotEmpty) {
+                            serverCtrl.text = clip.text!.trim();
+                            setModalState(() => errorMsg = null);
+                          }
+                        },
                       ),
                     ),
-                    const SizedBox(height: 14),
-                    TextField(
-                      controller: serverCtrl,
-                      decoration: InputDecoration(
-                        labelText: '协调服务器地址',
-                        hintText: 'http://服务器IP:18443',
-                        border: const OutlineInputBorder(),
-                        isDense: true,
-                        suffixIcon: IconButton(
-                          tooltip: '从剪贴板粘贴',
-                          icon: const Icon(Icons.content_paste_rounded, size: 18),
-                          onPressed: () async {
-                            final clip = await Clipboard.getData('text/plain');
-                            if (clip?.text != null &&
-                                clip!.text!.trim().isNotEmpty) {
-                              serverCtrl.text = clip.text!.trim();
-                              setModalState(() => errorMsg = null);
-                            }
-                          },
-                        ),
-                      ),
-                      onChanged: (v) {
-                        if (relayCtrl.text.trim().isEmpty) {
-                          setModalState(() {});
-                        }
-                      },
+                    onChanged: (_) {
+                      if (relayCtrl.text.trim().isEmpty) {
+                        setModalState(() {});
+                      }
+                    },
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: relayCtrl,
+                    decoration: InputDecoration(
+                      labelText: '中继地址（留空自动）',
+                      hintText: SyncController.deriveDefaultRelayUrl(serverCtrl.text)
+                              .isNotEmpty
+                          ? SyncController.deriveDefaultRelayUrl(serverCtrl.text)
+                          : 'http://IP:18444',
+                      border: const OutlineInputBorder(),
+                      isDense: true,
                     ),
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: relayCtrl,
-                      decoration: InputDecoration(
-                        labelText: '中继地址（留空自动推导）',
-                        hintText: SyncController.deriveDefaultRelayUrl(serverCtrl.text)
-                                .isNotEmpty
-                            ? SyncController.deriveDefaultRelayUrl(serverCtrl.text)
-                            : 'http://服务器IP:18444',
-                        border: const OutlineInputBorder(),
-                        isDense: true,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    InkWell(
-                      borderRadius: BorderRadius.circular(8),
-                      onTap: () =>
-                          setModalState(() => showAdvanced = !showAdvanced),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 4),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              showAdvanced
-                                  ? Icons.expand_less_rounded
-                                  : Icons.expand_more_rounded,
-                              size: 18,
+                  ),
+                  const SizedBox(height: 8),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(8),
+                    onTap: () =>
+                        setModalState(() => showAdvanced = !showAdvanced),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            showAdvanced
+                                ? Icons.expand_less_rounded
+                                : Icons.expand_more_rounded,
+                            size: 18,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            '自定义密钥',
+                            style: TextStyle(
+                              fontSize: 12.5,
                               color: scheme.onSurfaceVariant,
                             ),
-                            const SizedBox(width: 4),
-                            Text(
-                              '高级：手动填入家庭主密钥（首次留空自动生成）',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: scheme.onSurfaceVariant,
-                              ),
-                            ),
-                          ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  if (showAdvanced) ...[
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: keyCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '主密钥（留空自动生成）',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                  ],
+                  if (testMsg != null) ...[
+                    const SizedBox(height: 12),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: (testOk == true
+                                ? const Color(0xFF34C759)
+                                : scheme.error)
+                            .withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        testMsg!,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: testOk == true
+                              ? const Color(0xFF28A745)
+                              : scheme.error,
                         ),
                       ),
                     ),
-                    if (showAdvanced) ...[
-                      const SizedBox(height: 8),
-                      TextField(
-                        controller: keyCtrl,
-                        decoration: const InputDecoration(
-                          labelText: '家庭主密钥（留空自动生成 256-bit 密钥）',
-                          border: OutlineInputBorder(),
-                          isDense: true,
-                        ),
-                      ),
-                    ],
-                    if (testMsg != null) ...[
-                      const SizedBox(height: 12),
-                      Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 8,
-                        ),
-                        decoration: BoxDecoration(
-                          color: (testOk == true
-                                  ? const Color(0xFF34C759)
-                                  : scheme.error)
-                              .withValues(alpha: 0.12),
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Text(
-                          testMsg!,
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: testOk == true
-                                ? const Color(0xFF28A745)
-                                : scheme.error,
-                          ),
-                        ),
-                      ),
-                    ],
-                    if (errorMsg != null) ...[
-                      const SizedBox(height: 10),
-                      Text(
-                        errorMsg!,
-                        style: TextStyle(fontSize: 12.5, color: scheme.error),
-                      ),
-                    ],
                   ],
-                ),
+                  if (errorMsg != null) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      errorMsg!,
+                      style: TextStyle(fontSize: 12.5, color: scheme.error),
+                    ),
+                  ],
+                ],
               ),
+            ),
             actions: [
               TextButton(
                 onPressed: connecting ? null : () => Navigator.pop(ctx),
@@ -235,7 +246,7 @@ class SyncPanel extends StatelessWidget {
                           setModalState(() => testing = false);
                         }
                       },
-                child: Text(testing ? '检测中…' : '测试连接'),
+                child: Text(testing ? '检测中…' : '测试'),
               ),
               FilledButton(
                 onPressed: connecting
@@ -254,9 +265,7 @@ class SyncPanel extends StatelessWidget {
                           if (ctx.mounted) Navigator.pop(ctx);
                           if (context.mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text('已连接私有云 · 可点击「复制配对码」接入手机或平板'),
-                              ),
+                              const SnackBar(content: Text('已连接')),
                             );
                           }
                         } catch (e) {
@@ -269,7 +278,7 @@ class SyncPanel extends StatelessWidget {
                           }
                         }
                       },
-                child: Text(connecting ? '连接中…' : '连接并开启'),
+                child: Text(connecting ? '连接中…' : '连接'),
               ),
             ],
           );
@@ -297,50 +306,64 @@ class SyncPanel extends StatelessWidget {
               children: [
                 Icon(Icons.qr_code_2_rounded, color: Color(0xFF0A84FF), size: 22),
                 SizedBox(width: 10),
-                Text('通过配对码加入', style: TextStyle(fontSize: 18)),
+                Text('配对加入', style: TextStyle(fontSize: 18)),
               ],
             ),
             content: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 420),
+              constraints: const BoxConstraints(maxWidth: 400),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    '在另一台已连接的设备中点击「复制配对码」，粘贴到下方即可一步完成加密配对。',
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      height: 1.5,
-                      color: scheme.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: 12),
                   TextField(
                     controller: codeCtrl,
                     minLines: 2,
                     maxLines: 3,
                     style: const TextStyle(fontSize: 12.5, height: 1.4),
                     decoration: const InputDecoration(
-                      labelText: 'AiO 配对码',
+                      labelText: '配对码',
                       hintText: 'aio://pair?s=...&r=...&k=...',
                       border: OutlineInputBorder(),
                       isDense: true,
                     ),
                   ),
                   const SizedBox(height: 8),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: TextButton.icon(
-                      onPressed: () async {
-                        final clip = await Clipboard.getData('text/plain');
-                        if (clip?.text != null && clip!.text!.trim().isNotEmpty) {
-                          codeCtrl.text = clip.text!.trim();
-                          setModalState(() => errorMsg = null);
-                        }
-                      },
-                      icon: const Icon(Icons.content_paste_rounded, size: 16),
-                      label: const Text('从剪贴板粘贴'),
-                    ),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [
+                      if (QrScannerBridge.isSupported)
+                        TextButton.icon(
+                          onPressed: joining
+                              ? null
+                              : () async {
+                                  try {
+                                    final scanned = await QrScannerBridge.scan();
+                                    if (scanned != null &&
+                                        scanned.trim().isNotEmpty) {
+                                      codeCtrl.text = scanned.trim();
+                                      setModalState(() => errorMsg = null);
+                                    }
+                                  } catch (e) {
+                                    setModalState(
+                                      () => errorMsg = _friendlyError(e),
+                                    );
+                                  }
+                                },
+                          icon: const Icon(Icons.qr_code_scanner_rounded, size: 16),
+                          label: const Text('扫码'),
+                        ),
+                      TextButton.icon(
+                        onPressed: () async {
+                          final clip = await Clipboard.getData('text/plain');
+                          if (clip?.text != null && clip!.text!.trim().isNotEmpty) {
+                            codeCtrl.text = clip.text!.trim();
+                            setModalState(() => errorMsg = null);
+                          }
+                        },
+                        icon: const Icon(Icons.content_paste_rounded, size: 16),
+                        label: const Text('粘贴'),
+                      ),
+                    ],
                   ),
                   if (errorMsg != null) ...[
                     const SizedBox(height: 6),
@@ -370,9 +393,7 @@ class SyncPanel extends StatelessWidget {
                           if (ctx.mounted) Navigator.pop(ctx);
                           if (context.mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text('配对成功 · 正在查询在线设备并自动同步'),
-                              ),
+                              const SnackBar(content: Text('配对成功')),
                             );
                           }
                         } catch (e) {
@@ -385,7 +406,7 @@ class SyncPanel extends StatelessWidget {
                           }
                         }
                       },
-                child: Text(joining ? '配对中…' : '立即加入'),
+                child: Text(joining ? '连接中…' : '加入'),
               ),
             ],
           );
@@ -398,10 +419,8 @@ class SyncPanel extends StatelessWidget {
     final choice = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('断开私有云同步？'),
-        content: const Text(
-          '断开后本机将回到纯本地离线模式，所有本地文件与阅读进度均完整保留。',
-        ),
+        title: const Text('断开同步？'),
+        content: const Text('本地文件与进度均会保留。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
@@ -409,11 +428,11 @@ class SyncPanel extends StatelessWidget {
           ),
           OutlinedButton(
             onPressed: () => Navigator.pop(ctx, 'forget'),
-            child: const Text('断开并清除配置'),
+            child: const Text('断开并清除'),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(ctx, 'pause'),
-            child: const Text('仅断开连接'),
+            child: const Text('仅断开'),
           ),
         ],
       ),
@@ -425,17 +444,10 @@ class SyncPanel extends StatelessWidget {
     }
   }
 
-  Future<void> _copyPairingCode(BuildContext context) async {
+  Future<void> _showPairingCode(BuildContext context) async {
     final uri = sync.buildPairingUri();
     if (uri.isEmpty) return;
-    await Clipboard.setData(ClipboardData(text: uri));
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('配对码已复制（包含服务器地址与 256-bit 加密主密钥，请仅用于自己的设备）'),
-        ),
-      );
-    }
+    await QrCodePairingDialog.show(context, uri);
   }
 
   @override
@@ -466,22 +478,13 @@ class SyncPanel extends StatelessWidget {
                       ),
                       const SizedBox(width: 10),
                       const Text(
-                        '纯本地离线模式（未连接私有云）',
+                        '未连接',
                         style: TextStyle(
                           fontWeight: FontWeight.w600,
                           fontSize: 14.5,
                         ),
                       ),
                     ],
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    '软件默认零联网运行，不会自动连接任何外部服务器。需要多端同步时，可手动连接自己的私有服务器，或粘贴已有设备的配对码。',
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      height: 1.5,
-                      color: scheme.onSurfaceVariant,
-                    ),
                   ),
                   const SizedBox(height: 14),
                   Wrap(
@@ -493,14 +496,22 @@ class SyncPanel extends StatelessWidget {
                             ? null
                             : () => _showConnectServerDialog(context),
                         icon: const Icon(Icons.cloud_outlined, size: 18),
-                        label: const Text('连接私有服务器'),
+                        label: const Text('连接服务器'),
                       ),
-                      FilledButton.tonalIcon(
+                      if (QrScannerBridge.isSupported)
+                        FilledButton.tonalIcon(
+                          onPressed: sync.isBusy
+                              ? null
+                              : () => _scanAndJoin(context),
+                          icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                          label: const Text('扫码加入'),
+                        ),
+                      OutlinedButton.icon(
                         onPressed: sync.isBusy
                             ? null
                             : () => _showJoinPairingDialog(context),
                         icon: const Icon(Icons.qr_code_2_rounded, size: 18),
-                        label: const Text('输入配对码加入'),
+                        label: const Text('配对码'),
                       ),
                       if (d.hasCloudConfig)
                         OutlinedButton.icon(
@@ -540,16 +551,16 @@ class SyncPanel extends StatelessWidget {
         final String phaseLabel;
         if (st.phase == 'syncing') {
           dotColor = const Color(0xFF0A84FF);
-          phaseLabel = st.activeTransfer ?? '正在静默同步…';
+          phaseLabel = st.activeTransfer ?? '同步中…';
         } else if (st.wsConnected) {
           dotColor = const Color(0xFF34C759);
-          phaseLabel = '私有云实时在线 · P2P 优先 + 中继兜底';
+          phaseLabel = '在线';
         } else if (st.phase == 'error') {
           dotColor = scheme.error;
-          phaseLabel = '连接异常，正在后台自动重连';
+          phaseLabel = '连接异常';
         } else {
           dotColor = const Color(0xFFFF9F0A);
-          phaseLabel = '正在建立加密通道…';
+          phaseLabel = '重连中…';
         }
 
         return Card(
@@ -590,15 +601,14 @@ class SyncPanel extends StatelessWidget {
                         ),
                       ),
                     ),
+                    Text(
+                      _formatHost(d.syncServerUrl),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
                   ],
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  '节点：${_formatHost(d.syncServerUrl)} · 端到端加密 (XChaCha20 + iroh QUIC)',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: scheme.onSurfaceVariant,
-                  ),
                 ),
                 if (st.lastError != null && st.lastError!.isNotEmpty) ...[
                   const SizedBox(height: 10),
@@ -639,9 +649,9 @@ class SyncPanel extends StatelessWidget {
                   runSpacing: 8,
                   children: [
                     FilledButton.tonalIcon(
-                      onPressed: () => _copyPairingCode(context),
-                      icon: const Icon(Icons.copy_rounded, size: 17),
-                      label: const Text('复制配对码'),
+                      onPressed: () => _showPairingCode(context),
+                      icon: const Icon(Icons.qr_code_2_rounded, size: 17),
+                      label: const Text('配对码'),
                     ),
                     OutlinedButton.icon(
                       onPressed: sync.triggerNow,
@@ -653,16 +663,16 @@ class SyncPanel extends StatelessWidget {
                           ? null
                           : () => _confirmDisconnect(context),
                       icon: const Icon(Icons.link_off_rounded, size: 17),
-                      label: const Text('断开同步'),
+                      label: const Text('断开'),
                     ),
                   ],
                 ),
                 if (st.devices.isNotEmpty) ...[
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 14),
                   const Divider(),
                   const SizedBox(height: 8),
                   Text(
-                    '已配对设备（${st.devices.where((x) => x.online).length}/${st.devices.length} 在线）',
+                    '设备 (${st.devices.where((x) => x.online).length}/${st.devices.length})',
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
@@ -685,7 +695,7 @@ class SyncPanel extends StatelessWidget {
                       borderRadius: BorderRadius.circular(10),
                     ),
                     child: Text(
-                      '有 ${st.pendingOfflineItems.length} 项媒体等待离线源设备上线后自动同步',
+                      '${st.pendingOfflineItems.length} 项待源设备上线',
                       style: const TextStyle(
                         fontSize: 12.5,
                         color: Color(0xFF0A84FF),

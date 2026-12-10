@@ -1,5 +1,6 @@
 param(
     [string]$Notes = "AiO release update",
+    [string]$WinSourceDir = "",
     [switch]$UploadToGitHub
 )
 
@@ -22,13 +23,14 @@ $tagName = "v$versionName+$versionCode"
 Write-Host "Packaging AiO release $tagName ..." -ForegroundColor Cyan
 
 # Package clean Windows portable zip (strictly excluding user's Library/ and config/)
-if (Test-Path $winDir) {
+$srcWin = if ($WinSourceDir -and (Test-Path $WinSourceDir)) { $WinSourceDir } else { $winDir }
+if (Test-Path $srcWin) {
     $stageDir = Join-Path $env:TEMP ("aio_win_stage_" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
     try {
-        Copy-Item -Force "$winDir\*.exe" $stageDir
-        Copy-Item -Force "$winDir\*.dll" $stageDir
-        Copy-Item -Recurse -Force "$winDir\data" (Join-Path $stageDir "data")
+        Copy-Item -Force "$srcWin\*.exe" $stageDir
+        Copy-Item -Force "$srcWin\*.dll" $stageDir
+        Copy-Item -Recurse -Force "$srcWin\data" (Join-Path $stageDir "data")
         if (Test-Path $winZipPath) { Remove-Item -Force $winZipPath }
         Compress-Archive -Path "$stageDir\*" -DestinationPath $winZipPath -CompressionLevel Optimal
     } finally {

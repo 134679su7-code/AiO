@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/aio_brand_icon.dart';
 import 'package:aio/core/widgets/library_welcome_card.dart';
 import 'package:aio/features/sync/sync_controller.dart';
@@ -57,7 +58,7 @@ class _SettingsTabState extends State<SettingsTab> {
     await _checkAndroidPerm();
     if (mounted && !status.isGranted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请在系统设置中授予 AiO「所有文件访问权限」以直读本地目录')),
+        const SnackBar(content: Text('请在系统设置中授予「所有文件访问权限」')),
       );
       await openAppSettings();
     }
@@ -70,7 +71,7 @@ class _SettingsTabState extends State<SettingsTab> {
       await widget.sync.reloadIfRunning();
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已切换到本地目录：$picked')),
+          SnackBar(content: Text('已切换目录：$picked')),
         );
       }
     }
@@ -92,7 +93,7 @@ class _SettingsTabState extends State<SettingsTab> {
     final val = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('修改本机设备名'),
+        title: const Text('设备名称'),
         content: TextField(
           controller: ctrl,
           autofocus: true,
@@ -121,6 +122,8 @@ class _SettingsTabState extends State<SettingsTab> {
     final scheme = Theme.of(context).colorScheme;
     final g = state.global;
     final d = state.device;
+    final isPortable = d.libraryRootPath.startsWith('./') ||
+        d.libraryRootPath.startsWith('.\\');
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(20, 12, 20, 120),
@@ -149,34 +152,21 @@ class _SettingsTabState extends State<SettingsTab> {
                 ),
                 const SizedBox(height: 18),
 
-                if (Platform.isAndroid) ...[
-                  _SectionHeader(title: '安卓本地权限'),
+                if (Platform.isAndroid && _hasAndroidStoragePerm != true) ...[
                   Card(
                     child: ListTile(
-                      leading: Icon(
-                        _hasAndroidStoragePerm == true
-                            ? Icons.verified_user_outlined
-                            : Icons.folder_off_outlined,
-                        color: _hasAndroidStoragePerm == true
-                            ? Colors.green
-                            : scheme.error,
-                      ),
-                      title: const Text('所有文件访问权限'),
-                      subtitle: Text(
-                        _hasAndroidStoragePerm == true
-                            ? '已授权，可直接高速读取本地目录'
-                            : '未授权，点击授予以直读本地存储目录',
-                      ),
+                      leading: Icon(Icons.folder_off_outlined, color: scheme.error),
+                      title: const Text('文件访问权限'),
                       trailing: FilledButton.tonal(
                         onPressed: _requestAndroidPerm,
-                        child: Text(_hasAndroidStoragePerm == true ? '已就绪' : '去授权'),
+                        child: const Text('授权'),
                       ),
                     ),
                   ),
-                  const SizedBox(height: 20),
+                  const SizedBox(height: 16),
                 ],
 
-                _SectionHeader(title: '本地媒体库目录（纯原目录直读）'),
+                const _SectionHeader(title: '媒体库'),
                 Card(
                   child: Padding(
                     padding: const EdgeInsets.all(16),
@@ -188,25 +178,43 @@ class _SettingsTabState extends State<SettingsTab> {
                             Icon(Icons.folder_outlined, color: scheme.primary),
                             const SizedBox(width: 10),
                             Expanded(
-                              child: Text(
-                                d.libraryRootPath.isEmpty
-                                    ? '尚未指定本地目录'
-                                    : (d.libraryRootPath.startsWith('./')
-                                        ? '${d.libraryRootPath}（便携目录：${state.resolvedLibraryRootPath}）'
-                                        : state.resolvedLibraryRootPath),
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w500,
-                                  fontSize: 14,
+                              child: Tooltip(
+                                message: state.resolvedLibraryRootPath,
+                                child: Row(
+                                  children: [
+                                    Flexible(
+                                      child: Text(
+                                        d.libraryRootPath.isEmpty
+                                            ? '未设置目录'
+                                            : (isPortable
+                                                ? d.libraryRootPath
+                                                : state.resolvedLibraryRootPath),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontWeight: FontWeight.w500,
+                                          fontSize: 14,
+                                        ),
+                                      ),
+                                    ),
+                                    if (isPortable) ...[
+                                      const SizedBox(width: 8),
+                                      _MicroTag(
+                                        label: '便携',
+                                        color: scheme.primary,
+                                      ),
+                                    ],
+                                  ],
                                 ),
                               ),
                             ),
                           ],
                         ),
-                        const SizedBox(height: 8),
+                        const SizedBox(height: 6),
                         Text(
                           state.library == null
-                              ? '标准结构：Music/ · Novels/ · Comics/（也兼容平铺目录）'
-                              : '已索引：${state.tracks.length} 首音乐 · ${state.novels.length} 本小说 · ${state.comics.length} 部漫画',
+                              ? 'Music · Novels · Comics'
+                              : '${state.tracks.length} 音乐 · ${state.novels.length} 小说 · ${state.comics.length} 漫画',
                           style: TextStyle(
                             fontSize: 12.5,
                             color: scheme.onSurfaceVariant,
@@ -233,7 +241,10 @@ class _SettingsTabState extends State<SettingsTab> {
                               ),
                             OutlinedButton.icon(
                               onPressed: _showManualPathDialog,
-                              icon: const Icon(Icons.edit_location_alt_outlined, size: 18),
+                              icon: const Icon(
+                                Icons.edit_location_alt_outlined,
+                                size: 18,
+                              ),
                               label: const Text('手动输入'),
                             ),
                             OutlinedButton.icon(
@@ -250,22 +261,30 @@ class _SettingsTabState extends State<SettingsTab> {
                   ),
                 ),
 
-                const SizedBox(height: 24),
+                const SizedBox(height: 22),
 
-                _SectionHeader(title: '私有云与多端同步（手动开启 · 端到端加密）'),
+                const _SectionHeader(
+                  title: '云同步',
+                  badge: 'E2EE',
+                  badgeIcon: Icons.lock_outline_rounded,
+                ),
                 SyncPanel(appState: state, sync: widget.sync),
                 const SizedBox(height: 12),
                 AppUpdateCard(updater: widget.updater),
 
-                const SizedBox(height: 24),
+                const SizedBox(height: 22),
 
-                _SectionHeader(title: '全局外观与阅读默认（全端同步设置）'),
+                const _SectionHeader(
+                  title: '外观与阅读',
+                  badge: '多端同步',
+                  badgeIcon: Icons.cloud_done_outlined,
+                ),
                 Card(
                   child: Column(
                     children: [
                       _ResponsiveSegmentedTile(
                         icon: Icons.palette_outlined,
-                        title: '应用主题',
+                        title: '主题',
                         control: SegmentedButton<String>(
                           segments: const [
                             ButtonSegment(value: 'system', label: Text('自动')),
@@ -281,8 +300,7 @@ class _SettingsTabState extends State<SettingsTab> {
                       const Divider(),
                       _ResponsiveSegmentedTile(
                         icon: Icons.view_day_outlined,
-                        title: '漫画默认阅读模式',
-                        subtitle: '单部漫画可在阅读器内单独覆盖',
+                        title: '漫画模式',
                         control: SegmentedButton<String>(
                           segments: const [
                             ButtonSegment(value: 'webtoon', label: Text('条漫')),
@@ -298,8 +316,7 @@ class _SettingsTabState extends State<SettingsTab> {
                       const Divider(),
                       SwitchListTile(
                         secondary: const Icon(Icons.delete_sweep_outlined),
-                        title: const Text('删除操作全端同步'),
-                        subtitle: const Text('通过删除墓碑机制同步至其他在线设备'),
+                        title: const Text('同步删除'),
                         value: g.syncDeleteEnabled,
                         onChanged: (v) async {
                           await state.updateGlobal(
@@ -311,8 +328,7 @@ class _SettingsTabState extends State<SettingsTab> {
                       const Divider(),
                       SwitchListTile(
                         secondary: const Icon(Icons.restore_from_trash_outlined),
-                        title: const Text('删除前移入本地 .trash 缓冲'),
-                        subtitle: const Text('防误删安全网，关闭则直接移除文件'),
+                        title: const Text('删除移入回收站'),
                         value: g.useLocalTrash,
                         onChanged: (v) async {
                           await state.updateGlobal(
@@ -325,15 +341,19 @@ class _SettingsTabState extends State<SettingsTab> {
                   ),
                 ),
 
-                const SizedBox(height: 24),
+                const SizedBox(height: 22),
 
-                _SectionHeader(title: '本机专属设置（仅当前设备生效 · 绝不同步）'),
+                const _SectionHeader(
+                  title: '本机',
+                  badge: '仅本机',
+                  badgeIcon: Icons.devices_outlined,
+                ),
                 Card(
                   child: Column(
                     children: [
                       ListTile(
-                        leading: const Icon(Icons.devices_outlined),
-                        title: const Text('本机名称'),
+                        leading: const Icon(Icons.badge_outlined),
+                        title: const Text('设备名称'),
                         subtitle: Text(d.deviceName),
                         trailing: TextButton(
                           onPressed: _editDeviceName,
@@ -342,10 +362,21 @@ class _SettingsTabState extends State<SettingsTab> {
                       ),
                       if (Platform.isWindows) ...[
                         const Divider(),
+                        SwitchListTile(
+                          secondary: const Icon(Icons.south_east_rounded),
+                          title: const Text('关闭时最小化到托盘'),
+                          value: d.minimizeToTrayOnClose,
+                          onChanged: (v) async {
+                            await state.updateDevice(
+                              d.copyWith(minimizeToTrayOnClose: v),
+                            );
+                            await WindowChrome.syncMinimizeToTray(v);
+                          },
+                        ),
+                        const Divider(),
                         _ResponsiveSegmentedTile(
                           icon: Icons.file_download_outlined,
-                          title: '桌面拖拽导入方式',
-                          subtitle: '仅 Windows 桌面端生效',
+                          title: '拖入方式',
                           control: SegmentedButton<String>(
                             segments: const [
                               ButtonSegment(value: 'ask', label: Text('询问')),
@@ -362,11 +393,11 @@ class _SettingsTabState extends State<SettingsTab> {
                       const Divider(),
                       ListTile(
                         leading: const Icon(Icons.font_download_outlined),
-                        title: const Text('外挂自定义字体'),
+                        title: const Text('字体'),
                         subtitle: Text(
-                          state.availableCustomFonts.isEmpty
-                              ? '将 .ttf / .otf 放入 config/fonts 目录即可自动加载'
-                              : '当前：${d.customFontFamily.isEmpty ? "默认 (Roboto Mono + 系统黑体)" : d.customFontFamily}',
+                          d.customFontFamily.isEmpty
+                              ? '默认'
+                              : d.customFontFamily,
                         ),
                         trailing: Row(
                           mainAxisSize: MainAxisSize.min,
@@ -393,15 +424,13 @@ class _SettingsTabState extends State<SettingsTab> {
                             if (Platform.isWindows &&
                                 state.customFontsDirPath.isNotEmpty)
                               TextButton(
-                                onPressed: () async {
-                                  await state.openFolderInExplorer(
-                                    state.customFontsDirPath,
-                                  );
-                                },
-                                child: const Text('打开目录'),
+                                onPressed: () => state.openFolderInExplorer(
+                                  state.customFontsDirPath,
+                                ),
+                                child: const Text('字体目录'),
                               ),
                             IconButton(
-                              tooltip: '刷新字体目录',
+                              tooltip: '刷新',
                               icon: const Icon(Icons.refresh_rounded, size: 18),
                               onPressed: () => state.reloadCustomFonts(),
                             ),
@@ -409,40 +438,63 @@ class _SettingsTabState extends State<SettingsTab> {
                         ),
                       ),
                       const Divider(),
-                      SwitchListTile(
-                        secondary: const Icon(Icons.menu_book_outlined),
-                        title: const Text('本机同步小说'),
-                        value: d.syncNovels,
-                        onChanged: (v) async {
-                          await state.updateDevice(d.copyWith(syncNovels: v));
-                          await widget.sync.reloadIfRunning();
-                        },
-                      ),
-                      const Divider(),
-                      SwitchListTile(
-                        secondary: const Icon(Icons.auto_stories_outlined),
-                        title: const Text('本机同步漫画'),
-                        value: d.syncComics,
-                        onChanged: (v) async {
-                          await state.updateDevice(d.copyWith(syncComics: v));
-                          await widget.sync.reloadIfRunning();
-                        },
-                      ),
-                      const Divider(),
-                      SwitchListTile(
-                        secondary: const Icon(Icons.music_note_outlined),
-                        title: const Text('本机同步音乐'),
-                        value: d.syncMusic,
-                        onChanged: (v) async {
-                          await state.updateDevice(d.copyWith(syncMusic: v));
-                          await widget.sync.reloadIfRunning();
-                        },
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.sync_alt_rounded,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 16),
+                            const Text('同步范围', style: TextStyle(fontSize: 15)),
+                            const Spacer(),
+                            Wrap(
+                              spacing: 8,
+                              children: [
+                                FilterChip(
+                                  label: const Text('小说'),
+                                  selected: d.syncNovels,
+                                  visualDensity: VisualDensity.compact,
+                                  onSelected: (v) async {
+                                    await state.updateDevice(
+                                      d.copyWith(syncNovels: v),
+                                    );
+                                    await widget.sync.reloadIfRunning();
+                                  },
+                                ),
+                                FilterChip(
+                                  label: const Text('漫画'),
+                                  selected: d.syncComics,
+                                  visualDensity: VisualDensity.compact,
+                                  onSelected: (v) async {
+                                    await state.updateDevice(
+                                      d.copyWith(syncComics: v),
+                                    );
+                                    await widget.sync.reloadIfRunning();
+                                  },
+                                ),
+                                FilterChip(
+                                  label: const Text('音乐'),
+                                  selected: d.syncMusic,
+                                  visualDensity: VisualDensity.compact,
+                                  onSelected: (v) async {
+                                    await state.updateDevice(
+                                      d.copyWith(syncMusic: v),
+                                    );
+                                    await widget.sync.reloadIfRunning();
+                                  },
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
                       ),
                       if (Platform.isAndroid) ...[
                         const Divider(),
                         SwitchListTile(
                           secondary: const Icon(Icons.volume_up_outlined),
-                          title: const Text('小说阅读支持音量键翻页'),
+                          title: const Text('音量键翻页'),
                           value: d.novelVolumeKeyTurn,
                           onChanged: (v) => state.updateDevice(
                             d.copyWith(novelVolumeKeyTurn: v),
@@ -451,8 +503,16 @@ class _SettingsTabState extends State<SettingsTab> {
                         const Divider(),
                         SwitchListTile(
                           secondary: const Icon(Icons.wifi_outlined),
-                          title: const Text('仅 Wi-Fi 自动拉取大体积漫画与无损音乐'),
-                          subtitle: const Text('移动流量下仅同步清单与阅读进度（>5MB 暂缓）'),
+                          title: Row(
+                            children: [
+                              const Flexible(child: Text('仅 Wi-Fi 同步大文件')),
+                              const SizedBox(width: 8),
+                              _MicroTag(
+                                label: '>5MB',
+                                color: scheme.onSurfaceVariant,
+                              ),
+                            ],
+                          ),
                           value: d.wifiOnlyLargeSync,
                           onChanged: (v) async {
                             await state.updateDevice(
@@ -474,16 +534,54 @@ class _SettingsTabState extends State<SettingsTab> {
   }
 }
 
+class _MicroTag extends StatelessWidget {
+  final String label;
+  final Color color;
+  final IconData? icon;
+
+  const _MicroTag({
+    required this.label,
+    required this.color,
+    this.icon,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (icon != null) ...[
+            Icon(icon, size: 11, color: color),
+            const SizedBox(width: 3),
+          ],
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w600,
+              color: color,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _ResponsiveSegmentedTile extends StatelessWidget {
   final IconData icon;
   final String title;
-  final String? subtitle;
   final Widget control;
 
   const _ResponsiveSegmentedTile({
     required this.icon,
     required this.title,
-    this.subtitle,
     required this.control,
   });
 
@@ -494,7 +592,6 @@ class _ResponsiveSegmentedTile extends StatelessWidget {
       return ListTile(
         leading: Icon(icon),
         title: Text(title),
-        subtitle: subtitle != null ? Text(subtitle!) : null,
         trailing: control,
       );
     }
@@ -510,23 +607,9 @@ class _ResponsiveSegmentedTile extends StatelessWidget {
               Icon(icon, color: scheme.onSurfaceVariant),
               const SizedBox(width: 14),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      style: Theme.of(context).textTheme.bodyLarge,
-                    ),
-                    if (subtitle != null) ...[
-                      const SizedBox(height: 2),
-                      Text(
-                        subtitle!,
-                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                              color: scheme.onSurfaceVariant,
-                            ),
-                      ),
-                    ],
-                  ],
+                child: Text(
+                  title,
+                  style: Theme.of(context).textTheme.bodyLarge,
                 ),
               ),
             ],
@@ -541,20 +624,40 @@ class _ResponsiveSegmentedTile extends StatelessWidget {
 
 class _SectionHeader extends StatelessWidget {
   final String title;
-  const _SectionHeader({required this.title});
+  final String? badge;
+  final IconData? badgeIcon;
+
+  const _SectionHeader({
+    required this.title,
+    this.badge,
+    this.badgeIcon,
+  });
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     return Padding(
       padding: const EdgeInsets.only(left: 4, bottom: 8),
-      child: Text(
-        title,
-        style: TextStyle(
-          fontSize: 13,
-          fontWeight: FontWeight.w600,
-          color: Theme.of(context).colorScheme.onSurfaceVariant,
-          letterSpacing: 0.2,
-        ),
+      child: Row(
+        children: [
+          Text(
+            title,
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              color: scheme.onSurfaceVariant,
+              letterSpacing: 0.2,
+            ),
+          ),
+          if (badge != null) ...[
+            const SizedBox(width: 8),
+            _MicroTag(
+              label: badge!,
+              icon: badgeIcon,
+              color: scheme.onSurfaceVariant,
+            ),
+          ],
+        ],
       ),
     );
   }

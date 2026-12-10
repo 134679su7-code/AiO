@@ -71,6 +71,13 @@ pub struct NovelChapterContent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NovelSearchMatch {
+    pub chapter_index: u32,
+    pub chapter_title: String,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComicSeries {
     pub id: String,
     pub title: String,

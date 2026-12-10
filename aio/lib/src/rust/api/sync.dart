@@ -347,12 +347,15 @@ class SyncTransferItem {
   final String title;
   final String relPath;
 
-  /// "downloading" | "queued" | "completed" | "offline" | "failed"
+  /// "downloading" | "queued" | "completed" | "offline" | "wifi_wait" | "failed"
   final String state;
   final BigInt transferredBytes;
   final BigInt totalBytes;
   final BigInt speedBps;
   final String sourceDevice;
+
+  /// "direct" (P2P UDP) | "relay" (VPS relay) | ""
+  final String routeKind;
   final String? error;
   final PlatformInt64 updatedAtMs;
 
@@ -366,6 +369,7 @@ class SyncTransferItem {
     required this.totalBytes,
     required this.speedBps,
     required this.sourceDevice,
+    required this.routeKind,
     this.error,
     required this.updatedAtMs,
   });
@@ -381,6 +385,7 @@ class SyncTransferItem {
       totalBytes.hashCode ^
       speedBps.hashCode ^
       sourceDevice.hashCode ^
+      routeKind.hashCode ^
       error.hashCode ^
       updatedAtMs.hashCode;
 
@@ -398,6 +403,7 @@ class SyncTransferItem {
           totalBytes == other.totalBytes &&
           speedBps == other.speedBps &&
           sourceDevice == other.sourceDevice &&
+          routeKind == other.routeKind &&
           error == other.error &&
           updatedAtMs == other.updatedAtMs;
 }

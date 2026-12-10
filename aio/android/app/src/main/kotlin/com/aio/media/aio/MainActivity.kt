@@ -1,10 +1,15 @@
 package com.aio.media.aio
 
+import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.os.Build
 import android.view.KeyEvent
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -12,8 +17,14 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 
 class MainActivity : AudioServiceActivity() {
+    companion object {
+        private const val REQ_CAMERA_PERM = 9401
+        private const val REQ_SCAN_QR = 9402
+    }
+
     private var volumeChannel: MethodChannel? = null
     private var interceptVolumeKeys: Boolean = false
+    private var pendingQrResult: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -99,6 +110,73 @@ class MainActivity : AudioServiceActivity() {
                     }
                 }
                 else -> result.notImplemented()
+            }
+        }
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.aio.media.aio/qr_scanner"
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "scanQr" -> {
+                    if (pendingQrResult != null) {
+                        result.error("BUSY", "扫码器正在运行", null)
+                        return@setMethodCallHandler
+                    }
+                    pendingQrResult = result
+                    if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+                        PackageManager.PERMISSION_GRANTED
+                    ) {
+                        launchQrScanner()
+                    } else {
+                        ActivityCompat.requestPermissions(
+                            this,
+                            arrayOf(Manifest.permission.CAMERA),
+                            REQ_CAMERA_PERM
+                        )
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    private fun launchQrScanner() {
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(Intent(this, QrScanActivity::class.java), REQ_SCAN_QR)
+        } catch (e: Exception) {
+            pendingQrResult?.error("SCAN_ERR", e.message, null)
+            pendingQrResult = null
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_CAMERA_PERM) {
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                launchQrScanner()
+            } else {
+                pendingQrResult?.error("PERM_DENIED", "未授予相机权限", null)
+                pendingQrResult = null
+            }
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_SCAN_QR) {
+            val cb = pendingQrResult
+            pendingQrResult = null
+            if (resultCode == Activity.RESULT_OK) {
+                cb?.success(data?.getStringExtra("qr"))
+            } else {
+                cb?.success(null)
             }
         }
     }

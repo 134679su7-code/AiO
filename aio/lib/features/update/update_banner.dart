@@ -81,17 +81,19 @@ class AppUpdateCard extends StatelessWidget {
                               fontWeight: FontWeight.w600,
                             ),
                           ),
-                          const SizedBox(height: 2),
-                          Text(
-                            updater.statusMessage ??
-                                '经由你的私有云加速转发 GitHub Release 更新',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: updater.phase == UpdatePhase.error
-                                  ? scheme.error
-                                  : scheme.onSurfaceVariant,
+                          if (updater.statusMessage != null &&
+                              updater.statusMessage!.isNotEmpty) ...[
+                            const SizedBox(height: 2),
+                            Text(
+                              updater.statusMessage!,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: updater.phase == UpdatePhase.error
+                                    ? scheme.error
+                                    : scheme.onSurfaceVariant,
+                              ),
                             ),
-                          ),
+                          ],
                         ],
                       ),
                     ),

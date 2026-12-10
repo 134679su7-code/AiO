@@ -236,6 +236,26 @@ async fn handle_pull_stream(
     Ok(())
 }
 
+fn detect_route_kind(conn: &iroh::endpoint::Connection) -> String {
+    let paths = conn.paths();
+    for p in paths.iter() {
+        if p.is_selected() {
+            if p.is_ip() {
+                return "direct".to_string();
+            } else if p.is_relay() {
+                return "relay".to_string();
+            }
+        }
+    }
+    if paths.iter().any(|p| p.is_ip()) {
+        "direct".to_string()
+    } else if paths.iter().any(|p| p.is_relay()) {
+        "relay".to_string()
+    } else {
+        String::new()
+    }
+}
+
 pub async fn pull_item_from_peer<F>(
     endpoint: &Endpoint,
     peer_addr_json: &str,
@@ -245,9 +265,9 @@ pub async fn pull_item_from_peer<F>(
     is_dir: bool,
     sidecars: Vec<String>,
     mut on_progress: F,
-) -> Result<()>
+) -> Result<String>
 where
-    F: FnMut(u64, u64, u64),
+    F: FnMut(u64, u64, u64, &str),
 {
     let peer_addr: EndpointAddr = serde_json::from_str(peer_addr_json)
         .map_err(|e| anyhow!("解析对端 iroh 地址失败: {}", e))?;
@@ -295,7 +315,8 @@ where
     let started_at = Instant::now();
     let mut last_emit = Instant::now();
     let mut last_emit_bytes: u64 = 0;
-    on_progress(0, total_bytes, 0);
+    let mut route_kind = detect_route_kind(&conn);
+    on_progress(0, total_bytes, 0, &route_kind);
 
     let mut buf = vec![0u8; 64 * 1024];
     for (idx, meta) in resp.files.iter().enumerate() {
@@ -345,7 +366,8 @@ where
                 } else {
                     avg_bps
                 };
-                on_progress(transferred_bytes, total_bytes, smooth_bps);
+                route_kind = detect_route_kind(&conn);
+                on_progress(transferred_bytes, total_bytes, smooth_bps, &route_kind);
                 last_emit = Instant::now();
                 last_emit_bytes = transferred_bytes;
             }
@@ -370,8 +392,9 @@ where
 
     let elapsed_ms = started_at.elapsed().as_millis().max(1) as u64;
     let final_bps = total_bytes.saturating_mul(1000) / elapsed_ms;
-    on_progress(total_bytes, total_bytes, final_bps);
+    route_kind = detect_route_kind(&conn);
+    on_progress(total_bytes, total_bytes, final_bps, &route_kind);
 
     conn.close(0u32.into(), b"done");
-    Ok(())
+    Ok(route_kind)
 }

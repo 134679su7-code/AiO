@@ -824,20 +824,40 @@ async fn perform_sync_cycle(
     }
     device_infos.sort_by(|a, b| b.is_self.cmp(&a.is_self).then_with(|| b.online.cmp(&a.online)));
 
-    // 4. Decrypt remote GlobalState if newer than local
+    // 4. Decrypt remote GlobalState if newer than local, then ACK so coordinator purges once all devices sync
     if let Some(gs) = &snapshot.global_state {
         let current_known_rev = get_status().remote_state_revision;
+        let mut should_ack = false;
         if gs.revision > current_known_rev && gs.updated_by != cfg.device_id {
             if let Ok(plain_json) = crypto::decrypt_str(&cfg.family_key, &gs.enc_payload) {
                 update_status(|s| {
                     s.remote_state_revision = gs.revision;
                     s.remote_state_json = Some(plain_json);
                 });
+                should_ack = true;
             }
         } else if gs.revision > current_known_rev {
             update_status(|s| {
                 s.remote_state_revision = gs.revision;
             });
+            should_ack = true;
+        } else {
+            // Already up-to-date on this revision; still ACK so server can purge the blob cleanly
+            should_ack = true;
+        }
+
+        if should_ack {
+            let ack_body = serde_json::json!({
+                "device_id": cfg.device_id,
+                "revision": gs.revision,
+            });
+            let _ = session
+                .http
+                .post(format!("{}/api/v1/state/ack", cfg.server_url))
+                .header("Authorization", format!("Bearer {}", session.auth_token))
+                .json(&ack_body)
+                .send()
+                .await;
         }
     }
 
@@ -969,6 +989,7 @@ async fn perform_sync_cycle(
                 total_bytes: item.size_bytes,
                 speed_bps: 0,
                 source_device: primary_source,
+                route_kind: String::new(),
                 error: Some("等待 Wi-Fi（移动流量已暂缓拉取大文件）".to_string()),
                 updated_at_ms: util::now_ms(),
             });
@@ -1016,6 +1037,7 @@ async fn perform_sync_cycle(
                 total_bytes: job.item.size_bytes,
                 speed_bps: 0,
                 source_device: primary_source,
+                route_kind: String::new(),
                 error: None,
                 updated_at_ms: now_ts,
             });
@@ -1031,6 +1053,7 @@ async fn perform_sync_cycle(
                 total_bytes: off.size_bytes,
                 speed_bps: 0,
                 source_device: off.holder_names.join(" / "),
+                route_kind: String::new(),
                 error: None,
                 updated_at_ms: now_ts,
             });
@@ -1068,6 +1091,7 @@ async fn perform_sync_cycle(
         });
 
         let mut pulled = false;
+        let mut final_route = String::new();
         let mut last_err_msg: Option<String> = None;
 
         for (_, holder_name, peer_addr_json) in &job.online_holders {
@@ -1078,6 +1102,7 @@ async fn perform_sync_cycle(
                     t.source_device = holder_cb.clone();
                     t.transferred_bytes = 0;
                     t.speed_bps = 0;
+                    t.route_kind.clear();
                 }
             });
 
@@ -1089,7 +1114,7 @@ async fn perform_sync_cycle(
                 &item.content_hash,
                 item.is_dir,
                 meta.sidecars.clone(),
-                |done_bytes, total_bytes, speed_bps| {
+                |done_bytes, total_bytes, speed_bps, route_kind| {
                     update_status(|s| {
                         if let Some(t) =
                             s.transfer_tasks.iter_mut().find(|t| t.item_id == item_id_cb)
@@ -1099,6 +1124,9 @@ async fn perform_sync_cycle(
                                 t.total_bytes = total_bytes;
                             }
                             t.speed_bps = speed_bps;
+                            if !route_kind.is_empty() {
+                                t.route_kind = route_kind.to_string();
+                            }
                             t.updated_at_ms = util::now_ms();
                         }
                     });
@@ -1106,8 +1134,9 @@ async fn perform_sync_cycle(
             )
             .await
             {
-                Ok(()) => {
+                Ok(rt) => {
                     pulled = true;
+                    final_route = rt;
                     break;
                 }
                 Err(e) => {
@@ -1148,6 +1177,9 @@ async fn perform_sync_cycle(
                     t.state = "completed".to_string();
                     t.transferred_bytes = t.total_bytes.max(item.size_bytes);
                     t.speed_bps = 0;
+                    if !final_route.is_empty() {
+                        t.route_kind = final_route.clone();
+                    }
                     t.error = None;
                     t.updated_at_ms = util::now_ms();
                 }
@@ -1666,7 +1698,7 @@ mod tests {
                 &expected_hash,
                 false,
                 vec![],
-                |_, _, _| {},
+                |_, _, _, _| {},
             )
             .await
             .unwrap();

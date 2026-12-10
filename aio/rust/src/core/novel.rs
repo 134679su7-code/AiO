@@ -1,4 +1,6 @@
-use crate::api::models::{NovelChapterContent, NovelChapterMeta, NovelItem, NovelTocResult};
+use crate::api::models::{
+    NovelChapterContent, NovelChapterMeta, NovelItem, NovelSearchMatch, NovelTocResult,
+};
 use crate::core::util::{
     decode_text_bytes, find_sibling_cover, is_hidden_or_junk, is_novel_ext, make_stable_id,
     modified_ms, natural_cmp, normalize_rel_path,
@@ -733,4 +735,122 @@ pub fn get_novel_cover_bytes(
         }
     }
     Ok(None)
+}
+
+fn build_snippet(para: &str, needle_lower: &str) -> String {
+    let lower = para.to_lowercase();
+    let Some(byte_pos) = lower.find(needle_lower) else {
+        return para.chars().take(60).collect();
+    };
+    let char_pos = lower[..byte_pos].chars().count();
+    let chars: Vec<char> = para.chars().collect();
+    let start = char_pos.saturating_sub(18);
+    let end = (char_pos + needle_lower.chars().count() + 34).min(chars.len());
+    let mut s: String = chars[start..end].iter().collect();
+    if start > 0 {
+        s.insert(0, '…');
+    }
+    if end < chars.len() {
+        s.push('…');
+    }
+    s
+}
+
+pub fn search_novel(
+    abs_path: &str,
+    format: &str,
+    query: &str,
+    max_results: u32,
+) -> Result<Vec<NovelSearchMatch>> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let needle = q.to_lowercase();
+    let limit = (max_results as usize).clamp(1, 200);
+    let path = Path::new(abs_path);
+    let mut results = Vec::new();
+
+    if format == "txt" {
+        let chapters = load_txt_chapters_cached(path)?;
+        for (idx, ch) in chapters.iter().enumerate() {
+            for para in &ch.paragraphs {
+                if para.to_lowercase().contains(&needle) {
+                    results.push(NovelSearchMatch {
+                        chapter_index: idx as u32,
+                        chapter_title: ch.title.clone(),
+                        snippet: build_snippet(para, &needle),
+                    });
+                    if results.len() >= limit {
+                        return Ok(results);
+                    }
+                    break; // One best match per chapter keeps results crisp & scannable
+                }
+            }
+        }
+        return Ok(results);
+    }
+
+    let epub = read_epub_structure(path)?;
+    let file = File::open(path)?;
+    let mut archive = ZipArchive::new(file)?;
+    for (idx, href) in epub.spine_hrefs.iter().enumerate() {
+        let Some(html) = read_zip_string(&mut archive, href) else {
+            continue;
+        };
+        let paragraphs = html_to_paragraphs(&html);
+        for para in &paragraphs {
+            if para.to_lowercase().contains(&needle) {
+                let title = epub
+                    .toc_titles
+                    .get(href)
+                    .cloned()
+                    .unwrap_or_else(|| format!("第 {} 章", idx + 1));
+                results.push(NovelSearchMatch {
+                    chapter_index: idx as u32,
+                    chapter_title: title,
+                    snippet: build_snippet(para, &needle),
+                });
+                if results.len() >= limit {
+                    return Ok(results);
+                }
+                break;
+            }
+        }
+    }
+    Ok(results)
+}
+
+pub fn convert_chinese_script(text: &str, mode: &str) -> String {
+    match mode {
+        "simplified" => zhconv::zhconv(text, zhconv::Variant::ZhHans),
+        "traditional" => zhconv::zhconv(text, zhconv::Variant::ZhHant),
+        _ => text.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_simplified_and_traditional_chinese() {
+        let trad = convert_chinese_script("简体中文阅读体验", "traditional");
+        assert_eq!(trad, "簡體中文閱讀體驗");
+        let simp = convert_chinese_script(&trad, "simplified");
+        assert_eq!(simp, "简体中文阅读体验");
+        assert_eq!(convert_chinese_script("原樣", "original"), "原樣");
+    }
+
+    #[test]
+    fn searches_txt_novel_across_chapters() {
+        let tmp = std::env::temp_dir().join("aio_test_search_novel.txt");
+        let content = "第一章 启程\n清晨的阳光洒在窗台上。\n\n第二章 偶遇\n他在旧书店里找到了一本珍贵的诗集。\n";
+        fs::write(&tmp, content).unwrap();
+        let hits = search_novel(tmp.to_str().unwrap(), "txt", "诗集", 20).unwrap();
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].chapter_index, 1);
+        assert!(hits[0].snippet.contains("诗集"));
+    }
 }

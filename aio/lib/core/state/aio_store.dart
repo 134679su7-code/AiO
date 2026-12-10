@@ -26,6 +26,7 @@ class GlobalSettings {
   final double novelLineHeight;
   final double novelHorizontalPadding;
   final bool novelDualColumnWide;
+  final String novelScriptMode; // 'original' | 'simplified' | 'traditional'
   final String comicDefaultMode; // 'webtoon' | 'single' | 'double'
   final bool comicRtl;
   final bool syncDeleteEnabled;
@@ -38,6 +39,7 @@ class GlobalSettings {
     this.novelLineHeight = 1.85,
     this.novelHorizontalPadding = 22.0,
     this.novelDualColumnWide = false,
+    this.novelScriptMode = 'original',
     this.comicDefaultMode = 'webtoon',
     this.comicRtl = false,
     this.syncDeleteEnabled = true,
@@ -51,6 +53,7 @@ class GlobalSettings {
     double? novelLineHeight,
     double? novelHorizontalPadding,
     bool? novelDualColumnWide,
+    String? novelScriptMode,
     String? comicDefaultMode,
     bool? comicRtl,
     bool? syncDeleteEnabled,
@@ -63,6 +66,7 @@ class GlobalSettings {
       novelLineHeight: novelLineHeight ?? this.novelLineHeight,
       novelHorizontalPadding: novelHorizontalPadding ?? this.novelHorizontalPadding,
       novelDualColumnWide: novelDualColumnWide ?? this.novelDualColumnWide,
+      novelScriptMode: novelScriptMode ?? this.novelScriptMode,
       comicDefaultMode: comicDefaultMode ?? this.comicDefaultMode,
       comicRtl: comicRtl ?? this.comicRtl,
       syncDeleteEnabled: syncDeleteEnabled ?? this.syncDeleteEnabled,
@@ -77,6 +81,7 @@ class GlobalSettings {
         'novelLineHeight': novelLineHeight,
         'novelHorizontalPadding': novelHorizontalPadding,
         'novelDualColumnWide': novelDualColumnWide,
+        'novelScriptMode': novelScriptMode,
         'comicDefaultMode': comicDefaultMode,
         'comicRtl': comicRtl,
         'syncDeleteEnabled': syncDeleteEnabled,
@@ -93,6 +98,7 @@ class GlobalSettings {
       novelHorizontalPadding:
           (json['novelHorizontalPadding'] as num?)?.toDouble() ?? 22.0,
       novelDualColumnWide: (json['novelDualColumnWide'] as bool?) ?? false,
+      novelScriptMode: (json['novelScriptMode'] as String?) ?? 'original',
       comicDefaultMode: (json['comicDefaultMode'] as String?) ?? 'webtoon',
       comicRtl: (json['comicRtl'] as bool?) ?? false,
       syncDeleteEnabled: (json['syncDeleteEnabled'] as bool?) ?? true,
@@ -116,6 +122,7 @@ class DeviceSettings {
   final bool novelVolumeKeyTurn;
   // Windows-only local settings (never synced): 'ask' | 'copy' | 'move'
   final String desktopDropBehavior;
+  final bool minimizeToTrayOnClose;
   // Local custom font loaded from config/fonts/ (empty = built-in RobotoMono + system CJK)
   final String customFontFamily;
   // Manual opt-in private cloud sync config (never hardcoded; fresh install stays 100% offline)
@@ -136,6 +143,7 @@ class DeviceSettings {
     this.wifiOnlyLargeSync = true,
     this.novelVolumeKeyTurn = true,
     this.desktopDropBehavior = 'ask',
+    this.minimizeToTrayOnClose = true,
     this.customFontFamily = '',
     this.syncEnabled = false,
     this.syncServerUrl = '',
@@ -166,6 +174,7 @@ class DeviceSettings {
     bool? wifiOnlyLargeSync,
     bool? novelVolumeKeyTurn,
     String? desktopDropBehavior,
+    bool? minimizeToTrayOnClose,
     String? customFontFamily,
     bool? syncEnabled,
     String? syncServerUrl,
@@ -184,6 +193,8 @@ class DeviceSettings {
       wifiOnlyLargeSync: wifiOnlyLargeSync ?? this.wifiOnlyLargeSync,
       novelVolumeKeyTurn: novelVolumeKeyTurn ?? this.novelVolumeKeyTurn,
       desktopDropBehavior: desktopDropBehavior ?? this.desktopDropBehavior,
+      minimizeToTrayOnClose:
+          minimizeToTrayOnClose ?? this.minimizeToTrayOnClose,
       customFontFamily: customFontFamily ?? this.customFontFamily,
       syncEnabled: syncEnabled ?? this.syncEnabled,
       syncServerUrl: syncServerUrl ?? this.syncServerUrl,
@@ -205,6 +216,7 @@ class DeviceSettings {
         'wifiOnlyLargeSync': wifiOnlyLargeSync,
         'novelVolumeKeyTurn': novelVolumeKeyTurn,
         'desktopDropBehavior': desktopDropBehavior,
+        'minimizeToTrayOnClose': minimizeToTrayOnClose,
         'customFontFamily': customFontFamily,
         'syncEnabled': syncEnabled,
         'syncServerUrl': syncServerUrl,
@@ -235,6 +247,7 @@ class DeviceSettings {
       wifiOnlyLargeSync: (json['wifiOnlyLargeSync'] as bool?) ?? true,
       novelVolumeKeyTurn: (json['novelVolumeKeyTurn'] as bool?) ?? true,
       desktopDropBehavior: (json['desktopDropBehavior'] as String?) ?? 'ask',
+      minimizeToTrayOnClose: (json['minimizeToTrayOnClose'] as bool?) ?? true,
       customFontFamily: (json['customFontFamily'] as String?) ?? '',
       syncEnabled: (json['syncEnabled'] as bool?) ?? false,
       syncServerUrl: (json['syncServerUrl'] as String?) ??
@@ -406,6 +419,8 @@ class AioAppState extends ChangeNotifier {
   final Map<String, String> comicModeOverrides = {};
   final Set<String> favoriteTrackIds = {};
   final List<MusicPlaylist> playlists = [];
+  final Map<String, int> lyricOffsetsMs = {};
+  final List<String> recentTrackIds = [];
 
   // Bounded LRU in-memory cache + persistent disk cache for thumbnails
   final LinkedHashMap<String, Uint8List?> _coverCache = LinkedHashMap();
@@ -423,6 +438,8 @@ class AioAppState extends ChangeNotifier {
   int _globalUpdatedAtMs = 0;
   int _playlistsUpdatedAtMs = 0;
   int _favoritesUpdatedAtMs = 0;
+  int _lyricOffsetsUpdatedAtMs = 0;
+  int _recentTracksUpdatedAtMs = 0;
 
   /// Optional sync hooks wired by SyncController after startup.
   VoidCallback? onGlobalStateChanged;
@@ -606,6 +623,10 @@ class AioAppState extends ChangeNotifier {
       _globalUpdatedAtMs = (map['globalUpdatedAtMs'] as num?)?.toInt() ?? 0;
       _playlistsUpdatedAtMs = (map['playlistsUpdatedAtMs'] as num?)?.toInt() ?? 0;
       _favoritesUpdatedAtMs = (map['favoritesUpdatedAtMs'] as num?)?.toInt() ?? 0;
+      _lyricOffsetsUpdatedAtMs =
+          (map['lyricOffsetsUpdatedAtMs'] as num?)?.toInt() ?? 0;
+      _recentTracksUpdatedAtMs =
+          (map['recentTracksUpdatedAtMs'] as num?)?.toInt() ?? 0;
 
       final np = map['novelProgress'] as Map<String, dynamic>?;
       if (np != null) {
@@ -644,6 +665,17 @@ class AioAppState extends ChangeNotifier {
         playlists.addAll(
           pls.map((e) => MusicPlaylist.fromJson(e as Map<String, dynamic>)),
         );
+      }
+      final lo = map['lyricOffsetsMs'] as Map<String, dynamic>?;
+      if (lo != null) {
+        for (final entry in lo.entries) {
+          final v = (entry.value as num?)?.toInt() ?? 0;
+          if (v != 0) lyricOffsetsMs[entry.key] = v;
+        }
+      }
+      final rec = map['recentTrackIds'] as List<dynamic>?;
+      if (rec != null) {
+        recentTrackIds.addAll(rec.map((e) => e.toString()));
       }
     } catch (_) {
       device = DeviceSettings.fromJson(null);
@@ -815,6 +847,8 @@ class AioAppState extends ChangeNotifier {
       'globalUpdatedAtMs': _globalUpdatedAtMs,
       'playlistsUpdatedAtMs': _playlistsUpdatedAtMs,
       'favoritesUpdatedAtMs': _favoritesUpdatedAtMs,
+      'lyricOffsetsUpdatedAtMs': _lyricOffsetsUpdatedAtMs,
+      'recentTracksUpdatedAtMs': _recentTracksUpdatedAtMs,
       'device': device.toJson(),
       'novelProgress': novelProgress.map((k, v) => MapEntry(k, v.toJson())),
       'novelBookmarks': novelBookmarks.map(
@@ -824,6 +858,8 @@ class AioAppState extends ChangeNotifier {
       'comicModeOverrides': comicModeOverrides,
       'favoriteTrackIds': favoriteTrackIds.toList(),
       'playlists': playlists.map((p) => p.toJson()).toList(),
+      'lyricOffsetsMs': lyricOffsetsMs,
+      'recentTrackIds': recentTrackIds,
     };
     final tmp = File('${file.path}.tmp');
     await tmp.writeAsString(const JsonEncoder.withIndent('  ').convert(payload));
@@ -845,6 +881,8 @@ class AioAppState extends ChangeNotifier {
       'globalUpdatedAtMs': _globalUpdatedAtMs,
       'playlistsUpdatedAtMs': _playlistsUpdatedAtMs,
       'favoritesUpdatedAtMs': _favoritesUpdatedAtMs,
+      'lyricOffsetsUpdatedAtMs': _lyricOffsetsUpdatedAtMs,
+      'recentTracksUpdatedAtMs': _recentTracksUpdatedAtMs,
       'novelProgress': novelProgress.map((k, v) => MapEntry(k, v.toJson())),
       'novelBookmarks': novelBookmarks.map(
         (k, v) => MapEntry(k, v.map((b) => b.toJson()).toList()),
@@ -853,6 +891,8 @@ class AioAppState extends ChangeNotifier {
       'comicModeOverrides': comicModeOverrides,
       'favoriteTrackIds': favoriteTrackIds.toList(),
       'playlists': playlists.map((p) => p.toJson()).toList(),
+      'lyricOffsetsMs': lyricOffsetsMs,
+      'recentTrackIds': recentTrackIds,
     });
   }
 
@@ -942,6 +982,26 @@ class AioAppState extends ChangeNotifier {
                 .map(MusicPlaylist.fromJson),
           );
         _playlistsUpdatedAtMs = rPlTs;
+      }
+
+      final rLoTs = (map['lyricOffsetsUpdatedAtMs'] as num?)?.toInt() ?? 0;
+      final lo = map['lyricOffsetsMs'] as Map<String, dynamic>?;
+      if (lo != null && rLoTs >= _lyricOffsetsUpdatedAtMs) {
+        lyricOffsetsMs.clear();
+        for (final entry in lo.entries) {
+          final v = (entry.value as num?)?.toInt() ?? 0;
+          if (v != 0) lyricOffsetsMs[entry.key] = v;
+        }
+        _lyricOffsetsUpdatedAtMs = rLoTs;
+      }
+
+      final rRecTs = (map['recentTracksUpdatedAtMs'] as num?)?.toInt() ?? 0;
+      final rec = map['recentTrackIds'] as List<dynamic>?;
+      if (rec != null && rRecTs >= _recentTracksUpdatedAtMs) {
+        recentTrackIds
+          ..clear()
+          ..addAll(rec.map((e) => e.toString()));
+        _recentTracksUpdatedAtMs = rRecTs;
       }
 
       if (remoteRevision > device.lastAppliedStateRevision) {
@@ -1298,5 +1358,34 @@ class AioAppState extends ChangeNotifier {
   List<MusicTrack> resolvePlaylistTracks(List<String> ids) {
     final byId = {for (final t in tracks) t.id: t};
     return ids.map((id) => byId[id]).whereType<MusicTrack>().toList();
+  }
+
+  // --- Per-Track Lyric Offset & Recent Playback History ---
+
+  int lyricOffsetMs(String trackId) => lyricOffsetsMs[trackId] ?? 0;
+
+  Future<void> setLyricOffsetMs(String trackId, int offsetMs) async {
+    final clamped = offsetMs.clamp(-15000, 15000);
+    if (clamped == 0) {
+      lyricOffsetsMs.remove(trackId);
+    } else {
+      lyricOffsetsMs[trackId] = clamped;
+    }
+    _lyricOffsetsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  Future<void> recordRecentTrack(String trackId) async {
+    recentTrackIds.remove(trackId);
+    recentTrackIds.insert(0, trackId);
+    if (recentTrackIds.length > 80) {
+      recentTrackIds.removeRange(80, recentTrackIds.length);
+    }
+    _recentTracksUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
   }
 }

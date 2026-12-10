@@ -5,6 +5,7 @@ import 'package:just_audio_media_kit/just_audio_media_kit.dart';
 
 import 'package:aio/app.dart';
 import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/update/update_controller.dart';
@@ -23,8 +24,12 @@ Future<void> main() async {
 
   final appState = AioAppState();
   await appState.initFast();
+  WindowChrome.syncMinimizeToTray(appState.device.minimizeToTrayOnClose);
 
-  final music = MusicController()..artUriResolver = appState.resolveTrackArtUri;
+  final music = MusicController()
+    ..artUriResolver = appState.resolveTrackArtUri
+    ..lyricOffsetProvider = appState.lyricOffsetMs
+    ..onTrackPlayed = (track) => appState.recordRecentTrack(track.id);
   final sync = SyncController(appState);
   final updater = UpdateController(appState);
 

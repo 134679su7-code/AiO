@@ -50,11 +50,23 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
   final TransformationController _webtoonTransform = TransformationController();
   double _webtoonScale = 1.0;
   int? _pendingWebtoonRestorePage;
+  double _webtoonOverscrollAccum = 0.0;
+  DateTime? _lastAutoNextVolAt;
+  bool? _lastEffectiveDouble;
   PageController? _pageCtrl;
   final FocusNode _focus = FocusNode();
 
+  // Remote progress conflict protection & non-intrusive jump prompt
+  int _lastLocalSavedMs = 0;
+  int _dismissedRemoteMs = 0;
+  bool _localDirty = false;
+  ComicProgress? _remoteAhead;
+
   ComicVolume get _volume => widget.series.volumes[_volumeIndex];
   String get _mode => widget.appState.effectiveComicMode(widget.series.id);
+
+  bool _isEffectiveDouble(Size size) =>
+      _mode == 'double' && size.width > size.height;
 
   @override
   void initState() {
@@ -64,7 +76,10 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
       0,
       widget.series.volumes.length - 1,
     );
-    _loadVolume(_volumeIndex, restoreSaved: true);
+    _lastLocalSavedMs =
+        widget.appState.comicProgress[widget.series.id]?.updatedAtMs ?? 0;
+    widget.appState.addListener(_onAppStateChanged);
+    _loadVolume(_volumeIndex, restoreSaved: true, markDirty: false);
   }
 
   @override
@@ -75,16 +90,34 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
 
   @override
   void dispose() {
+    widget.appState.removeListener(_onAppStateChanged);
     if (_parentTheme != null) {
       WindowChrome.syncFromTheme(_parentTheme!);
     }
     _syncSystemUi(immersive: false);
-    _saveProgress();
+    if (_localDirty) {
+      _saveProgress();
+    }
     _webtoonScroll.dispose();
     _webtoonTransform.dispose();
     _pageCtrl?.dispose();
     _focus.dispose();
     super.dispose();
+  }
+
+  void _onAppStateChanged() {
+    if (!mounted) return;
+    final latest = widget.appState.comicProgress[widget.series.id];
+    if (latest == null) return;
+    if (latest.updatedAtMs > _lastLocalSavedMs &&
+        latest.updatedAtMs != _dismissedRemoteMs) {
+      final diffVol = latest.volumeId != _volume.id;
+      final diffPage = (latest.pageIndex - _currentPage).abs() >= 2;
+      if ((diffVol || diffPage) &&
+          _remoteAhead?.updatedAtMs != latest.updatedAtMs) {
+        setState(() => _remoteAhead = latest);
+      }
+    }
   }
 
   void _syncSystemUi({required bool immersive}) {
@@ -102,7 +135,12 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
     _syncSystemUi(immersive: !next);
   }
 
-  Future<void> _loadVolume(int volIdx, {bool restoreSaved = false}) async {
+  Future<void> _loadVolume(
+    int volIdx, {
+    bool restoreSaved = false,
+    int? initialPageOverride,
+    bool markDirty = true,
+  }) async {
     setState(() {
       _volumeIndex = volIdx;
       _loading = true;
@@ -111,6 +149,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
       _pageCache.clear();
       _inFlight.clear();
       _currentPage = 0;
+      _webtoonOverscrollAccum = 0.0;
     });
 
     try {
@@ -119,15 +158,22 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
         kind: _volume.kind,
       );
       int startPage = 0;
-      if (restoreSaved) {
+      if (initialPageOverride != null) {
+        startPage =
+            initialPageOverride.clamp(0, list.isEmpty ? 0 : list.length - 1);
+      } else if (restoreSaved) {
         final saved = widget.appState.comicProgress[widget.series.id];
         if (saved != null && saved.volumeId == _volume.id) {
           startPage = saved.pageIndex.clamp(0, list.isEmpty ? 0 : list.length - 1);
         }
       }
       if (!mounted) return;
+      final effectiveDouble = _isEffectiveDouble(MediaQuery.sizeOf(context));
+      _lastEffectiveDouble = effectiveDouble;
       _pageCtrl?.dispose();
-      _pageCtrl = PageController(initialPage: _spreadIndexForPage(startPage));
+      _pageCtrl = PageController(
+        initialPage: _spreadIndexForPage(startPage, isDouble: effectiveDouble),
+      );
       _webtoonTransform.value = Matrix4.identity();
       _webtoonScale = 1.0;
       _pendingWebtoonRestorePage =
@@ -138,7 +184,10 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
         _loading = false;
       });
       _prefetchAround(startPage);
-      _saveProgress();
+      if (markDirty) {
+        _localDirty = true;
+        _saveProgress();
+      }
       if (_pendingWebtoonRestorePage != null) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           _applyPendingWebtoonRestore();
@@ -154,25 +203,25 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
     }
   }
 
-  int _spreadIndexForPage(int page) {
-    if (_mode != 'double') return page;
+  int _spreadIndexForPage(int page, {required bool isDouble}) {
+    if (!isDouble) return page;
     if (_coverOffset) {
       return page == 0 ? 0 : ((page - 1) ~/ 2) + 1;
     }
     return page ~/ 2;
   }
 
-  int _spreadCount() {
+  int _spreadCount({required bool isDouble}) {
     if (_pages.isEmpty) return 0;
-    if (_mode != 'double') return _pages.length;
+    if (!isDouble) return _pages.length;
     if (_coverOffset) {
       return 1 + ((_pages.length - 1 + 1) ~/ 2);
     }
     return (_pages.length + 1) ~/ 2;
   }
 
-  List<int> _pagesInSpread(int spreadIdx) {
-    if (_mode != 'double') return [spreadIdx];
+  List<int> _pagesInSpread(int spreadIdx, {required bool isDouble}) {
+    if (!isDouble) return [spreadIdx];
     if (_coverOffset) {
       if (spreadIdx == 0) return [0];
       final first = 1 + (spreadIdx - 1) * 2;
@@ -222,12 +271,20 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
 
   void _saveProgress() {
     if (_pages.isEmpty) return;
+    _localDirty = true;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    _lastLocalSavedMs = nowMs + 50;
+    _remoteAhead = null;
     widget.appState.saveComicProgress(
       widget.series.id,
       volumeId: _volume.id,
       pageIndex: _currentPage,
       totalPages: _pages.length,
     );
+    final persisted = widget.appState.comicProgress[widget.series.id];
+    if (persisted != null) {
+      _lastLocalSavedMs = persisted.updatedAtMs;
+    }
   }
 
   void _jumpToPage(int page) {
@@ -243,7 +300,8 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
         _webtoonScroll.jumpTo(ratio * _webtoonScroll.position.maxScrollExtent);
       }
     } else {
-      final spread = _spreadIndexForPage(clamped);
+      final isDouble = _isEffectiveDouble(MediaQuery.sizeOf(context));
+      final spread = _spreadIndexForPage(clamped, isDouble: isDouble);
       if (_pageCtrl?.hasClients == true) {
         _pageCtrl!.jumpToPage(spread);
       }
@@ -263,8 +321,13 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
 
   void _switchMode(String newMode) {
     widget.appState.setComicModeOverride(widget.series.id, newMode);
+    final size = MediaQuery.sizeOf(context);
+    final nextDouble = newMode == 'double' && size.width > size.height;
+    _lastEffectiveDouble = nextDouble;
     _pageCtrl?.dispose();
-    _pageCtrl = PageController(initialPage: _spreadIndexForPage(_currentPage));
+    _pageCtrl = PageController(
+      initialPage: _spreadIndexForPage(_currentPage, isDouble: nextDouble),
+    );
     if (newMode == 'webtoon' && _currentPage > 0) {
       _pendingWebtoonRestorePage = _currentPage;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -275,11 +338,26 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
   }
 
   void _toggleCoverOffset() {
+    final isDouble = _isEffectiveDouble(MediaQuery.sizeOf(context));
     setState(() {
       _coverOffset = !_coverOffset;
       _pageCtrl?.dispose();
-      _pageCtrl = PageController(initialPage: _spreadIndexForPage(_currentPage));
+      _pageCtrl = PageController(
+        initialPage: _spreadIndexForPage(_currentPage, isDouble: isDouble),
+      );
     });
+  }
+
+  void _trySeamlessNextVolume() {
+    if (_loading || _volumeIndex + 1 >= widget.series.volumes.length) return;
+    final now = DateTime.now();
+    if (_lastAutoNextVolAt != null &&
+        now.difference(_lastAutoNextVolAt!) < const Duration(milliseconds: 1100)) {
+      return;
+    }
+    _lastAutoNextVolAt = now;
+    _webtoonOverscrollAccum = 0.0;
+    _loadVolume(_volumeIndex + 1);
   }
 
   Future<void> _confirmDeleteCurrentChapter() async {
@@ -481,10 +559,29 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
         },
         child: NotificationListener<ScrollNotification>(
         onNotification: (n) {
+          final hasNext = _volumeIndex + 1 < widget.series.volumes.length;
+          if (n is OverscrollNotification &&
+              hasNext &&
+              n.overscroll > 0 &&
+              n.metrics.pixels >= n.metrics.maxScrollExtent - 2) {
+            _webtoonOverscrollAccum += n.overscroll;
+            if (_webtoonOverscrollAccum >= 90) {
+              _trySeamlessNextVolume();
+            }
+          } else if (n is ScrollEndNotification) {
+            _webtoonOverscrollAccum = 0.0;
+          }
           if (n is ScrollUpdateNotification &&
               _webtoonScroll.hasClients &&
               _pages.length > 1) {
             final maxExt = _webtoonScroll.position.maxScrollExtent;
+            if (hasNext &&
+                n.metrics.pixels > maxExt + 68 &&
+                n.dragDetails != null) {
+              _trySeamlessNextVolume();
+            } else if (n.metrics.pixels < maxExt - 24) {
+              _webtoonOverscrollAccum = 0.0;
+            }
             if (maxExt > 0) {
               final approx =
                   ((_webtoonScroll.offset / maxExt) * (_pages.length - 1))
@@ -501,6 +598,9 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
         },
         child: ListView.builder(
           controller: _webtoonScroll,
+          physics: const BouncingScrollPhysics(
+            parent: AlwaysScrollableScrollPhysics(),
+          ),
           padding: EdgeInsets.zero,
           itemCount: _pages.length + 1,
           itemBuilder: (_, i) {
@@ -516,7 +616,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
                       style: const TextStyle(color: Colors.white54, fontSize: 13),
                     ),
                     const SizedBox(height: 16),
-                    if (hasNext)
+                    if (hasNext) ...[
                       FilledButton.icon(
                         onPressed: () => _loadVolume(_volumeIndex + 1),
                         icon: const Icon(Icons.skip_next_rounded),
@@ -524,6 +624,12 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
                           '下一话：${widget.series.volumes[_volumeIndex + 1].title}',
                         ),
                       ),
+                      const SizedBox(height: 12),
+                      const Text(
+                        '继续上滑进入下一话',
+                        style: TextStyle(color: Colors.white38, fontSize: 11.5),
+                      ),
+                    ],
                   ],
                 ),
               );
@@ -541,17 +647,16 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
     );
   }
 
-  Widget _buildPagedView() {
-    final isDouble = _mode == 'double';
+  Widget _buildPagedView({required bool isDouble}) {
     final rtl = widget.appState.global.comicRtl;
-    final count = _spreadCount();
+    final count = _spreadCount(isDouble: isDouble);
 
     return PageView.builder(
       controller: _pageCtrl,
       reverse: rtl,
       itemCount: count,
       onPageChanged: (spreadIdx) {
-        final pages = _pagesInSpread(spreadIdx);
+        final pages = _pagesInSpread(spreadIdx, isDouble: isDouble);
         if (pages.isNotEmpty) {
           setState(() => _currentPage = pages.first);
           _prefetchAround(pages.first);
@@ -559,7 +664,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
         }
       },
       itemBuilder: (_, spreadIdx) {
-        final indices = _pagesInSpread(spreadIdx);
+        final indices = _pagesInSpread(spreadIdx, isDouble: isDouble);
         final ordered = rtl ? indices.reversed.toList() : indices;
         return InteractiveViewer(
           minScale: 1.0,
@@ -596,6 +701,27 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
           border: const Color(0xFF1E2028),
         );
         final mode = _mode;
+        final size = MediaQuery.sizeOf(context);
+        final effectiveDouble = _isEffectiveDouble(size);
+        if (mode == 'double' &&
+            _lastEffectiveDouble != null &&
+            _lastEffectiveDouble != effectiveDouble &&
+            !_loading) {
+          _lastEffectiveDouble = effectiveDouble;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            _pageCtrl?.dispose();
+            _pageCtrl = PageController(
+              initialPage: _spreadIndexForPage(
+                _currentPage,
+                isDouble: effectiveDouble,
+              ),
+            );
+            setState(() {});
+          });
+        } else {
+          _lastEffectiveDouble = effectiveDouble;
+        }
         return KeyboardListener(
           focusNode: _focus,
           autofocus: true,
@@ -658,8 +784,108 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
                             )
                           : (mode == 'webtoon'
                               ? _buildWebtoonView()
-                              : _buildPagedView()),
+                              : _buildPagedView(isDouble: effectiveDouble)),
                 ),
+
+                // Remote progress sync jump pill
+                if (_remoteAhead != null && !_showHud)
+                  Positioned(
+                    left: 16,
+                    right: 16,
+                    bottom: 44,
+                    child: Center(
+                      child: Material(
+                        color: const Color(0xF01C1F26),
+                        elevation: 6,
+                        borderRadius: BorderRadius.circular(24),
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(14, 6, 6, 6),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.sync_rounded,
+                                size: 16,
+                                color: Color(0xFF0A84FF),
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                '其他设备已读至 第 ${_remoteAhead!.pageIndex + 1} 页',
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              TextButton(
+                                style: TextButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                ),
+                                onPressed: () {
+                                  final target = _remoteAhead!;
+                                  _lastLocalSavedMs = target.updatedAtMs;
+                                  setState(() => _remoteAhead = null);
+                                  final targetVolIdx = widget.series.volumes
+                                      .indexWhere((v) => v.id == target.volumeId);
+                                  if (targetVolIdx >= 0 &&
+                                      targetVolIdx != _volumeIndex) {
+                                    _loadVolume(
+                                      targetVolIdx,
+                                      initialPageOverride: target.pageIndex,
+                                      markDirty: false,
+                                    );
+                                  } else {
+                                    final clamped = target.pageIndex.clamp(
+                                      0,
+                                      _pages.isEmpty ? 0 : _pages.length - 1,
+                                    );
+                                    setState(() => _currentPage = clamped);
+                                    _prefetchAround(clamped);
+                                    if (_mode == 'webtoon') {
+                                      if (_webtoonScroll.hasClients &&
+                                          _pages.length > 1) {
+                                        final ratio = clamped / (_pages.length - 1);
+                                        _webtoonScroll.jumpTo(
+                                          ratio *
+                                              _webtoonScroll
+                                                  .position.maxScrollExtent,
+                                        );
+                                      }
+                                    } else {
+                                      final spread = _spreadIndexForPage(
+                                        clamped,
+                                        isDouble: effectiveDouble,
+                                      );
+                                      if (_pageCtrl?.hasClients == true) {
+                                        _pageCtrl!.jumpToPage(spread);
+                                      }
+                                    }
+                                  }
+                                },
+                                child: const Text('跳转'),
+                              ),
+                              IconButton(
+                                visualDensity: VisualDensity.compact,
+                                icon: const Icon(
+                                  Icons.close_rounded,
+                                  size: 16,
+                                  color: Colors.white54,
+                                ),
+                                onPressed: () {
+                                  setState(() {
+                                    _dismissedRemoteMs =
+                                        _remoteAhead!.updatedAtMs;
+                                    _remoteAhead = null;
+                                  });
+                                },
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
 
                 // Subtle page pill (always clean & tiny at bottom-right when HUD hidden)
                 if (!_showHud && _pages.isNotEmpty)
@@ -733,7 +959,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
                                 ],
                               ),
                             ),
-                            if (mode == 'double')
+                            if (effectiveDouble)
                               IconButton(
                                 tooltip: _coverOffset ? '封面单页：开' : '封面单页：关',
                                 icon: Icon(

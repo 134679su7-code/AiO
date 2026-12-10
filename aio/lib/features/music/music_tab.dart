@@ -10,7 +10,7 @@ import 'package:aio/features/sync/pending_offline_section.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/src/rust/api/models.dart';
 
-enum _MusicView { all, playlists, folders, albums }
+enum _MusicView { all, recent, playlists, artists, folders, albums }
 
 class MusicTab extends StatefulWidget {
   final AioAppState appState;
@@ -37,6 +37,7 @@ class _MusicTabState extends State<MusicTab> {
   String _query = '';
   String? _selectedFolder;
   String? _selectedAlbum;
+  String? _selectedArtist;
   String? _selectedPlaylistId; // '__favorites__' for favorites
 
   String _fmtDur(BigInt ms) {
@@ -486,6 +487,79 @@ class _MusicTabState extends State<MusicTab> {
     );
   }
 
+  Widget _buildRecentView() {
+    final recent =
+        widget.appState.resolvePlaylistTracks(widget.appState.recentTrackIds);
+    if (recent.isEmpty) {
+      return Center(
+        child: Text(
+          '暂无播放记录',
+          style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
+        ),
+      );
+    }
+    return _buildTrackList(recent);
+  }
+
+  Widget _buildArtistsView() {
+    final Map<String, List<MusicTrack>> byArtist = {};
+    for (final t in widget.appState.tracks) {
+      final key = t.artist.trim().isEmpty ? '未知歌手' : t.artist.trim();
+      byArtist.putIfAbsent(key, () => []).add(t);
+    }
+
+    if (_selectedArtist != null && byArtist.containsKey(_selectedArtist)) {
+      return _buildTrackList(
+        byArtist[_selectedArtist]!,
+        headerTitle: _selectedArtist!,
+        onBack: () => setState(() => _selectedArtist = null),
+      );
+    }
+
+    final artists = byArtist.keys.toList()..sort();
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(20, 6, 20, 110),
+      itemCount: artists.length,
+      separatorBuilder: (_, _) => const SizedBox(height: 10),
+      itemBuilder: (_, i) {
+        final artist = artists[i];
+        final list = byArtist[artist]!;
+        final first = list.first;
+        final albumCount = list.map((e) => e.album).toSet().length;
+        return Card(
+          child: ListTile(
+            leading: SizedBox(
+              width: 44,
+              height: 44,
+              child: AsyncCover(
+                cacheKey: 'trk_${first.id}_${first.modifiedMs}',
+                initialBytes: widget.appState
+                    .peekCover('trk_${first.id}_${first.modifiedMs}'),
+                loader: () => widget.appState.loadTrackCover(first),
+                fallbackLabel: '',
+                fallbackIcon: Icons.person_rounded,
+                borderRadius: BorderRadius.circular(22),
+              ),
+            ),
+            title: Text(
+              artist,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontWeight: FontWeight.w500),
+            ),
+            subtitle: Text('${list.length} 首 · $albumCount 张专辑'),
+            trailing: IconButton(
+              tooltip: '播放全部',
+              icon: const Icon(Icons.play_circle_outline_rounded),
+              onPressed: () => widget.music.playQueue(list),
+            ),
+            onTap: () => setState(() => _selectedArtist = artist),
+          ),
+        );
+      },
+    );
+  }
+
   Widget _buildFoldersView() {
     final Map<String, List<MusicTrack>> byFolder = {};
     for (final t in widget.appState.tracks) {
@@ -701,8 +775,10 @@ class _MusicTabState extends State<MusicTab> {
                 padding: const EdgeInsets.symmetric(horizontal: 20),
                 children: [
                   for (final entry in const [
-                    (_MusicView.all, '全部歌曲'),
+                    (_MusicView.all, '全部'),
+                    (_MusicView.recent, '最近'),
                     (_MusicView.playlists, '歌单'),
+                    (_MusicView.artists, '歌手'),
                     (_MusicView.folders, '文件夹'),
                     (_MusicView.albums, '专辑'),
                   ])
@@ -715,6 +791,7 @@ class _MusicTabState extends State<MusicTab> {
                           _view = entry.$1;
                           _selectedFolder = null;
                           _selectedAlbum = null;
+                          _selectedArtist = null;
                           _selectedPlaylistId = null;
                         }),
                       ),
@@ -731,7 +808,9 @@ class _MusicTabState extends State<MusicTab> {
             Expanded(
               child: switch (_view) {
                 _MusicView.all => _buildTrackList(tracks),
+                _MusicView.recent => _buildRecentView(),
                 _MusicView.playlists => _buildPlaylistsView(),
+                _MusicView.artists => _buildArtistsView(),
                 _MusicView.folders => _buildFoldersView(),
                 _MusicView.albums => _buildAlbumsView(),
               },

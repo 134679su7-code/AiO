@@ -1,6 +1,6 @@
 use crate::api::models::{
     ComicPageInfo, DropImportSummary, DropInspectResult, LibraryScanResult, LrcLine,
-    NovelChapterContent, NovelTocResult,
+    NovelChapterContent, NovelSearchMatch, NovelTocResult,
 };
 use crate::core::{comic, demo, importer, music, novel, util};
 use anyhow::{anyhow, Result};
@@ -111,6 +111,20 @@ pub fn get_novel_cover(
     cover_path: Option<String>,
 ) -> Result<Option<Vec<u8>>> {
     novel::get_novel_cover_bytes(&abs_path, &format, cover_path)
+}
+
+pub fn search_novel_text(
+    abs_path: String,
+    format: String,
+    query: String,
+    max_results: u32,
+) -> Result<Vec<NovelSearchMatch>> {
+    novel::search_novel(&abs_path, &format, &query, max_results)
+}
+
+#[flutter_rust_bridge::frb(sync)]
+pub fn convert_chinese_script(text: String, mode: String) -> String {
+    novel::convert_chinese_script(&text, &mode)
 }
 
 pub fn list_comic_pages(abs_path: String, kind: String) -> Result<Vec<ComicPageInfo>> {
