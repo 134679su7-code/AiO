@@ -46,6 +46,30 @@ class SyncPanel extends StatelessWidget {
     return names.isEmpty ? '未订阅' : names.join(' · ');
   }
 
+  String _formatLastSeen(int lastSeenMs) {
+    if (lastSeenMs <= 0) return '未知';
+    final dt = DateTime.fromMillisecondsSinceEpoch(lastSeenMs);
+    final diff = DateTime.now().difference(dt);
+    if (diff.inSeconds < 60) return '刚刚';
+    if (diff.inMinutes < 60) return '${diff.inMinutes} 分钟前';
+    if (diff.inHours < 24) return '${diff.inHours} 小时前';
+    final mm = dt.month.toString().padLeft(2, '0');
+    final dd = dt.day.toString().padLeft(2, '0');
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mi = dt.minute.toString().padLeft(2, '0');
+    return '$mm-$dd $hh:$mi';
+  }
+
+  String _formatExactTime(int lastSeenMs) {
+    if (lastSeenMs <= 0) return '未知';
+    final dt = DateTime.fromMillisecondsSinceEpoch(lastSeenMs);
+    final mm = dt.month.toString().padLeft(2, '0');
+    final dd = dt.day.toString().padLeft(2, '0');
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mi = dt.minute.toString().padLeft(2, '0');
+    return '$mm-$dd $hh:$mi';
+  }
+
   Future<void> _scanAndJoin(BuildContext context) async {
     try {
       final scanned = await QrScannerBridge.scan();
@@ -419,16 +443,16 @@ class SyncPanel extends StatelessWidget {
     final choice = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('断开同步？'),
-        content: const Text('本地文件与进度均会保留。'),
+        title: const Text('断开云同步？'),
+        content: const Text('本地文件与阅读进度均保留在本地。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
             child: const Text('取消'),
           ),
           OutlinedButton(
-            onPressed: () => Navigator.pop(ctx, 'forget'),
-            child: const Text('断开并注销'),
+            onPressed: () => Navigator.pop(ctx, 'deregister'),
+            child: const Text('注销本机'),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(ctx, 'pause'),
@@ -439,7 +463,7 @@ class SyncPanel extends StatelessWidget {
     );
     if (choice == 'pause') {
       await sync.disconnect(forgetConfig: false);
-    } else if (choice == 'forget') {
+    } else if (choice == 'deregister') {
       await sync.disconnect(forgetConfig: true);
     }
   }
@@ -458,7 +482,9 @@ class SyncPanel extends StatelessWidget {
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text('注销「${dev.name}」？'),
-        content: const Text('将从云端设备列表中移除该设备记录。'),
+        content: Text(
+          '最近联络：${dev.online ? '当前在线' : _formatExactTime(dev.lastSeenMs)}\n将从云端移除该设备记录，不影响其本地文件。',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -808,7 +834,11 @@ class SyncPanel extends StatelessWidget {
                   ],
                 ),
                 Text(
-                  _formatCategories(dev.subscribedCategories),
+                  dev.online
+                      ? _formatCategories(dev.subscribedCategories)
+                      : '${_formatCategories(dev.subscribedCategories)} · 最近联络 ${_formatLastSeen(dev.lastSeenMs)}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 11.5,
                     color: scheme.onSurfaceVariant,
