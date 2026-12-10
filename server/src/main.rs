@@ -1,0 +1,1110 @@
+use axum::{
+    body::Body,
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Path as AxumPath, Query, State,
+    },
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    env, fs,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{broadcast, Mutex, RwLock};
+use tokio_util::io::ReaderStream;
+use tracing::{info, warn};
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceRecord {
+    pub device_id: String,
+    pub enc_name: String,
+    pub node_id: String,
+    pub iroh_addr_json: String,
+    pub subscribed_categories: Vec<String>,
+    pub online: bool,
+    pub last_seen_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogItem {
+    pub item_id: String,
+    pub category: String, // "music" | "novel" | "comic"
+    pub content_hash: String,
+    pub size_bytes: u64,
+    pub is_dir: bool,
+    pub revision: u64,
+    pub deleted: bool,
+    pub deleted_by: Option<String>,
+    pub enc_meta: String, // XChaCha20-Poly1305 encrypted metadata JSON (rel_path, title, etc.)
+    pub holders: Vec<String>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalStateBlob {
+    pub revision: u64,
+    pub enc_payload: String, // XChaCha20-Poly1305 encrypted settings + progress + playlists
+    pub updated_by: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoomData {
+    pub devices: HashMap<String, DeviceRecord>,
+    pub items: HashMap<String, CatalogItem>,
+    pub global_state: Option<GlobalStateBlob>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedStore {
+    rooms: HashMap<String, RoomData>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WsPushEvent {
+    pub event: String,
+    pub device_id: Option<String>,
+    pub revision: Option<u64>,
+    pub server_time_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ReleaseAssetInfo {
+    asset_name: String,
+    download_url: String,
+    size_bytes: u64,
+    sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedReleaseMeta {
+    tag_name: String,
+    version_name: String,
+    version_code: u32,
+    notes: String,
+    published_at_ms: i64,
+    android: Option<ReleaseAssetInfo>,
+    windows: Option<ReleaseAssetInfo>,
+}
+
+struct ReleaseCacheState {
+    fetched_at: Option<Instant>,
+    meta: Option<CachedReleaseMeta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhReleaseApi {
+    tag_name: String,
+    body: Option<String>,
+    published_at: Option<String>,
+    assets: Vec<GhAssetApi>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhAssetApi {
+    name: String,
+    size: u64,
+    browser_download_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LatestManifestJson {
+    version_name: Option<String>,
+    version_code: Option<u32>,
+    notes: Option<String>,
+    published_at_ms: Option<i64>,
+    android: Option<ManifestAssetOverride>,
+    windows: Option<ManifestAssetOverride>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ManifestAssetOverride {
+    asset_name: Option<String>,
+    size_bytes: Option<u64>,
+    sha256: Option<String>,
+}
+
+struct AppState {
+    store: RwLock<PersistedStore>,
+    /// Per-room broadcast channels for real-time push notifications.
+    channels: RwLock<HashMap<String, broadcast::Sender<String>>>,
+    /// Per-room active WS connection count per device_id.
+    ws_counts: RwLock<HashMap<String, HashMap<String, usize>>>,
+    data_path: PathBuf,
+    /// Optional GitHub repo (`owner/repo`) for proxying and caching app updates.
+    github_repo: Option<String>,
+    github_token: Option<String>,
+    update_cache_dir: PathBuf,
+    http: reqwest::Client,
+    release_cache: RwLock<ReleaseCacheState>,
+    download_lock: Mutex<()>,
+}
+
+impl AppState {
+    fn load(
+        data_path: PathBuf,
+        github_repo: Option<String>,
+        github_token: Option<String>,
+        update_cache_dir: PathBuf,
+    ) -> Self {
+        let mut store: PersistedStore = if data_path.is_file() {
+            fs::read_to_string(&data_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        } else {
+            PersistedStore::default()
+        };
+        // Reset online flags cleanly on server restart
+        for room in store.rooms.values_mut() {
+            for dev in room.devices.values_mut() {
+                dev.online = false;
+            }
+        }
+        let http = reqwest::Client::builder()
+            .user_agent("aio-coordinator/0.2")
+            .timeout(Duration::from_secs(300))
+            .build()
+            .expect("Failed to construct HTTP client");
+        Self {
+            store: RwLock::new(store),
+            channels: RwLock::new(HashMap::new()),
+            ws_counts: RwLock::new(HashMap::new()),
+            data_path,
+            github_repo,
+            github_token,
+            update_cache_dir,
+            http,
+            release_cache: RwLock::new(ReleaseCacheState {
+                fetched_at: None,
+                meta: None,
+            }),
+            download_lock: Mutex::new(()),
+        }
+    }
+
+    async fn persist(&self) {
+        let snapshot = {
+            let guard = self.store.read().await;
+            serde_json::to_string(&*guard).ok()
+        };
+        if let Some(json) = snapshot {
+            if let Some(parent) = self.data_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let tmp = self.data_path.with_extension("json.tmp");
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, &self.data_path);
+            }
+        }
+    }
+
+    async fn room_tx(&self, room_key: &str) -> broadcast::Sender<String> {
+        {
+            let guard = self.channels.read().await;
+            if let Some(tx) = guard.get(room_key) {
+                return tx.clone();
+            }
+        }
+        let mut guard = self.channels.write().await;
+        guard
+            .entry(room_key.to_string())
+            .or_insert_with(|| broadcast::channel(64).0)
+            .clone()
+    }
+
+    async fn broadcast_event(&self, room_key: &str, ev: WsPushEvent) {
+        let tx = self.room_tx(room_key).await;
+        if let Ok(text) = serde_json::to_string(&ev) {
+            let _ = tx.send(text);
+        }
+    }
+}
+
+fn extract_room_token(headers: &HeaderMap) -> Result<String, StatusCode> {
+    let raw = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let token = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+        .ok_or(StatusCode::UNAUTHORIZED)?
+        .trim();
+    if token.len() < 32 {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(token.to_string())
+}
+
+#[derive(Serialize)]
+struct SnapshotResponse {
+    devices: Vec<DeviceRecord>,
+    items: Vec<CatalogItem>,
+    global_state: Option<GlobalStateBlob>,
+    server_time_ms: i64,
+}
+
+fn build_snapshot(room: &RoomData) -> SnapshotResponse {
+    SnapshotResponse {
+        devices: room.devices.values().cloned().collect(),
+        items: room.items.values().cloned().collect(),
+        global_state: room.global_state.clone(),
+        server_time_ms: now_ms(),
+    }
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "service": "aio-coordinator",
+        "version": "0.2.0",
+        "update_proxy_enabled": state.github_repo.is_some(),
+        "time_ms": now_ms(),
+    }))
+}
+
+fn parse_version_code_from_tag(tag: &str) -> (String, u32) {
+    let clean = tag.trim().trim_start_matches(['v', 'V']);
+    if let Some((ver, code_str)) = clean.split_once('+') {
+        if let Ok(code) = code_str.parse::<u32>() {
+            return (ver.to_string(), code);
+        }
+    }
+    // Derive fallback numeric code from semver a.b.c -> a*10000 + b*100 + c
+    let parts: Vec<u32> = clean
+        .split('.')
+        .filter_map(|p| p.parse::<u32>().ok())
+        .collect();
+    let code = match parts.as_slice() {
+        [a, b, c, ..] => a * 10000 + b * 100 + c,
+        [a, b] => a * 10000 + b * 100,
+        [a] => *a,
+        _ => 1,
+    };
+    (clean.to_string(), code)
+}
+
+async fn resolve_latest_release(
+    state: &Arc<AppState>,
+    force_refresh: bool,
+) -> Result<Option<CachedReleaseMeta>, String> {
+    let Some(repo) = state.github_repo.as_ref() else {
+        return Ok(None);
+    };
+
+    if !force_refresh {
+        let guard = state.release_cache.read().await;
+        if let (Some(at), Some(meta)) = (guard.fetched_at, guard.meta.as_ref()) {
+            if at.elapsed() < Duration::from_secs(300) {
+                return Ok(Some(meta.clone()));
+            }
+        }
+    }
+
+    let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
+    let mut req = state
+        .http
+        .get(&api_url)
+        .header("Accept", "application/vnd.github+json");
+    if let Some(tok) = &state.github_token {
+        req = req.header("Authorization", format!("Bearer {}", tok));
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("查询 GitHub Release 失败: {}", e))?;
+
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        return Err(format!("GitHub API 返回 HTTP {}", resp.status().as_u16()));
+    }
+
+    let gh: GhReleaseApi = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析 GitHub Release JSON 失败: {}", e))?;
+
+    // Check if release includes an explicit `latest.json` manifest with exact version_code & sha256
+    let manifest_opt: Option<LatestManifestJson> = if let Some(mf_asset) = gh
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("latest.json"))
+    {
+        let mut mreq = state.http.get(&mf_asset.browser_download_url);
+        if let Some(tok) = &state.github_token {
+            mreq = mreq.header("Authorization", format!("Bearer {}", tok));
+        }
+        match mreq.send().await {
+            Ok(r) if r.status().is_success() => r.json::<LatestManifestJson>().await.ok(),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let (fallback_ver, fallback_code) = parse_version_code_from_tag(&gh.tag_name);
+    let version_name = manifest_opt
+        .as_ref()
+        .and_then(|m| m.version_name.clone())
+        .unwrap_or(fallback_ver);
+    let version_code = manifest_opt
+        .as_ref()
+        .and_then(|m| m.version_code)
+        .unwrap_or(fallback_code);
+    let notes = manifest_opt
+        .as_ref()
+        .and_then(|m| m.notes.clone())
+        .or(gh.body)
+        .unwrap_or_default();
+    let published_at_ms = manifest_opt
+        .as_ref()
+        .and_then(|m| m.published_at_ms)
+        .unwrap_or_else(now_ms);
+    let _ = gh.published_at;
+
+    let find_asset = |override_opt: Option<&ManifestAssetOverride>, ext: &str| -> Option<ReleaseAssetInfo> {
+        let target_name = override_opt.and_then(|o| o.asset_name.as_deref());
+        let asset = if let Some(name) = target_name {
+            gh.assets.iter().find(|a| a.name.eq_ignore_ascii_case(name))
+        } else {
+            gh.assets
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().ends_with(ext))
+        }?;
+        Some(ReleaseAssetInfo {
+            asset_name: asset.name.clone(),
+            download_url: asset.browser_download_url.clone(),
+            size_bytes: override_opt.and_then(|o| o.size_bytes).unwrap_or(asset.size),
+            sha256: override_opt.and_then(|o| o.sha256.clone()),
+        })
+    };
+
+    let meta = CachedReleaseMeta {
+        tag_name: gh.tag_name,
+        version_name,
+        version_code,
+        notes,
+        published_at_ms,
+        android: find_asset(manifest_opt.as_ref().and_then(|m| m.android.as_ref()), ".apk"),
+        windows: find_asset(manifest_opt.as_ref().and_then(|m| m.windows.as_ref()), ".zip"),
+    };
+
+    {
+        let mut guard = state.release_cache.write().await;
+        guard.fetched_at = Some(Instant::now());
+        guard.meta = Some(meta.clone());
+    }
+
+    Ok(Some(meta))
+}
+
+#[derive(Deserialize)]
+struct LatestUpdateQuery {
+    refresh: Option<u8>,
+}
+
+async fn get_latest_update(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<LatestUpdateQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    extract_room_token(&headers).map_err(|s| (s, "未授权".to_string()))?;
+    if state.github_repo.is_none() {
+        return Ok(Json(serde_json::json!({
+            "configured": false,
+            "has_release": false,
+        })));
+    }
+
+    let force = q.refresh.unwrap_or(0) == 1;
+    let meta_opt = resolve_latest_release(&state, force)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+
+    let Some(meta) = meta_opt else {
+        return Ok(Json(serde_json::json!({
+            "configured": true,
+            "has_release": false,
+        })));
+    };
+
+    Ok(Json(serde_json::json!({
+        "configured": true,
+        "has_release": true,
+        "tag_name": meta.tag_name,
+        "version_name": meta.version_name,
+        "version_code": meta.version_code,
+        "notes": meta.notes,
+        "published_at_ms": meta.published_at_ms,
+        "android": meta.android.as_ref().map(|a| serde_json::json!({
+            "asset_name": a.asset_name,
+            "size_bytes": a.size_bytes,
+            "sha256": a.sha256,
+        })),
+        "windows": meta.windows.as_ref().map(|a| serde_json::json!({
+            "asset_name": a.asset_name,
+            "size_bytes": a.size_bytes,
+            "sha256": a.sha256,
+        })),
+    })))
+}
+
+fn sanitize_path_segment(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn prune_old_release_caches(cache_root: &PathBuf, keep_dir_name: &str) {
+    let Ok(entries) = fs::read_dir(cache_root) else {
+        return;
+    };
+    let mut dirs: Vec<(PathBuf, SystemTime)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.is_dir() && e.file_name().to_string_lossy() != keep_dir_name {
+                let mtime = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                Some((p, mtime))
+            } else {
+                None
+            }
+        })
+        .collect();
+    dirs.sort_by(|a, b| b.1.cmp(&a.1));
+    for (old_dir, _) in dirs.into_iter().skip(1) {
+        let _ = fs::remove_dir_all(old_dir);
+    }
+}
+
+async fn download_update(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(platform): AxumPath<String>,
+) -> Result<Response, (StatusCode, String)> {
+    extract_room_token(&headers).map_err(|s| (s, "未授权".to_string()))?;
+
+    let meta = resolve_latest_release(&state, false)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?
+        .ok_or((StatusCode::NOT_FOUND, "暂无可下载的发布版本".to_string()))?;
+
+    let asset = match platform.as_str() {
+        "android" => meta.android.clone(),
+        "windows" => meta.windows.clone(),
+        _ => return Err((StatusCode::BAD_REQUEST, "仅支持 android 或 windows".to_string())),
+    }
+    .ok_or((StatusCode::NOT_FOUND, format!("当前版本未包含 {} 安装包", platform)))?;
+
+    let safe_tag = sanitize_path_segment(&meta.tag_name);
+    let safe_name = sanitize_path_segment(&asset.asset_name);
+    let release_dir = state.update_cache_dir.join(&safe_tag);
+    let cached_path = release_dir.join(&safe_name);
+    let sha_sidecar = release_dir.join(format!("{}.sha256", safe_name));
+
+    // Lazy download + local disk cache guarded by lock so concurrent devices share one fetch
+    let computed_sha = {
+        let _dl_guard = state.download_lock.lock().await;
+        if !cached_path.is_file() {
+            let _ = tokio::fs::create_dir_all(&release_dir).await;
+            let tmp_path = release_dir.join(format!("{}.part", safe_name));
+            info!(tag = %meta.tag_name, asset = %asset.asset_name, "Caching release asset from GitHub");
+
+            let mut req = state.http.get(&asset.download_url);
+            if let Some(tok) = &state.github_token {
+                req = req.header("Authorization", format!("Bearer {}", tok));
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, format!("从 GitHub 拉取安装包失败: {}", e)))?;
+            if !resp.status().is_success() {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    format!("GitHub 下载返回 HTTP {}", resp.status().as_u16()),
+                ));
+            }
+
+            let mut out = tokio::fs::File::create(&tmp_path)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let mut hasher = Sha256::new();
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk_res) = stream.next().await {
+                let chunk = chunk_res
+                    .map_err(|e| (StatusCode::BAD_GATEWAY, format!("下载流中断: {}", e)))?;
+                hasher.update(&chunk);
+                out.write_all(&chunk)
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            }
+            out.flush()
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            drop(out);
+
+            let actual_sha: String = hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{:02x}", b))
+                .collect();
+
+            if let Some(expected) = asset.sha256.as_ref().filter(|s| !s.trim().is_empty()) {
+                if !actual_sha.eq_ignore_ascii_case(expected.trim()) {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        "安装包 SHA-256 校验失败，已自动丢弃".to_string(),
+                    ));
+                }
+            }
+
+            let _ = tokio::fs::write(&sha_sidecar, &actual_sha).await;
+            tokio::fs::rename(&tmp_path, &cached_path)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            prune_old_release_caches(&state.update_cache_dir, &safe_tag);
+            actual_sha
+        } else {
+            tokio::fs::read_to_string(&sha_sidecar)
+                .await
+                .ok()
+                .map(|s| s.trim().to_string())
+                .or_else(|| asset.sha256.clone())
+                .unwrap_or_default()
+        }
+    };
+
+    let file = tokio::fs::File::open(&cached_path)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let file_len = file
+        .metadata()
+        .await
+        .map(|m| m.len())
+        .unwrap_or(asset.size_bytes);
+    let stream = ReaderStream::with_capacity(file, 64 * 1024);
+
+    let content_type = if platform == "android" {
+        "application/vnd.android.package-archive"
+    } else {
+        "application/zip"
+    };
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, file_len.to_string())
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{}\"", safe_name),
+        );
+    if !computed_sha.is_empty() {
+        if let Ok(hv) = HeaderValue::from_str(&computed_sha) {
+            builder = builder.header("x-aio-sha256", hv);
+        }
+    }
+    builder
+        .body(Body::from_stream(stream))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn get_snapshot(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<SnapshotResponse>, StatusCode> {
+    let room_key = extract_room_token(&headers)?;
+    let guard = state.store.read().await;
+    let room = guard.rooms.get(&room_key).cloned().unwrap_or_default();
+    Ok(Json(build_snapshot(&room)))
+}
+
+#[derive(Deserialize)]
+struct RegisterDeviceReq {
+    device_id: String,
+    enc_name: String,
+    node_id: String,
+    iroh_addr_json: String,
+    subscribed_categories: Vec<String>,
+}
+
+async fn register_device(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterDeviceReq>,
+) -> Result<Json<SnapshotResponse>, StatusCode> {
+    let room_key = extract_room_token(&headers)?;
+    let snap = {
+        let mut guard = state.store.write().await;
+        let room = guard.rooms.entry(room_key.clone()).or_default();
+        let was_online = room
+            .devices
+            .get(&req.device_id)
+            .map(|d| d.online)
+            .unwrap_or(false);
+        room.devices.insert(
+            req.device_id.clone(),
+            DeviceRecord {
+                device_id: req.device_id.clone(),
+                enc_name: req.enc_name,
+                node_id: req.node_id,
+                iroh_addr_json: req.iroh_addr_json,
+                subscribed_categories: req.subscribed_categories,
+                online: was_online,
+                last_seen_ms: now_ms(),
+            },
+        );
+        build_snapshot(room)
+    };
+    state.persist().await;
+    state
+        .broadcast_event(
+            &room_key,
+            WsPushEvent {
+                event: "device_updated".to_string(),
+                device_id: Some(req.device_id),
+                revision: None,
+                server_time_ms: now_ms(),
+            },
+        )
+        .await;
+    Ok(Json(snap))
+}
+
+#[derive(Deserialize)]
+struct IncomingManifestItem {
+    item_id: String,
+    category: String,
+    content_hash: String,
+    size_bytes: u64,
+    is_dir: bool,
+    revision: u64,
+    deleted: bool,
+    enc_meta: String,
+}
+
+#[derive(Deserialize)]
+struct PushManifestReq {
+    device_id: String,
+    /// Complete list of item_ids currently present on this device (for holder bookkeeping).
+    present_item_ids: Vec<String>,
+    /// New, updated, or deleted (tombstone) items to merge into global catalog.
+    mutations: Vec<IncomingManifestItem>,
+}
+
+async fn push_manifest(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PushManifestReq>,
+) -> Result<Json<SnapshotResponse>, StatusCode> {
+    let room_key = extract_room_token(&headers)?;
+    let present_set: HashSet<String> = req.present_item_ids.into_iter().collect();
+    let mut changed = false;
+
+    let snap = {
+        let mut guard = state.store.write().await;
+        let room = guard.rooms.entry(room_key.clone()).or_default();
+
+        // Update device last_seen
+        if let Some(dev) = room.devices.get_mut(&req.device_id) {
+            dev.last_seen_ms = now_ms();
+        }
+
+        // Merge mutations using monotonic revision
+        for m in req.mutations {
+            match room.items.get_mut(&m.item_id) {
+                Some(existing) => {
+                    if m.revision > existing.revision
+                        || (m.revision == existing.revision && m.deleted && !existing.deleted)
+                    {
+                        existing.category = m.category;
+                        existing.content_hash = m.content_hash;
+                        existing.size_bytes = m.size_bytes;
+                        existing.is_dir = m.is_dir;
+                        existing.revision = m.revision;
+                        existing.deleted = m.deleted;
+                        existing.enc_meta = m.enc_meta;
+                        existing.updated_at_ms = now_ms();
+                        if m.deleted {
+                            existing.deleted_by = Some(req.device_id.clone());
+                            existing.holders.clear();
+                        } else {
+                            existing.deleted_by = None;
+                            if !existing.holders.contains(&req.device_id) {
+                                existing.holders.push(req.device_id.clone());
+                            }
+                        }
+                        changed = true;
+                    } else if !existing.deleted
+                        && existing.content_hash == m.content_hash
+                        && !existing.holders.contains(&req.device_id)
+                    {
+                        existing.holders.push(req.device_id.clone());
+                        changed = true;
+                    }
+                }
+                None => {
+                    let holders = if m.deleted {
+                        Vec::new()
+                    } else {
+                        vec![req.device_id.clone()]
+                    };
+                    room.items.insert(
+                        m.item_id.clone(),
+                        CatalogItem {
+                            item_id: m.item_id,
+                            category: m.category,
+                            content_hash: m.content_hash,
+                            size_bytes: m.size_bytes,
+                            is_dir: m.is_dir,
+                            revision: m.revision.max(1),
+                            deleted: m.deleted,
+                            deleted_by: if m.deleted {
+                                Some(req.device_id.clone())
+                            } else {
+                                None
+                            },
+                            enc_meta: m.enc_meta,
+                            holders,
+                            updated_at_ms: now_ms(),
+                        },
+                    );
+                    changed = true;
+                }
+            }
+        }
+
+        // Reconcile holders for this device based on present_set
+        for item in room.items.values_mut() {
+            if item.deleted {
+                item.holders.clear();
+                continue;
+            }
+            let has_now = present_set.contains(&item.item_id);
+            let had_before = item.holders.contains(&req.device_id);
+            if has_now && !had_before {
+                item.holders.push(req.device_id.clone());
+                changed = true;
+            } else if !has_now && had_before {
+                item.holders.retain(|h| h != &req.device_id);
+                changed = true;
+            }
+        }
+
+        build_snapshot(room)
+    };
+
+    if changed {
+        state.persist().await;
+        state
+            .broadcast_event(
+                &room_key,
+                WsPushEvent {
+                    event: "catalog_updated".to_string(),
+                    device_id: Some(req.device_id),
+                    revision: None,
+                    server_time_ms: now_ms(),
+                },
+            )
+            .await;
+    }
+
+    Ok(Json(snap))
+}
+
+#[derive(Deserialize)]
+struct AckHolderReq {
+    device_id: String,
+    item_id: String,
+}
+
+async fn ack_holder(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AckHolderReq>,
+) -> Result<StatusCode, StatusCode> {
+    let room_key = extract_room_token(&headers)?;
+    let mut updated = false;
+    {
+        let mut guard = state.store.write().await;
+        if let Some(room) = guard.rooms.get_mut(&room_key) {
+            if let Some(item) = room.items.get_mut(&req.item_id) {
+                if !item.deleted && !item.holders.contains(&req.device_id) {
+                    item.holders.push(req.device_id.clone());
+                    updated = true;
+                }
+            }
+        }
+    }
+    if updated {
+        state.persist().await;
+        state
+            .broadcast_event(
+                &room_key,
+                WsPushEvent {
+                    event: "holder_updated".to_string(),
+                    device_id: Some(req.device_id),
+                    revision: None,
+                    server_time_ms: now_ms(),
+                },
+            )
+            .await;
+    }
+    Ok(StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+struct PushGlobalStateReq {
+    device_id: String,
+    revision: u64,
+    enc_payload: String,
+}
+
+async fn push_global_state(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PushGlobalStateReq>,
+) -> Result<Json<GlobalStateBlob>, StatusCode> {
+    let room_key = extract_room_token(&headers)?;
+    let (blob, accepted) = {
+        let mut guard = state.store.write().await;
+        let room = guard.rooms.entry(room_key.clone()).or_default();
+        let cur_rev = room.global_state.as_ref().map(|g| g.revision).unwrap_or(0);
+        if req.revision >= cur_rev {
+            let next_rev = req.revision.max(cur_rev + 1);
+            let b = GlobalStateBlob {
+                revision: next_rev,
+                enc_payload: req.enc_payload,
+                updated_by: req.device_id.clone(),
+                updated_at_ms: now_ms(),
+            };
+            room.global_state = Some(b.clone());
+            (b, true)
+        } else {
+            (room.global_state.clone().unwrap(), false)
+        }
+    };
+    if accepted {
+        state.persist().await;
+        state
+            .broadcast_event(
+                &room_key,
+                WsPushEvent {
+                    event: "state_updated".to_string(),
+                    device_id: Some(req.device_id),
+                    revision: Some(blob.revision),
+                    server_time_ms: now_ms(),
+                },
+            )
+            .await;
+    }
+    Ok(Json(blob))
+}
+
+#[derive(Deserialize)]
+struct WsQuery {
+    token: String,
+    device_id: String,
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    Query(q): Query<WsQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, StatusCode> {
+    if q.token.trim().len() < 32 || q.device_id.trim().is_empty() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(ws.on_upgrade(move |socket| handle_ws(socket, state, q.token, q.device_id)))
+}
+
+async fn handle_ws(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    room_key: String,
+    device_id: String,
+) {
+    // Mark device online
+    {
+        let mut counts = state.ws_counts.write().await;
+        let c = counts
+            .entry(room_key.clone())
+            .or_default()
+            .entry(device_id.clone())
+            .or_insert(0);
+        *c += 1;
+    }
+    {
+        let mut guard = state.store.write().await;
+        if let Some(room) = guard.rooms.get_mut(&room_key) {
+            if let Some(dev) = room.devices.get_mut(&device_id) {
+                dev.online = true;
+                dev.last_seen_ms = now_ms();
+            }
+        }
+    }
+    state
+        .broadcast_event(
+            &room_key,
+            WsPushEvent {
+                event: "device_online".to_string(),
+                device_id: Some(device_id.clone()),
+                revision: None,
+                server_time_ms: now_ms(),
+            },
+        )
+        .await;
+
+    let mut rx = state.room_tx(&room_key).await.subscribe();
+    let (mut sender, mut receiver) = socket.split();
+
+    let send_task = tokio::spawn(async move {
+        while let Ok(msg) = rx.recv().await {
+            if sender.send(Message::Text(msg.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = receiver.next().await {
+        match msg {
+            Message::Close(_) => break,
+            Message::Text(txt) if txt.as_str() == "ping" => {
+                let mut guard = state.store.write().await;
+                if let Some(room) = guard.rooms.get_mut(&room_key) {
+                    if let Some(dev) = room.devices.get_mut(&device_id) {
+                        dev.last_seen_ms = now_ms();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    send_task.abort();
+
+    // Mark device offline if no remaining sockets for this device
+    let still_online = {
+        let mut counts = state.ws_counts.write().await;
+        if let Some(room_map) = counts.get_mut(&room_key) {
+            if let Some(c) = room_map.get_mut(&device_id) {
+                *c = c.saturating_sub(1);
+                *c > 0
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+
+    if !still_online {
+        {
+            let mut guard = state.store.write().await;
+            if let Some(room) = guard.rooms.get_mut(&room_key) {
+                if let Some(dev) = room.devices.get_mut(&device_id) {
+                    dev.online = false;
+                    dev.last_seen_ms = now_ms();
+                }
+            }
+        }
+        state
+            .broadcast_event(
+                &room_key,
+                WsPushEvent {
+                    event: "device_offline".to_string(),
+                    device_id: Some(device_id),
+                    revision: None,
+                    server_time_ms: now_ms(),
+                },
+            )
+            .await;
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            env::var("RUST_LOG").unwrap_or_else(|_| "aio_coordinator=info".to_string()),
+        )
+        .init();
+
+    let bind = env::var("AIO_BIND").unwrap_or_else(|_| "0.0.0.0:18443".to_string());
+    let data_path = PathBuf::from(
+        env::var("AIO_DATA_PATH").unwrap_or_else(|_| "/data/state.json".to_string()),
+    );
+    let update_cache_dir = PathBuf::from(
+        env::var("AIO_UPDATE_CACHE_DIR").unwrap_or_else(|_| {
+            data_path
+                .parent()
+                .map(|p| p.join("releases").to_string_lossy().to_string())
+                .unwrap_or_else(|| "/data/releases".to_string())
+        }),
+    );
+    let github_repo = env::var("AIO_GITHUB_REPO")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let github_token = env::var("AIO_GITHUB_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let state = Arc::new(AppState::load(
+        data_path.clone(),
+        github_repo.clone(),
+        github_token,
+        update_cache_dir,
+    ));
+
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/api/v1/snapshot", get(get_snapshot))
+        .route("/api/v1/device/register", post(register_device))
+        .route("/api/v1/manifest/push", post(push_manifest))
+        .route("/api/v1/manifest/ack_holder", post(ack_holder))
+        .route("/api/v1/state/push", post(push_global_state))
+        .route("/api/v1/update/latest", get(get_latest_update))
+        .route("/api/v1/update/download/{platform}", get(download_update))
+        .route("/api/v1/ws", get(ws_handler))
+        .with_state(state);
+
+    let addr: SocketAddr = bind.parse().expect("Invalid AIO_BIND address");
+    info!(%addr, ?data_path, ?github_repo, "AiO coordinator listening");
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    if let Err(e) = axum::serve(listener, app).await {
+        warn!("Server error: {e}");
+    }
+}

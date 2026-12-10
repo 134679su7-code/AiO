@@ -1,0 +1,33 @@
+[package]
+name = "aio_core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+flutter_rust_bridge = "=2.13.0"
+anyhow = "1"
+base64 = "0.22"
+blake3 = { version = "1", features = ["pure"] }
+chacha20poly1305 = "0.10"
+encoding_rs = "0.8"
+futures-util = "0.3"
+iroh = { version = "1.6", default-features = false, features = ["tls-ring"] }
+lofty = "0.22"
+quick-xml = "0.37"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "charset", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "fs"] }
+tokio-tungstenite = "0.26"
+urlencoding = "2"
+walkdir = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }

@@ -1,0 +1,26 @@
+services:
+  aio-coordinator:
+    image: ghcr.io/134679su7-code/aio-coordinator:latest
+    container_name: aio-coordinator
+    restart: unless-stopped
+    ports:
+      - "18443:18443"
+    environment:
+      - AIO_BIND=0.0.0.0:18443
+      - AIO_DATA_PATH=/data/state.json
+      - AIO_UPDATE_CACHE_DIR=/data/releases
+      - AIO_GITHUB_REPO=134679su7-code/AiO
+      # Optional: only needed if switching repository to private or raising API quota
+      # - AIO_GITHUB_TOKEN=
+    volumes:
+      - ./data:/data
+
+  aio-relay:
+    image: n0computer/iroh-relay:latest
+    container_name: aio-relay
+    restart: unless-stopped
+    ports:
+      - "18444:18444"
+    volumes:
+      - ./relay/config.toml:/etc/iroh-relay/config.toml:ro
+    command: ["--config-path", "/etc/iroh-relay/config.toml", "--dev"]

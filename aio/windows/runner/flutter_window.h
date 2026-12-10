@@ -1,0 +1,40 @@
+#ifndef RUNNER_FLUTTER_WINDOW_H_
+#define RUNNER_FLUTTER_WINDOW_H_
+
+#include <flutter/dart_project.h>
+#include <flutter/encodable_value.h>
+#include <flutter/flutter_view_controller.h>
+#include <flutter/method_channel.h>
+#include <ole2.h>
+
+#include <memory>
+
+#include "win32_window.h"
+
+class AioDropTarget;
+struct AioKeyPatchState;
+
+// A window that hosts the Flutter view and native Windows OLE Drag & Drop.
+class FlutterWindow : public Win32Window {
+ public:
+  explicit FlutterWindow(const flutter::DartProject& project);
+  virtual ~FlutterWindow();
+
+ protected:
+  bool OnCreate() override;
+  void OnDestroy() override;
+  LRESULT MessageHandler(HWND window, UINT const message, WPARAM const wparam,
+                         LPARAM const lparam) noexcept override;
+
+ private:
+  flutter::DartProject project_;
+  std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> drop_channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> chrome_channel_;
+  HWND drop_target_hwnd_ = nullptr;
+  AioDropTarget* drop_target_ = nullptr;
+  std::unique_ptr<AioKeyPatchState> key_patch_state_;
+  bool key_subclass_installed_ = false;
+};
+
+#endif  // RUNNER_FLUTTER_WINDOW_H_

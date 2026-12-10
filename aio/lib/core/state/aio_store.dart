@@ -1,0 +1,1302 @@
+import 'dart:collection';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:path_provider/path_provider.dart';
+
+import 'package:aio/src/rust/api/media.dart' as rust;
+import 'package:aio/src/rust/api/models.dart';
+
+String _generateDeviceId() {
+  final rng = Random.secure();
+  final bytes = List<int>.generate(12, (_) => rng.nextInt(256));
+  final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  final prefix = Platform.isWindows ? 'win' : 'and';
+  return '${prefix}_$hex';
+}
+
+/// Global settings (synced across all devices via VPS in Phase 2).
+class GlobalSettings {
+  final String themeMode; // 'system' | 'light' | 'dark'
+  final String novelThemeId; // 'paper' | 'mist' | 'sage' | 'ink'
+  final double novelFontSize;
+  final double novelLineHeight;
+  final double novelHorizontalPadding;
+  final bool novelDualColumnWide;
+  final String comicDefaultMode; // 'webtoon' | 'single' | 'double'
+  final bool comicRtl;
+  final bool syncDeleteEnabled;
+  final bool useLocalTrash;
+
+  const GlobalSettings({
+    this.themeMode = 'system',
+    this.novelThemeId = 'paper',
+    this.novelFontSize = 18.0,
+    this.novelLineHeight = 1.85,
+    this.novelHorizontalPadding = 22.0,
+    this.novelDualColumnWide = false,
+    this.comicDefaultMode = 'webtoon',
+    this.comicRtl = false,
+    this.syncDeleteEnabled = true,
+    this.useLocalTrash = true,
+  });
+
+  GlobalSettings copyWith({
+    String? themeMode,
+    String? novelThemeId,
+    double? novelFontSize,
+    double? novelLineHeight,
+    double? novelHorizontalPadding,
+    bool? novelDualColumnWide,
+    String? comicDefaultMode,
+    bool? comicRtl,
+    bool? syncDeleteEnabled,
+    bool? useLocalTrash,
+  }) {
+    return GlobalSettings(
+      themeMode: themeMode ?? this.themeMode,
+      novelThemeId: novelThemeId ?? this.novelThemeId,
+      novelFontSize: novelFontSize ?? this.novelFontSize,
+      novelLineHeight: novelLineHeight ?? this.novelLineHeight,
+      novelHorizontalPadding: novelHorizontalPadding ?? this.novelHorizontalPadding,
+      novelDualColumnWide: novelDualColumnWide ?? this.novelDualColumnWide,
+      comicDefaultMode: comicDefaultMode ?? this.comicDefaultMode,
+      comicRtl: comicRtl ?? this.comicRtl,
+      syncDeleteEnabled: syncDeleteEnabled ?? this.syncDeleteEnabled,
+      useLocalTrash: useLocalTrash ?? this.useLocalTrash,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'themeMode': themeMode,
+        'novelThemeId': novelThemeId,
+        'novelFontSize': novelFontSize,
+        'novelLineHeight': novelLineHeight,
+        'novelHorizontalPadding': novelHorizontalPadding,
+        'novelDualColumnWide': novelDualColumnWide,
+        'comicDefaultMode': comicDefaultMode,
+        'comicRtl': comicRtl,
+        'syncDeleteEnabled': syncDeleteEnabled,
+        'useLocalTrash': useLocalTrash,
+      };
+
+  factory GlobalSettings.fromJson(Map<String, dynamic>? json) {
+    if (json == null) return const GlobalSettings();
+    return GlobalSettings(
+      themeMode: (json['themeMode'] as String?) ?? 'system',
+      novelThemeId: (json['novelThemeId'] as String?) ?? 'paper',
+      novelFontSize: (json['novelFontSize'] as num?)?.toDouble() ?? 18.0,
+      novelLineHeight: (json['novelLineHeight'] as num?)?.toDouble() ?? 1.85,
+      novelHorizontalPadding:
+          (json['novelHorizontalPadding'] as num?)?.toDouble() ?? 22.0,
+      novelDualColumnWide: (json['novelDualColumnWide'] as bool?) ?? false,
+      comicDefaultMode: (json['comicDefaultMode'] as String?) ?? 'webtoon',
+      comicRtl: (json['comicRtl'] as bool?) ?? false,
+      syncDeleteEnabled: (json['syncDeleteEnabled'] as bool?) ?? true,
+      useLocalTrash: (json['useLocalTrash'] as bool?) ?? true,
+    );
+  }
+}
+
+/// Strictly local per-device settings (NEVER synced to other devices).
+/// Includes platform-specific capabilities like Windows drag-drop or Android volume keys,
+/// plus manual opt-in private cloud connection settings.
+class DeviceSettings {
+  final String deviceId;
+  final String deviceName;
+  final String libraryRootPath;
+  final bool syncNovels;
+  final bool syncComics;
+  final bool syncMusic;
+  // Android-only local settings (never synced)
+  final bool wifiOnlyLargeSync;
+  final bool novelVolumeKeyTurn;
+  // Windows-only local settings (never synced): 'ask' | 'copy' | 'move'
+  final String desktopDropBehavior;
+  // Local custom font loaded from config/fonts/ (empty = built-in RobotoMono + system CJK)
+  final String customFontFamily;
+  // Manual opt-in private cloud sync config (never hardcoded; fresh install stays 100% offline)
+  final bool syncEnabled;
+  final String syncServerUrl;
+  final String syncRelayUrl;
+  final String familyKey;
+  final String irohSecretKeyHex;
+  final int lastAppliedStateRevision;
+
+  const DeviceSettings({
+    this.deviceId = '',
+    this.deviceName = '',
+    this.libraryRootPath = '',
+    this.syncNovels = true,
+    this.syncComics = true,
+    this.syncMusic = true,
+    this.wifiOnlyLargeSync = true,
+    this.novelVolumeKeyTurn = true,
+    this.desktopDropBehavior = 'ask',
+    this.customFontFamily = '',
+    this.syncEnabled = false,
+    this.syncServerUrl = '',
+    this.syncRelayUrl = '',
+    this.familyKey = '',
+    this.irohSecretKeyHex = '',
+    this.lastAppliedStateRevision = 0,
+  });
+
+  bool get hasCloudConfig =>
+      syncServerUrl.trim().isNotEmpty &&
+      syncRelayUrl.trim().isNotEmpty &&
+      familyKey.trim().isNotEmpty;
+
+  List<String> get subscribedCategories => [
+        if (syncNovels) 'novel',
+        if (syncComics) 'comic',
+        if (syncMusic) 'music',
+      ];
+
+  DeviceSettings copyWith({
+    String? deviceId,
+    String? deviceName,
+    String? libraryRootPath,
+    bool? syncNovels,
+    bool? syncComics,
+    bool? syncMusic,
+    bool? wifiOnlyLargeSync,
+    bool? novelVolumeKeyTurn,
+    String? desktopDropBehavior,
+    String? customFontFamily,
+    bool? syncEnabled,
+    String? syncServerUrl,
+    String? syncRelayUrl,
+    String? familyKey,
+    String? irohSecretKeyHex,
+    int? lastAppliedStateRevision,
+  }) {
+    return DeviceSettings(
+      deviceId: deviceId ?? this.deviceId,
+      deviceName: deviceName ?? this.deviceName,
+      libraryRootPath: libraryRootPath ?? this.libraryRootPath,
+      syncNovels: syncNovels ?? this.syncNovels,
+      syncComics: syncComics ?? this.syncComics,
+      syncMusic: syncMusic ?? this.syncMusic,
+      wifiOnlyLargeSync: wifiOnlyLargeSync ?? this.wifiOnlyLargeSync,
+      novelVolumeKeyTurn: novelVolumeKeyTurn ?? this.novelVolumeKeyTurn,
+      desktopDropBehavior: desktopDropBehavior ?? this.desktopDropBehavior,
+      customFontFamily: customFontFamily ?? this.customFontFamily,
+      syncEnabled: syncEnabled ?? this.syncEnabled,
+      syncServerUrl: syncServerUrl ?? this.syncServerUrl,
+      syncRelayUrl: syncRelayUrl ?? this.syncRelayUrl,
+      familyKey: familyKey ?? this.familyKey,
+      irohSecretKeyHex: irohSecretKeyHex ?? this.irohSecretKeyHex,
+      lastAppliedStateRevision:
+          lastAppliedStateRevision ?? this.lastAppliedStateRevision,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'deviceId': deviceId,
+        'deviceName': deviceName,
+        'libraryRootPath': libraryRootPath,
+        'syncNovels': syncNovels,
+        'syncComics': syncComics,
+        'syncMusic': syncMusic,
+        'wifiOnlyLargeSync': wifiOnlyLargeSync,
+        'novelVolumeKeyTurn': novelVolumeKeyTurn,
+        'desktopDropBehavior': desktopDropBehavior,
+        'customFontFamily': customFontFamily,
+        'syncEnabled': syncEnabled,
+        'syncServerUrl': syncServerUrl,
+        'syncRelayUrl': syncRelayUrl,
+        'familyKey': familyKey,
+        'irohSecretKeyHex': irohSecretKeyHex,
+        'lastAppliedStateRevision': lastAppliedStateRevision,
+      };
+
+  factory DeviceSettings.fromJson(Map<String, dynamic>? json) {
+    final defaultName = Platform.isWindows ? 'Windows PC' : 'Android Device';
+    if (json == null) {
+      return DeviceSettings(
+        deviceId: _generateDeviceId(),
+        deviceName: defaultName,
+      );
+    }
+    final rawId = (json['deviceId'] as String?)?.trim() ?? '';
+    return DeviceSettings(
+      deviceId: rawId.isNotEmpty ? rawId : _generateDeviceId(),
+      deviceName: (json['deviceName'] as String?)?.isNotEmpty == true
+          ? json['deviceName'] as String
+          : defaultName,
+      libraryRootPath: (json['libraryRootPath'] as String?) ?? '',
+      syncNovels: (json['syncNovels'] as bool?) ?? true,
+      syncComics: (json['syncComics'] as bool?) ?? true,
+      syncMusic: (json['syncMusic'] as bool?) ?? true,
+      wifiOnlyLargeSync: (json['wifiOnlyLargeSync'] as bool?) ?? true,
+      novelVolumeKeyTurn: (json['novelVolumeKeyTurn'] as bool?) ?? true,
+      desktopDropBehavior: (json['desktopDropBehavior'] as String?) ?? 'ask',
+      customFontFamily: (json['customFontFamily'] as String?) ?? '',
+      syncEnabled: (json['syncEnabled'] as bool?) ?? false,
+      syncServerUrl: (json['syncServerUrl'] as String?) ??
+          (json['vpsEndpoint'] as String?) ??
+          '',
+      syncRelayUrl: (json['syncRelayUrl'] as String?) ?? '',
+      familyKey: (json['familyKey'] as String?) ?? '',
+      irohSecretKeyHex: (json['irohSecretKeyHex'] as String?) ?? '',
+      lastAppliedStateRevision:
+          (json['lastAppliedStateRevision'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class NovelProgress {
+  final int chapterIndex;
+  final double scrollRatio;
+  final int charOffset;
+  final int totalChapters;
+  final int updatedAtMs;
+
+  const NovelProgress({
+    required this.chapterIndex,
+    required this.scrollRatio,
+    required this.charOffset,
+    required this.totalChapters,
+    required this.updatedAtMs,
+  });
+
+  double get overallProgress {
+    if (totalChapters <= 0) return 0;
+    return ((chapterIndex + scrollRatio.clamp(0.0, 1.0)) / totalChapters)
+        .clamp(0.0, 1.0);
+  }
+
+  Map<String, dynamic> toJson() => {
+        'chapterIndex': chapterIndex,
+        'scrollRatio': scrollRatio,
+        'charOffset': charOffset,
+        'totalChapters': totalChapters,
+        'updatedAtMs': updatedAtMs,
+      };
+
+  factory NovelProgress.fromJson(Map<String, dynamic> j) => NovelProgress(
+        chapterIndex: (j['chapterIndex'] as num?)?.toInt() ?? 0,
+        scrollRatio: (j['scrollRatio'] as num?)?.toDouble() ?? 0.0,
+        charOffset: (j['charOffset'] as num?)?.toInt() ?? 0,
+        totalChapters: (j['totalChapters'] as num?)?.toInt() ?? 1,
+        updatedAtMs: (j['updatedAtMs'] as num?)?.toInt() ?? 0,
+      );
+}
+
+class NovelBookmark {
+  final String id;
+  final int chapterIndex;
+  final String chapterTitle;
+  final String snippet;
+  final double scrollRatio;
+  final int createdAtMs;
+
+  const NovelBookmark({
+    required this.id,
+    required this.chapterIndex,
+    required this.chapterTitle,
+    required this.snippet,
+    required this.scrollRatio,
+    required this.createdAtMs,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'chapterIndex': chapterIndex,
+        'chapterTitle': chapterTitle,
+        'snippet': snippet,
+        'scrollRatio': scrollRatio,
+        'createdAtMs': createdAtMs,
+      };
+
+  factory NovelBookmark.fromJson(Map<String, dynamic> j) => NovelBookmark(
+        id: (j['id'] as String?) ?? '',
+        chapterIndex: (j['chapterIndex'] as num?)?.toInt() ?? 0,
+        chapterTitle: (j['chapterTitle'] as String?) ?? '',
+        snippet: (j['snippet'] as String?) ?? '',
+        scrollRatio: (j['scrollRatio'] as num?)?.toDouble() ?? 0.0,
+        createdAtMs: (j['createdAtMs'] as num?)?.toInt() ?? 0,
+      );
+}
+
+class ComicProgress {
+  final String volumeId;
+  final int pageIndex;
+  final int totalPages;
+  final int updatedAtMs;
+
+  const ComicProgress({
+    required this.volumeId,
+    required this.pageIndex,
+    required this.totalPages,
+    required this.updatedAtMs,
+  });
+
+  double get ratio =>
+      totalPages <= 0 ? 0 : ((pageIndex + 1) / totalPages).clamp(0.0, 1.0);
+
+  Map<String, dynamic> toJson() => {
+        'volumeId': volumeId,
+        'pageIndex': pageIndex,
+        'totalPages': totalPages,
+        'updatedAtMs': updatedAtMs,
+      };
+
+  factory ComicProgress.fromJson(Map<String, dynamic> j) => ComicProgress(
+        volumeId: (j['volumeId'] as String?) ?? '',
+        pageIndex: (j['pageIndex'] as num?)?.toInt() ?? 0,
+        totalPages: (j['totalPages'] as num?)?.toInt() ?? 1,
+        updatedAtMs: (j['updatedAtMs'] as num?)?.toInt() ?? 0,
+      );
+}
+
+class MusicPlaylist {
+  final String id;
+  final String name;
+  final List<String> trackIds;
+  final int createdAtMs;
+
+  const MusicPlaylist({
+    required this.id,
+    required this.name,
+    required this.trackIds,
+    required this.createdAtMs,
+  });
+
+  MusicPlaylist copyWith({String? name, List<String>? trackIds}) =>
+      MusicPlaylist(
+        id: id,
+        name: name ?? this.name,
+        trackIds: trackIds ?? this.trackIds,
+        createdAtMs: createdAtMs,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'trackIds': trackIds,
+        'createdAtMs': createdAtMs,
+      };
+
+  factory MusicPlaylist.fromJson(Map<String, dynamic> j) => MusicPlaylist(
+        id: (j['id'] as String?) ?? '',
+        name: (j['name'] as String?) ?? '未命名歌单',
+        trackIds:
+            (j['trackIds'] as List<dynamic>?)?.map((e) => e.toString()).toList() ??
+                [],
+        createdAtMs: (j['createdAtMs'] as num?)?.toInt() ?? 0,
+      );
+}
+
+class AioAppState extends ChangeNotifier {
+  GlobalSettings global = const GlobalSettings();
+  DeviceSettings device = const DeviceSettings();
+
+  LibraryScanResult? library;
+  bool isScanning = false;
+  String? lastError;
+
+  final Map<String, NovelProgress> novelProgress = {};
+  final Map<String, List<NovelBookmark>> novelBookmarks = {};
+  final Map<String, ComicProgress> comicProgress = {};
+  final Map<String, String> comicModeOverrides = {};
+  final Set<String> favoriteTrackIds = {};
+  final List<MusicPlaylist> playlists = [];
+
+  // Bounded LRU in-memory cache + persistent disk cache for thumbnails
+  final LinkedHashMap<String, Uint8List?> _coverCache = LinkedHashMap();
+  static const int _maxCoverCache = 180;
+
+  File? _stateFile;
+  File? _indexCacheFile;
+  Directory? _configDir;
+  Directory? _thumbsDir;
+  Directory? _fontsDir;
+  Directory? _portableBaseDir;
+  final List<String> availableCustomFonts = [];
+  final Set<String> _loadedCustomFonts = {};
+
+  int _globalUpdatedAtMs = 0;
+  int _playlistsUpdatedAtMs = 0;
+  int _favoritesUpdatedAtMs = 0;
+
+  /// Optional sync hooks wired by SyncController after startup.
+  VoidCallback? onGlobalStateChanged;
+  Future<void> Function(List<String> relPaths)? onItemsDeleted;
+  VoidCallback? onLibraryScanned;
+
+  String get customFontsDirPath => _fontsDir?.path ?? '';
+  String get configDirPath => _configDir?.path ?? '';
+
+  ThemeMode get themeMode {
+    switch (global.themeMode) {
+      case 'light':
+        return ThemeMode.light;
+      case 'dark':
+        return ThemeMode.dark;
+      default:
+        return ThemeMode.system;
+    }
+  }
+
+  /// Resolves portable relative paths (like `./Library`) against `aio.exe` folder at runtime,
+  /// so moving the whole portable folder to another drive/PC never breaks any paths or progress.
+  String get resolvedLibraryRootPath {
+    final raw = device.libraryRootPath;
+    if (raw.isEmpty) return '';
+    if (raw.startsWith('./') || raw.startsWith('.\\')) {
+      final base = _portableBaseDir;
+      if (base != null) {
+        final sub = raw.substring(2).replaceAll('/', Platform.pathSeparator).replaceAll('\\', Platform.pathSeparator);
+        return '${base.path}${Platform.pathSeparator}$sub';
+      }
+    }
+    return raw;
+  }
+
+  String _toStorableLibraryPath(String absPath) {
+    final base = _portableBaseDir;
+    if (base != null) {
+      final normBase = base.path.toLowerCase().replaceAll('/', '\\').replaceAll(RegExp(r'\\+$'), '');
+      final normAbs = absPath.replaceAll('/', '\\').replaceAll(RegExp(r'\\+$'), '');
+      if (normAbs.toLowerCase().startsWith('$normBase\\')) {
+        final rel = normAbs.substring(normBase.length + 1).replaceAll('\\', '/');
+        return './$rel';
+      }
+    }
+    return absPath;
+  }
+
+  List<MusicTrack> get tracks => library?.tracks ?? const [];
+  List<NovelItem> get novels => library?.novels ?? const [];
+  List<ComicSeries> get comics => library?.comics ?? const [];
+
+  /// Returns `<exeDir>` on Windows if writable (true portable/self-contained mode).
+  Directory? _tryPortableWindowsBaseDir() {
+    if (!Platform.isWindows) return null;
+    try {
+      final exeDir = File(Platform.resolvedExecutable).parent;
+      final probe = File('${exeDir.path}${Platform.pathSeparator}.aio_write_test');
+      probe.writeAsStringSync('ok');
+      probe.deleteSync();
+      return exeDir;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Computes the clean default local folder:
+  /// - Windows portable: `./Library` (resolves dynamically next to `aio.exe`)
+  /// - Android: app-scoped external storage `.../Library`
+  Future<String> _resolveDefaultLibraryRoot(Directory? portableBase) async {
+    final sep = Platform.pathSeparator;
+    if (portableBase != null) {
+      return './Library';
+    }
+    if (Platform.isWindows) {
+      final support = await getApplicationSupportDirectory();
+      return '${support.path}${sep}Library';
+    }
+    final ext = await getExternalStorageDirectory();
+    final base = ext ?? await getApplicationDocumentsDirectory();
+    return '${base.path}${sep}Library';
+  }
+
+  /// Ultra-fast cold startup: reads tiny JSON state + cached index snapshot only.
+  /// On Windows, keeps both `config/` and default `./Library` inside the app's own folder.
+  Future<void> initFast() async {
+    final sep = Platform.pathSeparator;
+    _portableBaseDir = _tryPortableWindowsBaseDir();
+    final configDir = _portableBaseDir != null
+        ? Directory('${_portableBaseDir!.path}${sep}config')
+        : await getApplicationSupportDirectory();
+    if (!configDir.existsSync()) {
+      await configDir.create(recursive: true);
+    }
+
+    _configDir = configDir;
+    _stateFile = File('${configDir.path}${sep}aio_state.json');
+    _indexCacheFile = File('${configDir.path}${sep}aio_index_cache.json');
+    _thumbsDir = Directory('${configDir.path}${sep}thumbs');
+    if (!_thumbsDir!.existsSync()) {
+      await _thumbsDir!.create(recursive: true);
+    }
+    _fontsDir = Directory('${configDir.path}${sep}fonts');
+    if (!_fontsDir!.existsSync()) {
+      await _fontsDir!.create(recursive: true);
+    }
+
+    await _loadStateFromDisk();
+    await reloadCustomFonts(notify: false);
+    if (device.libraryRootPath.isEmpty) {
+      final defaultRoot = await _resolveDefaultLibraryRoot(_portableBaseDir);
+      device = device.copyWith(libraryRootPath: defaultRoot);
+      try {
+        await rust.initLibraryRoot(rootPath: resolvedLibraryRootPath);
+      } catch (_) {}
+      await _saveToDisk();
+    } else if (_portableBaseDir != null &&
+        (device.libraryRootPath.startsWith('./') ||
+            device.libraryRootPath.startsWith('.\\'))) {
+      // Ensure portable `./Library` exists even if freshly moved/extracted
+      try {
+        await rust.initLibraryRoot(rootPath: resolvedLibraryRootPath);
+      } catch (_) {}
+    }
+    await _loadCachedIndexFromDisk();
+  }
+
+  /// Dynamically loads any `.ttf` / `.otf` placed in `config/fonts/` (zero installer bloat).
+  Future<void> reloadCustomFonts({bool notify = true}) async {
+    final dir = _fontsDir;
+    if (dir == null || !dir.existsSync()) return;
+    final found = <String>[];
+    for (final entity in dir.listSync()) {
+      if (entity is! File) continue;
+      final lower = entity.path.toLowerCase();
+      if (!lower.endsWith('.ttf') && !lower.endsWith('.otf')) continue;
+      final baseName = entity.uri.pathSegments.last;
+      final family = baseName.replaceAll(RegExp(r'\.(ttf|otf)$', caseSensitive: false), '');
+      if (family.isEmpty) continue;
+      found.add(family);
+      if (!_loadedCustomFonts.contains(family)) {
+        try {
+          final bytes = await entity.readAsBytes();
+          final loader = FontLoader(family);
+          loader.addFont(Future.value(ByteData.sublistView(bytes)));
+          await loader.load();
+          _loadedCustomFonts.add(family);
+        } catch (_) {}
+      }
+    }
+    found.sort();
+    availableCustomFonts
+      ..clear()
+      ..addAll(found);
+    if (device.customFontFamily.isNotEmpty &&
+        !availableCustomFonts.contains(device.customFontFamily)) {
+      device = device.copyWith(customFontFamily: '');
+    }
+    if (notify) notifyListeners();
+  }
+
+  /// Called right after frame #1 paints to silently refresh library metadata.
+  Future<void> refreshInBackground() async {
+    final root = resolvedLibraryRootPath;
+    if (root.isNotEmpty && Directory(root).existsSync()) {
+      await scanLibrary();
+    }
+  }
+
+  Future<void> _loadStateFromDisk() async {
+    final file = _stateFile;
+    if (file == null || !await file.exists()) {
+      device = DeviceSettings.fromJson(null);
+      return;
+    }
+    try {
+      final raw = await file.readAsString();
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      global = GlobalSettings.fromJson(map['global'] as Map<String, dynamic>?);
+      device = DeviceSettings.fromJson(map['device'] as Map<String, dynamic>?);
+      _globalUpdatedAtMs = (map['globalUpdatedAtMs'] as num?)?.toInt() ?? 0;
+      _playlistsUpdatedAtMs = (map['playlistsUpdatedAtMs'] as num?)?.toInt() ?? 0;
+      _favoritesUpdatedAtMs = (map['favoritesUpdatedAtMs'] as num?)?.toInt() ?? 0;
+
+      final np = map['novelProgress'] as Map<String, dynamic>?;
+      if (np != null) {
+        for (final entry in np.entries) {
+          novelProgress[entry.key] =
+              NovelProgress.fromJson(entry.value as Map<String, dynamic>);
+        }
+      }
+      final nb = map['novelBookmarks'] as Map<String, dynamic>?;
+      if (nb != null) {
+        for (final entry in nb.entries) {
+          novelBookmarks[entry.key] = (entry.value as List<dynamic>)
+              .map((e) => NovelBookmark.fromJson(e as Map<String, dynamic>))
+              .toList();
+        }
+      }
+      final cp = map['comicProgress'] as Map<String, dynamic>?;
+      if (cp != null) {
+        for (final entry in cp.entries) {
+          comicProgress[entry.key] =
+              ComicProgress.fromJson(entry.value as Map<String, dynamic>);
+        }
+      }
+      final cm = map['comicModeOverrides'] as Map<String, dynamic>?;
+      if (cm != null) {
+        for (final entry in cm.entries) {
+          comicModeOverrides[entry.key] = entry.value.toString();
+        }
+      }
+      final favs = map['favoriteTrackIds'] as List<dynamic>?;
+      if (favs != null) {
+        favoriteTrackIds.addAll(favs.map((e) => e.toString()));
+      }
+      final pls = map['playlists'] as List<dynamic>?;
+      if (pls != null) {
+        playlists.addAll(
+          pls.map((e) => MusicPlaylist.fromJson(e as Map<String, dynamic>)),
+        );
+      }
+    } catch (_) {
+      device = DeviceSettings.fromJson(null);
+    }
+  }
+
+  Future<void> _loadCachedIndexFromDisk() async {
+    final file = _indexCacheFile;
+    if (file == null || !await file.exists()) return;
+    try {
+      final raw = await file.readAsString();
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      // Only reuse cached index if exact resolved root matches (if portable folder moved, background scan rebuilds cleanly)
+      if (map['rootPath'] != resolvedLibraryRootPath) return;
+      library = _decodeLibraryResult(map);
+    } catch (_) {
+      // Ignore corrupt cache; background scan will rebuild cleanly.
+    }
+  }
+
+  Future<void> _saveIndexCacheToDisk(LibraryScanResult res) async {
+    final file = _indexCacheFile;
+    if (file == null) return;
+    try {
+      final tmp = File('${file.path}.tmp');
+      await tmp.writeAsString(jsonEncode(_encodeLibraryResult(res)));
+      if (await file.exists()) await file.delete();
+      await tmp.rename(file.path);
+    } catch (_) {}
+  }
+
+  Map<String, dynamic> _encodeLibraryResult(LibraryScanResult r) => {
+        'rootPath': r.rootPath,
+        'hasSentinel': r.hasSentinel,
+        'scannedAtMs': r.scannedAtMs,
+        'tracks': r.tracks
+            .map((t) => {
+                  'id': t.id,
+                  'relPath': t.relPath,
+                  'absPath': t.absPath,
+                  'folder': t.folder,
+                  'title': t.title,
+                  'artist': t.artist,
+                  'album': t.album,
+                  'trackNumber': t.trackNumber,
+                  'durationMs': t.durationMs.toString(),
+                  'sizeBytes': t.sizeBytes.toString(),
+                  'modifiedMs': t.modifiedMs,
+                  'hasEmbeddedCover': t.hasEmbeddedCover,
+                  'folderCoverPath': t.folderCoverPath,
+                  'lrcPath': t.lrcPath,
+                })
+            .toList(),
+        'novels': r.novels
+            .map((n) => {
+                  'id': n.id,
+                  'relPath': n.relPath,
+                  'absPath': n.absPath,
+                  'folder': n.folder,
+                  'title': n.title,
+                  'author': n.author,
+                  'format': n.format,
+                  'coverPath': n.coverPath,
+                  'hasEmbeddedCover': n.hasEmbeddedCover,
+                  'sizeBytes': n.sizeBytes.toString(),
+                  'modifiedMs': n.modifiedMs,
+                })
+            .toList(),
+        'comics': r.comics
+            .map((c) => {
+                  'id': c.id,
+                  'title': c.title,
+                  'folder': c.folder,
+                  'relPath': c.relPath,
+                  'coverVolumePath': c.coverVolumePath,
+                  'coverVolumeKind': c.coverVolumeKind,
+                  'totalPagesHint': c.totalPagesHint,
+                  'volumes': c.volumes
+                      .map((v) => {
+                            'id': v.id,
+                            'title': v.title,
+                            'relPath': v.relPath,
+                            'absPath': v.absPath,
+                            'kind': v.kind,
+                            'pageCount': v.pageCount,
+                            'sizeBytes': v.sizeBytes.toString(),
+                            'modifiedMs': v.modifiedMs,
+                          })
+                      .toList(),
+                })
+            .toList(),
+      };
+
+  LibraryScanResult _decodeLibraryResult(Map<String, dynamic> m) {
+    return LibraryScanResult(
+      rootPath: m['rootPath'] as String,
+      hasSentinel: m['hasSentinel'] as bool? ?? false,
+      scannedAtMs: (m['scannedAtMs'] as num?)?.toInt() ?? 0,
+      tracks: (m['tracks'] as List<dynamic>? ?? const [])
+          .map((e) => e as Map<String, dynamic>)
+          .map((t) => MusicTrack(
+                id: t['id'] as String,
+                relPath: t['relPath'] as String,
+                absPath: t['absPath'] as String,
+                folder: t['folder'] as String? ?? '',
+                title: t['title'] as String,
+                artist: t['artist'] as String? ?? '',
+                album: t['album'] as String? ?? '',
+                trackNumber: (t['trackNumber'] as num?)?.toInt(),
+                durationMs: BigInt.tryParse('${t['durationMs']}') ?? BigInt.zero,
+                sizeBytes: BigInt.tryParse('${t['sizeBytes']}') ?? BigInt.zero,
+                modifiedMs: (t['modifiedMs'] as num?)?.toInt() ?? 0,
+                hasEmbeddedCover: t['hasEmbeddedCover'] as bool? ?? false,
+                folderCoverPath: t['folderCoverPath'] as String?,
+                lrcPath: t['lrcPath'] as String?,
+              ))
+          .toList(),
+      novels: (m['novels'] as List<dynamic>? ?? const [])
+          .map((e) => e as Map<String, dynamic>)
+          .map((n) => NovelItem(
+                id: n['id'] as String,
+                relPath: n['relPath'] as String,
+                absPath: n['absPath'] as String,
+                folder: n['folder'] as String? ?? '',
+                title: n['title'] as String,
+                author: n['author'] as String? ?? '',
+                format: n['format'] as String? ?? 'txt',
+                coverPath: n['coverPath'] as String?,
+                hasEmbeddedCover: n['hasEmbeddedCover'] as bool? ?? false,
+                sizeBytes: BigInt.tryParse('${n['sizeBytes']}') ?? BigInt.zero,
+                modifiedMs: (n['modifiedMs'] as num?)?.toInt() ?? 0,
+              ))
+          .toList(),
+      comics: (m['comics'] as List<dynamic>? ?? const [])
+          .map((e) => e as Map<String, dynamic>)
+          .map((c) => ComicSeries(
+                id: c['id'] as String,
+                title: c['title'] as String,
+                folder: c['folder'] as String? ?? '',
+                relPath: c['relPath'] as String,
+                coverVolumePath: c['coverVolumePath'] as String,
+                coverVolumeKind: c['coverVolumeKind'] as String? ?? 'cbz',
+                totalPagesHint: (c['totalPagesHint'] as num?)?.toInt() ?? 0,
+                volumes: (c['volumes'] as List<dynamic>? ?? const [])
+                    .map((v) => v as Map<String, dynamic>)
+                    .map((v) => ComicVolume(
+                          id: v['id'] as String,
+                          title: v['title'] as String,
+                          relPath: v['relPath'] as String,
+                          absPath: v['absPath'] as String,
+                          kind: v['kind'] as String? ?? 'cbz',
+                          pageCount: (v['pageCount'] as num?)?.toInt() ?? 0,
+                          sizeBytes:
+                              BigInt.tryParse('${v['sizeBytes']}') ?? BigInt.zero,
+                          modifiedMs: (v['modifiedMs'] as num?)?.toInt() ?? 0,
+                        ))
+                    .toList(),
+              ))
+          .toList(),
+    );
+  }
+
+  Future<void> _saveToDisk() async {
+    final file = _stateFile;
+    if (file == null) return;
+    final payload = {
+      'schemaVersion': 2,
+      'global': global.toJson(),
+      'globalUpdatedAtMs': _globalUpdatedAtMs,
+      'playlistsUpdatedAtMs': _playlistsUpdatedAtMs,
+      'favoritesUpdatedAtMs': _favoritesUpdatedAtMs,
+      'device': device.toJson(),
+      'novelProgress': novelProgress.map((k, v) => MapEntry(k, v.toJson())),
+      'novelBookmarks': novelBookmarks.map(
+        (k, v) => MapEntry(k, v.map((b) => b.toJson()).toList()),
+      ),
+      'comicProgress': comicProgress.map((k, v) => MapEntry(k, v.toJson())),
+      'comicModeOverrides': comicModeOverrides,
+      'favoriteTrackIds': favoriteTrackIds.toList(),
+      'playlists': playlists.map((p) => p.toJson()).toList(),
+    };
+    final tmp = File('${file.path}.tmp');
+    await tmp.writeAsString(const JsonEncoder.withIndent('  ').convert(payload));
+    if (await file.exists()) {
+      await file.delete();
+    }
+    await tmp.rename(file.path);
+  }
+
+  void _emitGlobalChanged() {
+    onGlobalStateChanged?.call();
+  }
+
+  /// Exports ONLY synced cross-device state (never includes DeviceSettings).
+  String exportGlobalSyncBundleJson() {
+    return jsonEncode({
+      'schemaVersion': 1,
+      'global': global.toJson(),
+      'globalUpdatedAtMs': _globalUpdatedAtMs,
+      'playlistsUpdatedAtMs': _playlistsUpdatedAtMs,
+      'favoritesUpdatedAtMs': _favoritesUpdatedAtMs,
+      'novelProgress': novelProgress.map((k, v) => MapEntry(k, v.toJson())),
+      'novelBookmarks': novelBookmarks.map(
+        (k, v) => MapEntry(k, v.map((b) => b.toJson()).toList()),
+      ),
+      'comicProgress': comicProgress.map((k, v) => MapEntry(k, v.toJson())),
+      'comicModeOverrides': comicModeOverrides,
+      'favoriteTrackIds': favoriteTrackIds.toList(),
+      'playlists': playlists.map((p) => p.toJson()).toList(),
+    });
+  }
+
+  /// Merges a decrypted remote GlobalState bundle cleanly without touching DeviceSettings.
+  Future<void> mergeRemoteGlobalSyncBundleJson(
+    String rawJson,
+    int remoteRevision,
+  ) async {
+    try {
+      final map = jsonDecode(rawJson) as Map<String, dynamic>;
+
+      final rGlobalTs = (map['globalUpdatedAtMs'] as num?)?.toInt() ?? 0;
+      if (rGlobalTs >= _globalUpdatedAtMs && map['global'] is Map<String, dynamic>) {
+        global = GlobalSettings.fromJson(map['global'] as Map<String, dynamic>);
+        _globalUpdatedAtMs = rGlobalTs;
+      }
+
+      final np = map['novelProgress'] as Map<String, dynamic>?;
+      if (np != null) {
+        for (final entry in np.entries) {
+          if (entry.value is! Map<String, dynamic>) continue;
+          final incoming =
+              NovelProgress.fromJson(entry.value as Map<String, dynamic>);
+          final cur = novelProgress[entry.key];
+          if (cur == null || incoming.updatedAtMs > cur.updatedAtMs) {
+            novelProgress[entry.key] = incoming;
+          }
+        }
+      }
+
+      final nb = map['novelBookmarks'] as Map<String, dynamic>?;
+      if (nb != null) {
+        for (final entry in nb.entries) {
+          if (entry.value is! List<dynamic>) continue;
+          final incoming = (entry.value as List<dynamic>)
+              .whereType<Map<String, dynamic>>()
+              .map(NovelBookmark.fromJson)
+              .toList();
+          final existing = novelBookmarks.putIfAbsent(entry.key, () => []);
+          final byId = {for (final b in existing) b.id: b};
+          for (final b in incoming) {
+            byId.putIfAbsent(b.id, () => b);
+          }
+          final merged = byId.values.toList()
+            ..sort((a, b) => b.createdAtMs.compareTo(a.createdAtMs));
+          novelBookmarks[entry.key] = merged;
+        }
+      }
+
+      final cp = map['comicProgress'] as Map<String, dynamic>?;
+      if (cp != null) {
+        for (final entry in cp.entries) {
+          if (entry.value is! Map<String, dynamic>) continue;
+          final incoming =
+              ComicProgress.fromJson(entry.value as Map<String, dynamic>);
+          final cur = comicProgress[entry.key];
+          if (cur == null || incoming.updatedAtMs > cur.updatedAtMs) {
+            comicProgress[entry.key] = incoming;
+          }
+        }
+      }
+
+      final cm = map['comicModeOverrides'] as Map<String, dynamic>?;
+      if (cm != null) {
+        for (final entry in cm.entries) {
+          comicModeOverrides[entry.key] = entry.value.toString();
+        }
+      }
+
+      final rFavTs = (map['favoritesUpdatedAtMs'] as num?)?.toInt() ?? 0;
+      final favs = map['favoriteTrackIds'] as List<dynamic>?;
+      if (favs != null && rFavTs >= _favoritesUpdatedAtMs) {
+        favoriteTrackIds
+          ..clear()
+          ..addAll(favs.map((e) => e.toString()));
+        _favoritesUpdatedAtMs = rFavTs;
+      }
+
+      final rPlTs = (map['playlistsUpdatedAtMs'] as num?)?.toInt() ?? 0;
+      final pls = map['playlists'] as List<dynamic>?;
+      if (pls != null && rPlTs >= _playlistsUpdatedAtMs) {
+        playlists
+          ..clear()
+          ..addAll(
+            pls
+                .whereType<Map<String, dynamic>>()
+                .map(MusicPlaylist.fromJson),
+          );
+        _playlistsUpdatedAtMs = rPlTs;
+      }
+
+      if (remoteRevision > device.lastAppliedStateRevision) {
+        device = device.copyWith(lastAppliedStateRevision: remoteRevision);
+      }
+
+      notifyListeners();
+      await _saveToDisk();
+    } catch (_) {
+      // Ignore malformed remote JSON cleanly
+    }
+  }
+
+  Future<void> updateGlobal(GlobalSettings next) async {
+    global = next;
+    _globalUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  Future<void> updateDevice(DeviceSettings next) async {
+    device = next;
+    notifyListeners();
+    await _saveToDisk();
+  }
+
+  Future<void> setLibraryRoot(String path, {bool initializeDirs = false}) async {
+    final storable = _toStorableLibraryPath(path);
+    device = device.copyWith(libraryRootPath: storable);
+    _coverCache.clear();
+    library = null;
+    notifyListeners();
+    await _saveToDisk();
+    final absRoot = resolvedLibraryRootPath;
+    if (initializeDirs) {
+      await rust.initLibraryRoot(rootPath: absRoot);
+    }
+    await scanLibrary();
+  }
+
+  Future<void> scanLibrary() async {
+    final root = resolvedLibraryRootPath;
+    if (root.isEmpty) return;
+    isScanning = true;
+    lastError = null;
+    notifyListeners();
+    try {
+      final result = await rust.scanLibrary(rootPath: root);
+      library = result;
+      await _saveIndexCacheToDisk(result);
+      onLibraryScanned?.call();
+    } catch (e) {
+      lastError = e.toString();
+    } finally {
+      isScanning = false;
+      notifyListeners();
+    }
+  }
+
+  String? _computeRelPath(String root, String absPath) {
+    final normRoot =
+        root.replaceAll('\\', '/').replaceAll(RegExp(r'/+$'), '');
+    final normAbs = absPath.replaceAll('\\', '/').replaceAll(RegExp(r'/+$'), '');
+    if (Platform.isWindows) {
+      if (normAbs.toLowerCase().startsWith('${normRoot.toLowerCase()}/')) {
+        return normAbs.substring(normRoot.length + 1);
+      }
+    } else if (normAbs.startsWith('$normRoot/')) {
+      return normAbs.substring(normRoot.length + 1);
+    }
+    return null;
+  }
+
+  Future<bool> deleteItem(String absPath) async {
+    final root = resolvedLibraryRootPath;
+    if (root.isEmpty) return false;
+    try {
+      final rel = _computeRelPath(root, absPath);
+      await rust.deleteLibraryFile(
+        rootPath: root,
+        absPath: absPath,
+        useTrash: global.useLocalTrash,
+      );
+      if (rel != null && global.syncDeleteEnabled) {
+        await onItemsDeleted?.call([rel]);
+      }
+      _coverCache.clear();
+      await scanLibrary();
+      return true;
+    } catch (e) {
+      lastError = e.toString();
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<void> revealInExplorer(String absPath) async {
+    if (!Platform.isWindows) return;
+    try {
+      await Process.run('explorer.exe', ['/select,', absPath]);
+    } catch (_) {}
+  }
+
+  Future<void> openFolderInExplorer(String dirPath) async {
+    if (!Platform.isWindows || dirPath.isEmpty) return;
+    try {
+      final dir = Directory(dirPath);
+      if (!dir.existsSync()) {
+        await dir.create(recursive: true);
+      }
+      await Process.run('explorer.exe', [dirPath]);
+    } catch (_) {}
+  }
+
+  // --- Cover Memory + Disk Cache Helpers ---
+
+  Uint8List? peekCover(String key) => _coverCache[key];
+
+  File? _diskThumbFile(String key) {
+    final dir = _thumbsDir;
+    if (dir == null) return null;
+    final safe = key.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+    return File('${dir.path}${Platform.pathSeparator}$safe.bin');
+  }
+
+  void _putCover(String key, Uint8List? bytes) {
+    _coverCache.remove(key);
+    _coverCache[key] = bytes;
+    while (_coverCache.length > _maxCoverCache) {
+      _coverCache.remove(_coverCache.keys.first);
+    }
+  }
+
+  Future<Uint8List?> _loadCoverCached(
+    String key,
+    Future<Uint8List?> Function() extractor,
+  ) async {
+    if (_coverCache.containsKey(key)) return _coverCache[key];
+
+    final diskFile = _diskThumbFile(key);
+    if (diskFile != null && await diskFile.exists()) {
+      try {
+        final bytes = await diskFile.readAsBytes();
+        if (bytes.isNotEmpty) {
+          _putCover(key, bytes);
+          return bytes;
+        }
+      } catch (_) {}
+    }
+
+    try {
+      final bytes = await extractor();
+      _putCover(key, bytes);
+      if (bytes != null && bytes.isNotEmpty && diskFile != null) {
+        diskFile.writeAsBytes(bytes, flush: false).catchError((_) => diskFile);
+      }
+      return bytes;
+    } catch (_) {
+      _putCover(key, null);
+      return null;
+    }
+  }
+
+  Future<Uint8List?> loadTrackCover(MusicTrack track) {
+    return _loadCoverCached(
+      'trk_${track.id}_${track.modifiedMs}',
+      () => rust.getTrackCover(
+        absPath: track.absPath,
+        folderCoverPath: track.folderCoverPath,
+      ),
+    );
+  }
+
+  /// Ensures the track's cover image exists as a real image file for Android lockscreen/notification ArtUri.
+  Future<Uri?> resolveTrackArtUri(MusicTrack track) async {
+    final bytes = await loadTrackCover(track);
+    if (bytes == null || bytes.isEmpty || _thumbsDir == null) return null;
+    final isPng = bytes.length >= 4 &&
+        bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47;
+    final ext = isPng ? 'png' : 'jpg';
+    final file = File(
+      '${_thumbsDir!.path}${Platform.pathSeparator}art_${track.id}_${track.modifiedMs}.$ext',
+    );
+    if (!await file.exists()) {
+      await file.writeAsBytes(bytes, flush: false);
+    }
+    return Uri.file(file.path);
+  }
+
+  Future<Uint8List?> loadNovelCover(NovelItem novel) {
+    return _loadCoverCached(
+      'nvl_${novel.id}_${novel.modifiedMs}',
+      () => rust.getNovelCover(
+        absPath: novel.absPath,
+        format: novel.format,
+        coverPath: novel.coverPath,
+      ),
+    );
+  }
+
+  Future<Uint8List?> loadComicCover(ComicSeries series) {
+    final stamp = series.volumes.isNotEmpty ? series.volumes.first.modifiedMs : 0;
+    return _loadCoverCached(
+      'cms_${series.id}_$stamp',
+      () => rust.readComicCover(
+        absPath: series.coverVolumePath,
+        kind: series.coverVolumeKind,
+      ),
+    );
+  }
+
+  // --- Novel Progress & Bookmarks ---
+
+  Future<void> saveNovelProgress(
+    String novelId, {
+    required int chapterIndex,
+    required double scrollRatio,
+    required int charOffset,
+    required int totalChapters,
+  }) async {
+    novelProgress[novelId] = NovelProgress(
+      chapterIndex: chapterIndex,
+      scrollRatio: scrollRatio,
+      charOffset: charOffset,
+      totalChapters: totalChapters,
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  Future<void> addNovelBookmark(String novelId, NovelBookmark bm) async {
+    final list = novelBookmarks.putIfAbsent(novelId, () => []);
+    list.insert(0, bm);
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  Future<void> removeNovelBookmark(String novelId, String bookmarkId) async {
+    novelBookmarks[novelId]?.removeWhere((b) => b.id == bookmarkId);
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  // --- Comic Progress & Per-Series Reading Mode ---
+
+  String effectiveComicMode(String seriesId) {
+    return comicModeOverrides[seriesId] ?? global.comicDefaultMode;
+  }
+
+  Future<void> setComicModeOverride(String seriesId, String mode) async {
+    comicModeOverrides[seriesId] = mode;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  Future<void> saveComicProgress(
+    String seriesId, {
+    required String volumeId,
+    required int pageIndex,
+    required int totalPages,
+  }) async {
+    comicProgress[seriesId] = ComicProgress(
+      volumeId: volumeId,
+      pageIndex: pageIndex,
+      totalPages: totalPages,
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  // --- Music Favorites & Playlists ---
+
+  bool isFavoriteTrack(String trackId) => favoriteTrackIds.contains(trackId);
+
+  Future<void> toggleFavoriteTrack(String trackId) async {
+    if (!favoriteTrackIds.remove(trackId)) {
+      favoriteTrackIds.add(trackId);
+    }
+    _favoritesUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  Future<MusicPlaylist> createPlaylist(String name) async {
+    final pl = MusicPlaylist(
+      id: 'pl_${DateTime.now().millisecondsSinceEpoch}',
+      name: name.trim(),
+      trackIds: [],
+      createdAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    playlists.add(pl);
+    _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+    return pl;
+  }
+
+  Future<void> renamePlaylist(String playlistId, String newName) async {
+    final idx = playlists.indexWhere((p) => p.id == playlistId);
+    if (idx < 0) return;
+    playlists[idx] = playlists[idx].copyWith(name: newName.trim());
+    _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  Future<void> deletePlaylist(String playlistId) async {
+    playlists.removeWhere((p) => p.id == playlistId);
+    _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  Future<void> addTrackToPlaylist(String playlistId, String trackId) async {
+    final idx = playlists.indexWhere((p) => p.id == playlistId);
+    if (idx < 0) return;
+    final list = List<String>.from(playlists[idx].trackIds);
+    if (!list.contains(trackId)) {
+      list.add(trackId);
+      playlists[idx] = playlists[idx].copyWith(trackIds: list);
+      _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+      notifyListeners();
+      await _saveToDisk();
+      _emitGlobalChanged();
+    }
+  }
+
+  Future<void> removeTrackFromPlaylist(String playlistId, String trackId) async {
+    final idx = playlists.indexWhere((p) => p.id == playlistId);
+    if (idx < 0) return;
+    final list = List<String>.from(playlists[idx].trackIds)..remove(trackId);
+    playlists[idx] = playlists[idx].copyWith(trackIds: list);
+    _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  List<MusicTrack> resolvePlaylistTracks(List<String> ids) {
+    final byId = {for (final t in tracks) t.id: t};
+    return ids.map((id) => byId[id]).whereType<MusicTrack>().toList();
+  }
+}

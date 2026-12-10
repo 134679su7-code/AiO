@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- brand-denodo centered inside 108dp adaptive icon safe zone (scale 2.3, offset 26.4) -->
+    <group
+        android:translateX="26.4"
+        android:translateY="26.4"
+        android:scaleX="2.3"
+        android:scaleY="2.3">
+        <path
+            android:pathData="M11 11h2v2h-2z"
+            android:strokeColor="#0A84FF"
+            android:strokeWidth="2"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M3.634 15.634l1.732 -1l1 1.732l-1.732 1z"
+            android:strokeColor="#0A84FF"
+            android:strokeWidth="2"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M11 19h2v2h-2z"
+            android:strokeColor="#0A84FF"
+            android:strokeWidth="2"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M18.634 14.634l1.732 1l-1 1.732l-1.732 -1z"
+            android:strokeColor="#0A84FF"
+            android:strokeWidth="2"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M17.634 7.634l1.732 -1l1 1.732l-1.732 1z"
+            android:strokeColor="#0A84FF"
+            android:strokeWidth="2"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M11 3h2v2h-2z"
+            android:strokeColor="#0A84FF"
+            android:strokeWidth="2"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M3.634 8.366l1 -1.732l1.732 1l-1 1.732z"
+            android:strokeColor="#0A84FF"
+            android:strokeWidth="2"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+    </group>
+</vector>

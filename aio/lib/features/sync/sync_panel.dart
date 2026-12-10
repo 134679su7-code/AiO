@@ -1,0 +1,796 @@
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/features/sync/sync_controller.dart';
+import 'package:aio/src/rust/api/sync.dart';
+
+class SyncPanel extends StatelessWidget {
+  final AioAppState appState;
+  final SyncController sync;
+
+  const SyncPanel({
+    super.key,
+    required this.appState,
+    required this.sync,
+  });
+
+  String _formatHost(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.host.isEmpty) return url;
+    return uri.hasPort ? '${uri.host}:${uri.port}' : uri.host;
+  }
+
+  String _friendlyError(Object e) {
+    var msg = e.toString().trim();
+    msg = msg.replaceFirst(RegExp(r'^Exception:\s*'), '');
+    final anyhowMatch =
+        RegExp(r'^(?:AnyhowException|PanicException)\((.*)\)$', dotAll: true)
+            .firstMatch(msg);
+    if (anyhowMatch != null) {
+      msg = anyhowMatch.group(1) ?? msg;
+    }
+    final btIdx = msg.indexOf('Backtrace');
+    if (btIdx > 0) {
+      msg = msg.substring(0, btIdx).trim();
+    }
+    return msg.trim();
+  }
+
+  String _formatCategories(List<String> cats) {
+    final names = <String>[];
+    if (cats.contains('novel')) names.add('小说');
+    if (cats.contains('comic')) names.add('漫画');
+    if (cats.contains('music')) names.add('音乐');
+    return names.isEmpty ? '未订阅任何分类' : names.join(' · ');
+  }
+
+  Future<void> _showConnectServerDialog(BuildContext context) async {
+    final serverCtrl = TextEditingController(text: appState.device.syncServerUrl);
+    final relayCtrl = TextEditingController(text: appState.device.syncRelayUrl);
+    final keyCtrl = TextEditingController(text: appState.device.familyKey);
+    bool showAdvanced = false;
+    bool testing = false;
+    bool connecting = false;
+    String? testMsg;
+    bool? testOk;
+    String? errorMsg;
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) {
+          final scheme = Theme.of(ctx).colorScheme;
+          return AlertDialog(
+            scrollable: true,
+            insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+            title: const Row(
+              children: [
+                Icon(Icons.cloud_outlined, color: Color(0xFF0A84FF), size: 22),
+                SizedBox(width: 10),
+                Text('连接私有云同步', style: TextStyle(fontSize: 18)),
+              ],
+            ),
+            content: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '输入你自建的 AiO 协调服务器地址。所有书名、进度与文件均在本地端到端加密，服务器无法窥探明文。',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        height: 1.5,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: serverCtrl,
+                      decoration: InputDecoration(
+                        labelText: '协调服务器地址',
+                        hintText: 'http://服务器IP:18443',
+                        border: const OutlineInputBorder(),
+                        isDense: true,
+                        suffixIcon: IconButton(
+                          tooltip: '从剪贴板粘贴',
+                          icon: const Icon(Icons.content_paste_rounded, size: 18),
+                          onPressed: () async {
+                            final clip = await Clipboard.getData('text/plain');
+                            if (clip?.text != null &&
+                                clip!.text!.trim().isNotEmpty) {
+                              serverCtrl.text = clip.text!.trim();
+                              setModalState(() => errorMsg = null);
+                            }
+                          },
+                        ),
+                      ),
+                      onChanged: (v) {
+                        if (relayCtrl.text.trim().isEmpty) {
+                          setModalState(() {});
+                        }
+                      },
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: relayCtrl,
+                      decoration: InputDecoration(
+                        labelText: '中继地址（留空自动推导）',
+                        hintText: SyncController.deriveDefaultRelayUrl(serverCtrl.text)
+                                .isNotEmpty
+                            ? SyncController.deriveDefaultRelayUrl(serverCtrl.text)
+                            : 'http://服务器IP:18444',
+                        border: const OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: () =>
+                          setModalState(() => showAdvanced = !showAdvanced),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 4),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              showAdvanced
+                                  ? Icons.expand_less_rounded
+                                  : Icons.expand_more_rounded,
+                              size: 18,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              '高级：手动填入家庭主密钥（首次留空自动生成）',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: scheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    if (showAdvanced) ...[
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: keyCtrl,
+                        decoration: const InputDecoration(
+                          labelText: '家庭主密钥（留空自动生成 256-bit 密钥）',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                      ),
+                    ],
+                    if (testMsg != null) ...[
+                      const SizedBox(height: 12),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: (testOk == true
+                                  ? const Color(0xFF34C759)
+                                  : scheme.error)
+                              .withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          testMsg!,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: testOk == true
+                                ? const Color(0xFF28A745)
+                                : scheme.error,
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (errorMsg != null) ...[
+                      const SizedBox(height: 10),
+                      Text(
+                        errorMsg!,
+                        style: TextStyle(fontSize: 12.5, color: scheme.error),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            actions: [
+              TextButton(
+                onPressed: connecting ? null : () => Navigator.pop(ctx),
+                child: const Text('取消'),
+              ),
+              OutlinedButton(
+                onPressed: (testing || connecting)
+                    ? null
+                    : () async {
+                        setModalState(() {
+                          testing = true;
+                          testMsg = null;
+                          errorMsg = null;
+                        });
+                        try {
+                          final info = await sync.testServer(
+                            serverCtrl.text,
+                            relayCtrl.text,
+                          );
+                          setModalState(() {
+                            testOk = info.coordinatorOk && info.relayOk;
+                            testMsg = info.message;
+                          });
+                        } catch (e) {
+                          setModalState(() {
+                            testOk = false;
+                            testMsg = _friendlyError(e);
+                          });
+                        } finally {
+                          setModalState(() => testing = false);
+                        }
+                      },
+                child: Text(testing ? '检测中…' : '测试连接'),
+              ),
+              FilledButton(
+                onPressed: connecting
+                    ? null
+                    : () async {
+                        setModalState(() {
+                          connecting = true;
+                          errorMsg = null;
+                        });
+                        try {
+                          await sync.connectManual(
+                            serverUrl: serverCtrl.text,
+                            relayUrl: relayCtrl.text,
+                            familyKey: keyCtrl.text,
+                          );
+                          if (ctx.mounted) Navigator.pop(ctx);
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('已连接私有云 · 可点击「复制配对码」接入手机或平板'),
+                              ),
+                            );
+                          }
+                        } catch (e) {
+                          setModalState(() {
+                            errorMsg = _friendlyError(e);
+                          });
+                        } finally {
+                          if (ctx.mounted) {
+                            setModalState(() => connecting = false);
+                          }
+                        }
+                      },
+                child: Text(connecting ? '连接中…' : '连接并开启'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Future<void> _showJoinPairingDialog(BuildContext context) async {
+    final codeCtrl = TextEditingController();
+    bool joining = false;
+    String? errorMsg;
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) {
+          final scheme = Theme.of(ctx).colorScheme;
+          return AlertDialog(
+            scrollable: true,
+            insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+            title: const Row(
+              children: [
+                Icon(Icons.qr_code_2_rounded, color: Color(0xFF0A84FF), size: 22),
+                SizedBox(width: 10),
+                Text('通过配对码加入', style: TextStyle(fontSize: 18)),
+              ],
+            ),
+            content: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '在另一台已连接的设备中点击「复制配对码」，粘贴到下方即可一步完成加密配对。',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      height: 1.5,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: codeCtrl,
+                    minLines: 2,
+                    maxLines: 3,
+                    style: const TextStyle(fontSize: 12.5, height: 1.4),
+                    decoration: const InputDecoration(
+                      labelText: 'AiO 配对码',
+                      hintText: 'aio://pair?s=...&r=...&k=...',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: TextButton.icon(
+                      onPressed: () async {
+                        final clip = await Clipboard.getData('text/plain');
+                        if (clip?.text != null && clip!.text!.trim().isNotEmpty) {
+                          codeCtrl.text = clip.text!.trim();
+                          setModalState(() => errorMsg = null);
+                        }
+                      },
+                      icon: const Icon(Icons.content_paste_rounded, size: 16),
+                      label: const Text('从剪贴板粘贴'),
+                    ),
+                  ),
+                  if (errorMsg != null) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      errorMsg!,
+                      style: TextStyle(fontSize: 12.5, color: scheme.error),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: joining ? null : () => Navigator.pop(ctx),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: joining
+                    ? null
+                    : () async {
+                        setModalState(() {
+                          joining = true;
+                          errorMsg = null;
+                        });
+                        try {
+                          await sync.connectWithPairingCode(codeCtrl.text);
+                          if (ctx.mounted) Navigator.pop(ctx);
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('配对成功 · 正在查询在线设备并自动同步'),
+                              ),
+                            );
+                          }
+                        } catch (e) {
+                          setModalState(() {
+                            errorMsg = _friendlyError(e);
+                          });
+                        } finally {
+                          if (ctx.mounted) {
+                            setModalState(() => joining = false);
+                          }
+                        }
+                      },
+                child: Text(joining ? '配对中…' : '立即加入'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Future<void> _confirmDisconnect(BuildContext context) async {
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('断开私有云同步？'),
+        content: const Text(
+          '断开后本机将回到纯本地离线模式，所有本地文件与阅读进度均完整保留。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          OutlinedButton(
+            onPressed: () => Navigator.pop(ctx, 'forget'),
+            child: const Text('断开并清除配置'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, 'pause'),
+            child: const Text('仅断开连接'),
+          ),
+        ],
+      ),
+    );
+    if (choice == 'pause') {
+      await sync.disconnect(forgetConfig: false);
+    } else if (choice == 'forget') {
+      await sync.disconnect(forgetConfig: true);
+    }
+  }
+
+  Future<void> _copyPairingCode(BuildContext context) async {
+    final uri = sync.buildPairingUri();
+    if (uri.isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: uri));
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('配对码已复制（包含服务器地址与 256-bit 加密主密钥，请仅用于自己的设备）'),
+        ),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: sync,
+      builder: (context, _) {
+        final scheme = Theme.of(context).colorScheme;
+        final d = appState.device;
+        final st = sync.status;
+
+        if (!d.syncEnabled) {
+          return Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        width: 10,
+                        height: 10,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: scheme.outline,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      const Text(
+                        '纯本地离线模式（未连接私有云）',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w600,
+                          fontSize: 14.5,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    '软件默认零联网运行，不会自动连接任何外部服务器。需要多端同步时，可手动连接自己的私有服务器，或粘贴已有设备的配对码。',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      height: 1.5,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.icon(
+                        onPressed: sync.isBusy
+                            ? null
+                            : () => _showConnectServerDialog(context),
+                        icon: const Icon(Icons.cloud_outlined, size: 18),
+                        label: const Text('连接私有服务器'),
+                      ),
+                      FilledButton.tonalIcon(
+                        onPressed: sync.isBusy
+                            ? null
+                            : () => _showJoinPairingDialog(context),
+                        icon: const Icon(Icons.qr_code_2_rounded, size: 18),
+                        label: const Text('输入配对码加入'),
+                      ),
+                      if (d.hasCloudConfig)
+                        OutlinedButton.icon(
+                          onPressed: sync.isBusy
+                              ? null
+                              : () async {
+                                  try {
+                                    await sync.connectManual(
+                                      serverUrl: d.syncServerUrl,
+                                      relayUrl: d.syncRelayUrl,
+                                      familyKey: d.familyKey,
+                                    );
+                                  } catch (e) {
+                                    if (context.mounted) {
+                                      ScaffoldMessenger.of(context).showSnackBar(
+                                        SnackBar(
+                                          content:
+                                              Text('重连失败：${_friendlyError(e)}'),
+                                        ),
+                                      );
+                                    }
+                                  }
+                                },
+                          icon: const Icon(Icons.link_rounded, size: 18),
+                          label: Text('重连 ${_formatHost(d.syncServerUrl)}'),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+
+        // Connected view
+        final Color dotColor;
+        final String phaseLabel;
+        if (st.phase == 'syncing') {
+          dotColor = const Color(0xFF0A84FF);
+          phaseLabel = st.activeTransfer ?? '正在静默同步…';
+        } else if (st.wsConnected) {
+          dotColor = const Color(0xFF34C759);
+          phaseLabel = '私有云实时在线 · P2P 优先 + 中继兜底';
+        } else if (st.phase == 'error') {
+          dotColor = scheme.error;
+          phaseLabel = '连接异常，正在后台自动重连';
+        } else {
+          dotColor = const Color(0xFFFF9F0A);
+          phaseLabel = '正在建立加密通道…';
+        }
+
+        return Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    if (st.phase == 'syncing')
+                      const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Color(0xFF0A84FF),
+                        ),
+                      )
+                    else
+                      Container(
+                        width: 10,
+                        height: 10,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: dotColor,
+                        ),
+                      ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        phaseLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w600,
+                          fontSize: 14.5,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '节点：${_formatHost(d.syncServerUrl)} · 端到端加密 (XChaCha20 + iroh QUIC)',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+                if (st.lastError != null && st.lastError!.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: scheme.error.withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      st.lastError!,
+                      style: TextStyle(fontSize: 12, color: scheme.error),
+                    ),
+                  ),
+                ],
+                if (st.warning != null && st.warning!.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFFF9F0A).withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      st.warning!,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Color(0xFFD97706),
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 14),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.tonalIcon(
+                      onPressed: () => _copyPairingCode(context),
+                      icon: const Icon(Icons.copy_rounded, size: 17),
+                      label: const Text('复制配对码'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: sync.triggerNow,
+                      icon: const Icon(Icons.sync_rounded, size: 17),
+                      label: const Text('立即同步'),
+                    ),
+                    TextButton.icon(
+                      onPressed: sync.isBusy
+                          ? null
+                          : () => _confirmDisconnect(context),
+                      icon: const Icon(Icons.link_off_rounded, size: 17),
+                      label: const Text('断开同步'),
+                    ),
+                  ],
+                ),
+                if (st.devices.isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  const Divider(),
+                  const SizedBox(height: 8),
+                  Text(
+                    '已配对设备（${st.devices.where((x) => x.online).length}/${st.devices.length} 在线）',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  for (final dev in st.devices) _buildDeviceRow(context, dev),
+                ],
+                if (st.pendingOfflineItems.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF0A84FF).withValues(alpha: 0.08),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      '有 ${st.pendingOfflineItems.length} 项媒体等待离线源设备上线后自动同步',
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        color: Color(0xFF0A84FF),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildDeviceRow(BuildContext context, SyncDeviceInfo dev) {
+    final scheme = Theme.of(context).colorScheme;
+    final isDesktop = dev.deviceId.startsWith('win_');
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 5),
+      child: Row(
+        children: [
+          Icon(
+            isDesktop ? Icons.computer_rounded : Icons.smartphone_rounded,
+            size: 18,
+            color: dev.online ? const Color(0xFF0A84FF) : scheme.outline,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        dev.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                    if (dev.isSelf) ...[
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1,
+                        ),
+                        decoration: BoxDecoration(
+                          color: scheme.primary.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          '本机',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            color: scheme.primary,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                Text(
+                  _formatCategories(dev.subscribedCategories),
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 7,
+                height: 7,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: dev.online
+                      ? const Color(0xFF34C759)
+                      : scheme.outline.withValues(alpha: 0.6),
+                ),
+              ),
+              const SizedBox(width: 5),
+              Text(
+                dev.online ? '在线' : '离线',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: dev.online
+                      ? const Color(0xFF28A745)
+                      : scheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}

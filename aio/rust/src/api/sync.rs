@@ -1,0 +1,192 @@
+use crate::core::sync::{crypto, manager};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncStartConfig {
+    pub device_id: String,
+    pub device_name: String,
+    pub iroh_secret_key_hex: String,
+    pub server_url: String,
+    pub relay_url: String,
+    pub family_key: String,
+    pub library_root: String,
+    pub config_dir: String,
+    pub subscribed_categories: Vec<String>,
+    pub sync_delete_enabled: bool,
+    pub use_local_trash: bool,
+    pub last_applied_state_revision: u64,
+    /// 0 = unlimited; > 0 skips auto-pulling items larger than this (e.g. mobile data)
+    pub max_auto_pull_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncDeviceInfo {
+    pub device_id: String,
+    pub name: String,
+    pub online: bool,
+    pub last_seen_ms: i64,
+    pub subscribed_categories: Vec<String>,
+    pub is_self: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingOfflineItem {
+    pub item_id: String,
+    pub category: String,
+    pub title: String,
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub holder_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncTransferItem {
+    pub item_id: String,
+    pub category: String,
+    pub title: String,
+    pub rel_path: String,
+    /// "downloading" | "queued" | "completed" | "offline" | "failed"
+    pub state: String,
+    pub transferred_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bps: u64,
+    pub source_device: String,
+    pub error: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncStatusSnapshot {
+    pub running: bool,
+    pub phase: String,
+    pub ws_connected: bool,
+    pub node_id: String,
+    pub iroh_secret_key_hex: String,
+    pub active_transfer: Option<String>,
+    pub last_error: Option<String>,
+    pub warning: Option<String>,
+    pub last_sync_ms: i64,
+    pub devices: Vec<SyncDeviceInfo>,
+    pub pending_offline_items: Vec<PendingOfflineItem>,
+    pub transfer_tasks: Vec<SyncTransferItem>,
+    pub library_changed_seq: u64,
+    pub remote_state_revision: u64,
+    pub remote_state_json: Option<String>,
+}
+
+impl Default for SyncStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            running: false,
+            phase: "disconnected".to_string(),
+            ws_connected: false,
+            node_id: String::new(),
+            iroh_secret_key_hex: String::new(),
+            active_transfer: None,
+            last_error: None,
+            warning: None,
+            last_sync_ms: 0,
+            devices: Vec::new(),
+            pending_offline_items: Vec::new(),
+            transfer_tasks: Vec::new(),
+            library_changed_seq: 0,
+            remote_state_revision: 0,
+            remote_state_json: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingBundle {
+    pub server_url: String,
+    pub relay_url: String,
+    pub family_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerHealthInfo {
+    pub coordinator_ok: bool,
+    pub relay_ok: bool,
+    pub latency_ms: u64,
+    pub message: String,
+}
+
+#[flutter_rust_bridge::frb(sync)]
+pub fn sync_generate_family_key() -> String {
+    crypto::generate_family_key()
+}
+
+#[flutter_rust_bridge::frb(sync)]
+pub fn sync_build_pairing_uri(
+    server_url: String,
+    relay_url: String,
+    family_key: String,
+) -> String {
+    crypto::build_pairing_uri(&server_url, &relay_url, &family_key)
+}
+
+#[flutter_rust_bridge::frb(sync)]
+pub fn sync_parse_pairing_uri(uri: String) -> Result<PairingBundle> {
+    let (server_url, relay_url, family_key) = crypto::parse_pairing_uri(&uri)?;
+    Ok(PairingBundle {
+        server_url,
+        relay_url,
+        family_key,
+    })
+}
+
+#[flutter_rust_bridge::frb(sync)]
+pub fn sync_derive_auth_token(family_key: String) -> Result<String> {
+    crypto::derive_auth_token(&family_key)
+}
+
+pub fn compute_file_sha256(abs_path: String) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(&abs_path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect())
+}
+
+pub fn sync_test_server(server_url: String, relay_url: String) -> Result<ServerHealthInfo> {
+    manager::test_server(&server_url, &relay_url)
+}
+
+pub fn sync_start(config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
+    manager::start_sync(config)
+}
+
+pub fn sync_stop() -> Result<bool> {
+    manager::stop_sync()
+}
+
+#[flutter_rust_bridge::frb(sync)]
+pub fn sync_trigger_now() -> bool {
+    manager::trigger_sync_now()
+}
+
+#[flutter_rust_bridge::frb(sync)]
+pub fn sync_get_status() -> SyncStatusSnapshot {
+    manager::get_status()
+}
+
+pub fn sync_push_global_state(json_payload: String, known_revision: u64) -> Result<u64> {
+    manager::push_global_state(json_payload, known_revision)
+}
+
+pub fn sync_emit_delete(rel_paths: Vec<String>) -> Result<u32> {
+    manager::emit_delete(rel_paths)
+}

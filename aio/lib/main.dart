@@ -1,0 +1,41 @@
+import 'dart:io';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:just_audio_media_kit/just_audio_media_kit.dart';
+
+import 'package:aio/app.dart';
+import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/features/music/music_controller.dart';
+import 'package:aio/features/sync/sync_controller.dart';
+import 'package:aio/features/update/update_controller.dart';
+import 'package:aio/src/rust/frb_generated.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+
+  // Only perform instant, non-blocking startup work before painting frame #1.
+  await RustLib.init();
+
+  if (Platform.isWindows) {
+    JustAudioMediaKit.title = 'AiO';
+    JustAudioMediaKit.ensureInitialized(windows: true, android: false);
+  }
+
+  final appState = AioAppState();
+  await appState.initFast();
+
+  final music = MusicController()..artUriResolver = appState.resolveTrackArtUri;
+  final sync = SyncController(appState);
+  final updater = UpdateController(appState);
+
+  // Paint the very first frame immediately with cached library & theme (zero white flash).
+  runApp(AioApp(appState: appState, music: music, sync: sync, updater: updater));
+
+  // Defer audio engine initialization, background scan, and optional silent sync/update check until after frame #1.
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    music.init();
+    appState.refreshInBackground();
+    sync.initAfterFirstFrame();
+    updater.initAfterFirstFrame();
+  });
+}

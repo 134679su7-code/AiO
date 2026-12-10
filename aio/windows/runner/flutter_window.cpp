@@ -1,0 +1,384 @@
+#include "flutter_window.h"
+
+#include <commctrl.h>
+#include <flutter/standard_method_codec.h>
+#include <shellapi.h>
+
+#include <atomic>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "flutter/generated_plugin_registrant.h"
+
+namespace {
+
+COLORREF ArgbToColorRef(int64_t argb) {
+  BYTE r = static_cast<BYTE>((argb >> 16) & 0xFF);
+  BYTE g = static_cast<BYTE>((argb >> 8) & 0xFF);
+  BYTE b = static_cast<BYTE>(argb & 0xFF);
+  return RGB(r, g, b);
+}
+
+std::string WideToUtf8(const std::wstring& wide) {
+  if (wide.empty()) return {};
+  int len = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(),
+                                static_cast<int>(wide.size()), nullptr, 0,
+                                nullptr, nullptr);
+  if (len <= 0) return {};
+  std::string out(static_cast<size_t>(len), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()),
+                      out.data(), len, nullptr, nullptr);
+  return out;
+}
+
+}  // namespace
+
+struct AioKeyPatchState {
+  flutter::MethodChannel<flutter::EncodableValue>* chrome_channel = nullptr;
+  bool synthetic_ctrl_down = false;
+  ULONGLONG synthetic_ctrl_tick = 0;
+  bool suppress_synthetic_v_up = false;
+  ULONGLONG suppress_v_tick = 0;
+};
+
+namespace {
+
+constexpr UINT_PTR kAioKeySubclassId = 0xA105;
+
+LRESULT CALLBACK FlutterViewKeySubclassProc(HWND hwnd, UINT msg,
+                                            WPARAM wparam, LPARAM lparam,
+                                            UINT_PTR uIdSubclass,
+                                            DWORD_PTR dwRefData) {
+  (void)uIdSubclass;
+  auto* state = reinterpret_cast<AioKeyPatchState*>(dwRefData);
+  if (state) {
+    const UINT scan_code = (static_cast<UINT>(lparam) >> 16) & 0xFF;
+    const ULONGLONG now = ::GetTickCount64();
+
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+      if ((wparam == VK_CONTROL || wparam == VK_LCONTROL ||
+           wparam == VK_RCONTROL) &&
+          scan_code == 0) {
+        state->synthetic_ctrl_down = true;
+        state->synthetic_ctrl_tick = now;
+        UINT mapped = ::MapVirtualKeyW(VK_LCONTROL, MAPVK_VK_TO_VSC);
+        lparam = (lparam & ~static_cast<LPARAM>(0x00FF0000)) |
+                 (static_cast<LPARAM>(mapped & 0xFF) << 16);
+      } else if (wparam == 'V' && scan_code == 0 &&
+                 ((state->synthetic_ctrl_down &&
+                   now - state->synthetic_ctrl_tick <= 300) ||
+                  (::GetKeyState(VK_CONTROL) & 0x8000) != 0)) {
+        // Windows 10/11 Clipboard History (Win+V) injects synthetic Ctrl+V
+        // with scan_code == 0 (Flutter #143997). Invoke PasteTextIntent directly.
+        state->suppress_synthetic_v_up = true;
+        state->suppress_v_tick = now;
+        if (state->chrome_channel) {
+          state->chrome_channel->InvokeMethod("syntheticPaste", nullptr);
+        }
+        return 0;
+      } else if (scan_code == 0) {
+        UINT mapped =
+            ::MapVirtualKeyW(static_cast<UINT>(wparam), MAPVK_VK_TO_VSC);
+        if (mapped != 0) {
+          lparam = (lparam & ~static_cast<LPARAM>(0x00FF0000)) |
+                   (static_cast<LPARAM>(mapped & 0xFF) << 16);
+        }
+      }
+    } else if (msg == WM_CHAR) {
+      if (state->suppress_synthetic_v_up &&
+          now - state->suppress_v_tick <= 300 &&
+          (wparam == 0x16 || wparam == 'v' || wparam == 'V')) {
+        return 0;
+      }
+    } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
+      if (wparam == 'V' && state->suppress_synthetic_v_up &&
+          now - state->suppress_v_tick <= 300) {
+        state->suppress_synthetic_v_up = false;
+        return 0;
+      }
+      if (wparam == VK_CONTROL || wparam == VK_LCONTROL ||
+          wparam == VK_RCONTROL) {
+        state->synthetic_ctrl_down = false;
+        if (scan_code == 0) {
+          UINT mapped = ::MapVirtualKeyW(VK_LCONTROL, MAPVK_VK_TO_VSC);
+          lparam = (lparam & ~static_cast<LPARAM>(0x00FF0000)) |
+                   (static_cast<LPARAM>(mapped & 0xFF) << 16);
+        }
+      }
+    } else if (msg == WM_PASTE) {
+      if (state->chrome_channel) {
+        state->chrome_channel->InvokeMethod("syntheticPaste", nullptr);
+        return 0;
+      }
+    }
+  }
+  return ::DefSubclassProc(hwnd, msg, wparam, lparam);
+}
+
+}  // namespace
+
+class AioDropTarget : public IDropTarget {
+ public:
+  explicit AioDropTarget(
+      flutter::MethodChannel<flutter::EncodableValue>* channel)
+      : channel_(channel) {}
+
+  void DetachChannel() { channel_ = nullptr; }
+
+  // IUnknown
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
+                                           void** ppvObject) override {
+    if (!ppvObject) return E_POINTER;
+    if (riid == IID_IUnknown || riid == IID_IDropTarget) {
+      *ppvObject = static_cast<IDropTarget*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppvObject = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_count_; }
+
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG count = --ref_count_;
+    if (count == 0) {
+      delete this;
+    }
+    return count;
+  }
+
+  // IDropTarget
+  HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* pDataObj, DWORD grfKeyState,
+                                      POINTL pt, DWORD* pdwEffect) override {
+    (void)grfKeyState;
+    (void)pt;
+    has_files_ = HasHDrop(pDataObj);
+    if (pdwEffect) {
+      *pdwEffect = has_files_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+    }
+    if (has_files_ && channel_) {
+      channel_->InvokeMethod("dragEnter", nullptr);
+    }
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE DragOver(DWORD grfKeyState, POINTL pt,
+                                     DWORD* pdwEffect) override {
+    (void)grfKeyState;
+    (void)pt;
+    if (pdwEffect) {
+      *pdwEffect = has_files_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+    }
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE DragLeave() override {
+    if (has_files_ && channel_) {
+      channel_->InvokeMethod("dragLeave", nullptr);
+    }
+    has_files_ = false;
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE Drop(IDataObject* pDataObj, DWORD grfKeyState,
+                                 POINTL pt, DWORD* pdwEffect) override {
+    (void)grfKeyState;
+    (void)pt;
+    has_files_ = false;
+    if (pdwEffect) {
+      *pdwEffect = DROPEFFECT_NONE;
+    }
+    if (!pDataObj || !channel_) return S_OK;
+
+    FORMATETC fmt = {CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+    STGMEDIUM stg{};
+    if (SUCCEEDED(pDataObj->GetData(&fmt, &stg))) {
+      HDROP hdrop = static_cast<HDROP>(GlobalLock(stg.hGlobal));
+      if (hdrop) {
+        UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
+        flutter::EncodableList paths;
+        paths.reserve(count);
+        for (UINT i = 0; i < count; ++i) {
+          UINT chars = DragQueryFileW(hdrop, i, nullptr, 0);
+          if (chars > 0) {
+            std::wstring buf(chars + 1, L'\0');
+            DragQueryFileW(hdrop, i, buf.data(), chars + 1);
+            buf.resize(chars);
+            paths.emplace_back(WideToUtf8(buf));
+          }
+        }
+        GlobalUnlock(stg.hGlobal);
+        if (!paths.empty()) {
+          if (pdwEffect) *pdwEffect = DROPEFFECT_COPY;
+          channel_->InvokeMethod(
+              "drop",
+              std::make_unique<flutter::EncodableValue>(std::move(paths)));
+        }
+      }
+      ReleaseStgMedium(&stg);
+    }
+    return S_OK;
+  }
+
+ private:
+  static bool HasHDrop(IDataObject* pDataObj) {
+    if (!pDataObj) return false;
+    FORMATETC fmt = {CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+    return pDataObj->QueryGetData(&fmt) == S_OK;
+  }
+
+  std::atomic<ULONG> ref_count_{1};
+  flutter::MethodChannel<flutter::EncodableValue>* channel_;
+  bool has_files_ = false;
+};
+
+FlutterWindow::FlutterWindow(const flutter::DartProject& project)
+    : project_(project) {}
+
+FlutterWindow::~FlutterWindow() {}
+
+bool FlutterWindow::OnCreate() {
+  if (!Win32Window::OnCreate()) {
+    return false;
+  }
+
+  RECT frame = GetClientArea();
+
+  flutter_controller_ = std::make_unique<flutter::FlutterViewController>(
+      frame.right - frame.left, frame.bottom - frame.top, project_);
+  if (!flutter_controller_->engine() || !flutter_controller_->view()) {
+    return false;
+  }
+  RegisterPlugins(flutter_controller_->engine());
+
+  HWND view_hwnd = flutter_controller_->view()->GetNativeWindow();
+  SetChildContent(view_hwnd);
+
+  // Setup native desktop drag-and-drop MethodChannel + OLE IDropTarget.
+  drop_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "com.aio.media.aio/desktop_drop",
+          &flutter::StandardMethodCodec::GetInstance());
+  drop_target_ = new AioDropTarget(drop_channel_.get());
+  drop_target_hwnd_ = view_hwnd;
+  ::RegisterDragDrop(drop_target_hwnd_, drop_target_);
+
+  // Setup Windows 11 DWM title bar color sync channel.
+  chrome_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "com.aio.media.aio/window_chrome",
+          &flutter::StandardMethodCodec::GetInstance());
+  chrome_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (call.method_name() == "setTitleBar") {
+          const auto* args =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          if (args) {
+            bool is_dark = true;
+            int64_t bg = 0xFF0F1013;
+            int64_t text = 0xFFEDEBE4;
+            int64_t border = 0xFF272B34;
+            auto get_int = [&](const char* k, int64_t fallback) -> int64_t {
+              auto it = args->find(flutter::EncodableValue(k));
+              if (it == args->end()) return fallback;
+              if (const auto* v32 = std::get_if<int32_t>(&it->second)) {
+                return static_cast<int64_t>(static_cast<uint32_t>(*v32));
+              }
+              if (const auto* v64 = std::get_if<int64_t>(&it->second)) {
+                return *v64;
+              }
+              return fallback;
+            };
+            auto it_dark = args->find(flutter::EncodableValue("isDark"));
+            if (it_dark != args->end()) {
+              if (const auto* b = std::get_if<bool>(&it_dark->second)) {
+                is_dark = *b;
+              }
+            }
+            bg = get_int("bg", bg);
+            text = get_int("text", text);
+            border = get_int("border", border);
+            this->ApplyTitleBarColors(is_dark, ArgbToColorRef(bg),
+                                      ArgbToColorRef(text),
+                                      ArgbToColorRef(border));
+          }
+          result->Success();
+        } else {
+          result->NotImplemented();
+        }
+      });
+
+  // Install Win+V clipboard history paste fix subclass on Flutter view HWND.
+  key_patch_state_ = std::make_unique<AioKeyPatchState>();
+  key_patch_state_->chrome_channel = chrome_channel_.get();
+  key_subclass_installed_ =
+      ::SetWindowSubclass(view_hwnd, FlutterViewKeySubclassProc,
+                          kAioKeySubclassId,
+                          reinterpret_cast<DWORD_PTR>(key_patch_state_.get())) !=
+      FALSE;
+
+  flutter_controller_->engine()->SetNextFrameCallback([&]() {
+    this->Show();
+  });
+
+  flutter_controller_->ForceRedraw();
+
+  return true;
+}
+
+void FlutterWindow::OnDestroy() {
+  if (key_subclass_installed_ && drop_target_hwnd_) {
+    ::RemoveWindowSubclass(drop_target_hwnd_, FlutterViewKeySubclassProc,
+                           kAioKeySubclassId);
+    key_subclass_installed_ = false;
+  }
+  if (key_patch_state_) {
+    key_patch_state_->chrome_channel = nullptr;
+    key_patch_state_.reset();
+  }
+  if (drop_target_) {
+    drop_target_->DetachChannel();
+    if (drop_target_hwnd_) {
+      ::RevokeDragDrop(drop_target_hwnd_);
+      drop_target_hwnd_ = nullptr;
+    }
+    drop_target_->Release();
+    drop_target_ = nullptr;
+  }
+  drop_channel_.reset();
+  chrome_channel_.reset();
+
+  if (flutter_controller_) {
+    flutter_controller_ = nullptr;
+  }
+
+  Win32Window::OnDestroy();
+}
+
+LRESULT
+FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
+                              WPARAM const wparam,
+                              LPARAM const lparam) noexcept {
+  if (flutter_controller_) {
+    std::optional<LRESULT> result =
+        flutter_controller_->HandleTopLevelWindowProc(hwnd, message, wparam,
+                                                      lparam);
+    if (result) {
+      return *result;
+    }
+  }
+
+  switch (message) {
+    case WM_FONTCHANGE:
+      flutter_controller_->engine()->ReloadSystemFonts();
+      break;
+  }
+
+  return Win32Window::MessageHandler(hwnd, message, wparam, lparam);
+}

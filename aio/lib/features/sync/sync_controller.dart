@@ -1,0 +1,449 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/src/rust/api/sync.dart' as rust_sync;
+
+class SyncController extends ChangeNotifier with WidgetsBindingObserver {
+  static const _netChannel = MethodChannel('com.aio.media.aio/device_network');
+  static const int _mobileLargeThresholdBytes = 5 * 1024 * 1024; // 5 MB
+
+  final AioAppState appState;
+
+  rust_sync.SyncStatusSnapshot status = rust_sync.SyncStatusSnapshot(
+    running: false,
+    phase: 'disconnected',
+    wsConnected: false,
+    nodeId: '',
+    irohSecretKeyHex: '',
+    activeTransfer: null,
+    lastError: null,
+    warning: null,
+    lastSyncMs: 0,
+    devices: const [],
+    pendingOfflineItems: const [],
+    transferTasks: const [],
+    libraryChangedSeq: BigInt.zero,
+    remoteStateRevision: BigInt.zero,
+    remoteStateJson: null,
+  );
+
+  Timer? _pollTimer;
+  Duration _pollInterval = const Duration(seconds: 2);
+  Timer? _pushDebounce;
+  BigInt _lastLibrarySeq = BigInt.zero;
+  int _lastAppliedRemoteRev = 0;
+  bool _busy = false;
+  bool _suppressScanTrigger = false;
+  bool _observerRegistered = false;
+  int _lastMaxAutoPullBytes = 0;
+
+  SyncController(this.appState) {
+    appState.onGlobalStateChanged = _schedulePushGlobalState;
+    appState.onItemsDeleted = _handleLocalDelete;
+    appState.onLibraryScanned = _handleLibraryScanned;
+  }
+
+  bool get isBusy => _busy;
+  bool get isEnabled => appState.device.syncEnabled;
+  bool get isRunning => status.running;
+  bool get isOnline => status.running && status.wsConnected;
+  int get totalPendingOffline => status.pendingOfflineItems.length;
+  int get otherOnlineDevices =>
+      status.devices.where((d) => !d.isSelf && d.online).length;
+  List<rust_sync.SyncTransferItem> get transferTasks => status.transferTasks;
+  int get activeTransferCount => status.transferTasks
+      .where((t) => t.state == 'downloading' || t.state == 'queued')
+      .length;
+  rust_sync.SyncTransferItem? get currentDownloadingTask {
+    for (final t in status.transferTasks) {
+      if (t.state == 'downloading') return t;
+    }
+    return null;
+  }
+
+  List<rust_sync.PendingOfflineItem> pendingForCategory(String category) {
+    if (!status.running) return const [];
+    return status.pendingOfflineItems
+        .where((item) => item.category == category)
+        .toList();
+  }
+
+  /// Auto-derives default relay URL (`:18444`) from a coordinator URL (`:18443`).
+  static String deriveDefaultRelayUrl(String serverUrl) {
+    final trimmed = serverUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    if (trimmed.isEmpty) return '';
+    final normalized =
+        trimmed.startsWith('http://') || trimmed.startsWith('https://')
+            ? trimmed
+            : 'http://$trimmed';
+    final uri = Uri.tryParse(normalized);
+    if (uri == null || uri.host.isEmpty) return '';
+    final scheme = uri.scheme.isEmpty ? 'http' : uri.scheme;
+    if (uri.hasPort && uri.port == 18443) {
+      return '$scheme://${uri.host}:18444';
+    }
+    return '$scheme://${uri.host}:18444';
+  }
+
+  static String normalizeServerUrl(String raw) {
+    final trimmed = raw.trim().replaceAll(RegExp(r'/+$'), '');
+    if (trimmed.isEmpty) return '';
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      return trimmed;
+    }
+    return 'http://$trimmed';
+  }
+
+  /// Called silently AFTER frame #1 paints.
+  /// Strictly respects manual opt-in: does NOTHING unless user already connected cloud sync.
+  Future<void> initAfterFirstFrame() async {
+    if (!_observerRegistered) {
+      WidgetsBinding.instance.addObserver(this);
+      _observerRegistered = true;
+    }
+    _lastAppliedRemoteRev = appState.device.lastAppliedStateRevision;
+    if (appState.device.syncEnabled && appState.device.hasCloudConfig) {
+      await _startEngine();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed &&
+        appState.device.syncEnabled &&
+        appState.device.hasCloudConfig) {
+      _handleAppResumed();
+    }
+  }
+
+  Future<void> _handleAppResumed() async {
+    final desiredLimit = await _computeMaxAutoPullBytes();
+    if (status.running && desiredLimit != _lastMaxAutoPullBytes) {
+      await _startEngine();
+    } else if (status.running) {
+      triggerNow();
+    } else {
+      await _startEngine();
+    }
+  }
+
+  Future<int> _computeMaxAutoPullBytes() async {
+    if (!Platform.isAndroid || !appState.device.wifiOnlyLargeSync) return 0;
+    try {
+      final metered = await _netChannel.invokeMethod<bool>('isMetered');
+      return metered == true ? _mobileLargeThresholdBytes : 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  Future<rust_sync.ServerHealthInfo> testServer(
+    String serverUrl,
+    String relayUrl,
+  ) {
+    final s = normalizeServerUrl(serverUrl);
+    final r = relayUrl.trim().isEmpty
+        ? deriveDefaultRelayUrl(s)
+        : normalizeServerUrl(relayUrl);
+    return rust_sync.syncTestServer(serverUrl: s, relayUrl: r);
+  }
+
+  /// Connects this device manually to a private AiO coordinator + relay.
+  /// Generates a brand new 256-bit E2EE family key if none is provided.
+  Future<void> connectManual({
+    required String serverUrl,
+    String? relayUrl,
+    String? familyKey,
+  }) async {
+    final s = normalizeServerUrl(serverUrl);
+    final r = (relayUrl == null || relayUrl.trim().isEmpty)
+        ? deriveDefaultRelayUrl(s)
+        : normalizeServerUrl(relayUrl);
+    if (s.isEmpty || r.isEmpty) {
+      throw Exception('请输入有效的服务器地址');
+    }
+
+    _busy = true;
+    notifyListeners();
+    try {
+      final health = await rust_sync.syncTestServer(serverUrl: s, relayUrl: r);
+      if (!health.coordinatorOk) {
+        throw Exception(health.message);
+      }
+
+      final key = (familyKey != null && familyKey.trim().isNotEmpty)
+          ? familyKey.trim()
+          : rust_sync.syncGenerateFamilyKey();
+
+      final prevDevice = appState.device;
+      await appState.updateDevice(
+        prevDevice.copyWith(
+          syncEnabled: true,
+          syncServerUrl: s,
+          syncRelayUrl: r,
+          familyKey: key,
+        ),
+      );
+
+      try {
+        await _startEngine();
+      } catch (_) {
+        // Roll back syncEnabled cleanly so the badge never gets stuck in "重连中"
+        await appState.updateDevice(
+          appState.device.copyWith(syncEnabled: false),
+        );
+        rethrow;
+      }
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  /// Joins an existing device's private cloud using an `aio://pair?...` code.
+  Future<void> connectWithPairingCode(String pairingUri) async {
+    final bundle = rust_sync.syncParsePairingUri(uri: pairingUri.trim());
+    await connectManual(
+      serverUrl: bundle.serverUrl,
+      relayUrl: bundle.relayUrl,
+      familyKey: bundle.familyKey,
+    );
+  }
+
+  String buildPairingUri() {
+    final d = appState.device;
+    if (!d.hasCloudConfig) return '';
+    return rust_sync.syncBuildPairingUri(
+      serverUrl: d.syncServerUrl,
+      relayUrl: d.syncRelayUrl,
+      familyKey: d.familyKey,
+    );
+  }
+
+  /// Cleanly disconnects from the private cloud and returns to 100% pure local mode.
+  Future<void> disconnect({bool forgetConfig = false}) async {
+    _busy = true;
+    notifyListeners();
+    try {
+      _pollTimer?.cancel();
+      _pollTimer = null;
+      _pushDebounce?.cancel();
+      _pushDebounce = null;
+      await rust_sync.syncStop();
+      status = rust_sync.syncGetStatus();
+      await appState.updateDevice(
+        appState.device.copyWith(
+          syncEnabled: false,
+          syncServerUrl: forgetConfig ? '' : appState.device.syncServerUrl,
+          syncRelayUrl: forgetConfig ? '' : appState.device.syncRelayUrl,
+          familyKey: forgetConfig ? '' : appState.device.familyKey,
+        ),
+      );
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  /// Re-applies sync engine settings when user toggles categories, device name, or library path.
+  Future<void> reloadIfRunning() async {
+    if (!appState.device.syncEnabled || !appState.device.hasCloudConfig) return;
+    await _startEngine();
+  }
+
+  void triggerNow() {
+    if (!status.running) return;
+    rust_sync.syncTriggerNow();
+    _pollOnce();
+  }
+
+  Future<void> _startEngine() async {
+    final d = appState.device;
+    final g = appState.global;
+    final libRoot = appState.resolvedLibraryRootPath;
+    final configDir = appState.configDirPath;
+    if (libRoot.isEmpty || configDir.isEmpty || !d.hasCloudConfig) return;
+
+    final maxPullBytes = await _computeMaxAutoPullBytes();
+    _lastMaxAutoPullBytes = maxPullBytes;
+
+    final snap = await rust_sync.syncStart(
+      config: rust_sync.SyncStartConfig(
+        deviceId: d.deviceId,
+        deviceName: d.deviceName,
+        irohSecretKeyHex: d.irohSecretKeyHex,
+        serverUrl: d.syncServerUrl,
+        relayUrl: d.syncRelayUrl,
+        familyKey: d.familyKey,
+        libraryRoot: libRoot,
+        configDir: configDir,
+        subscribedCategories: d.subscribedCategories,
+        syncDeleteEnabled: g.syncDeleteEnabled,
+        useLocalTrash: g.useLocalTrash,
+        lastAppliedStateRevision: BigInt.from(d.lastAppliedStateRevision),
+        maxAutoPullBytes: BigInt.from(maxPullBytes),
+      ),
+    );
+
+    status = snap;
+    _lastLibrarySeq = snap.libraryChangedSeq;
+
+    // Persist newly generated stable Ed25519 iroh identity key locally
+    if (snap.irohSecretKeyHex.isNotEmpty &&
+        snap.irohSecretKeyHex != d.irohSecretKeyHex) {
+      await appState.updateDevice(
+        appState.device.copyWith(irohSecretKeyHex: snap.irohSecretKeyHex),
+      );
+    }
+
+    _startPolling();
+    notifyListeners();
+  }
+
+  void _startPolling([Duration interval = const Duration(seconds: 2)]) {
+    if (_pollTimer != null && _pollInterval == interval) return;
+    _pollTimer?.cancel();
+    _pollInterval = interval;
+    _pollTimer = Timer.periodic(interval, (_) => _pollOnce());
+  }
+
+  Future<void> _pollOnce() async {
+    final next = rust_sync.syncGetStatus();
+    final changed = next.running != status.running ||
+        next.phase != status.phase ||
+        next.wsConnected != status.wsConnected ||
+        next.activeTransfer != status.activeTransfer ||
+        next.lastError != status.lastError ||
+        next.warning != status.warning ||
+        next.lastSyncMs != status.lastSyncMs ||
+        next.devices.length != status.devices.length ||
+        next.pendingOfflineItems.length != status.pendingOfflineItems.length ||
+        next.libraryChangedSeq != status.libraryChangedSeq ||
+        next.remoteStateRevision != status.remoteStateRevision ||
+        _devicesStateChanged(status.devices, next.devices) ||
+        _transfersChanged(status.transferTasks, next.transferTasks);
+
+    status = next;
+
+    // Adaptive polling: 400ms during active transfers for smooth progress bars, 2s when idle
+    if (next.running) {
+      final desired = next.phase == 'syncing'
+          ? const Duration(milliseconds: 400)
+          : const Duration(seconds: 2);
+      if (_pollInterval != desired) {
+        _startPolling(desired);
+      }
+    }
+
+    // 1. If files were pulled or deleted by sync, silently refresh the local shelf
+    if (next.libraryChangedSeq > _lastLibrarySeq) {
+      _lastLibrarySeq = next.libraryChangedSeq;
+      _suppressScanTrigger = true;
+      try {
+        await appState.scanLibrary();
+      } finally {
+        _suppressScanTrigger = false;
+      }
+    }
+
+    // 2. If newer global settings / progress / playlists arrived from another device, merge cleanly
+    final remoteRev = next.remoteStateRevision.toInt();
+    if (remoteRev > _lastAppliedRemoteRev && next.remoteStateJson != null) {
+      _lastAppliedRemoteRev = remoteRev;
+      await appState.mergeRemoteGlobalSyncBundleJson(
+        next.remoteStateJson!,
+        remoteRev,
+      );
+    }
+
+    if (changed) {
+      notifyListeners();
+    }
+  }
+
+  bool _transfersChanged(
+    List<rust_sync.SyncTransferItem> a,
+    List<rust_sync.SyncTransferItem> b,
+  ) {
+    if (a.length != b.length) return true;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].itemId != b[i].itemId ||
+          a[i].state != b[i].state ||
+          a[i].transferredBytes != b[i].transferredBytes ||
+          a[i].totalBytes != b[i].totalBytes ||
+          a[i].speedBps != b[i].speedBps ||
+          a[i].error != b[i].error) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool _devicesStateChanged(
+    List<rust_sync.SyncDeviceInfo> a,
+    List<rust_sync.SyncDeviceInfo> b,
+  ) {
+    if (a.length != b.length) return true;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].deviceId != b[i].deviceId ||
+          a[i].online != b[i].online ||
+          a[i].name != b[i].name) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void _schedulePushGlobalState() {
+    if (!status.running) return;
+    _pushDebounce?.cancel();
+    _pushDebounce = Timer(const Duration(milliseconds: 1200), () async {
+      if (!status.running) return;
+      try {
+        final bundle = appState.exportGlobalSyncBundleJson();
+        final newRev = await rust_sync.syncPushGlobalState(
+          jsonPayload: bundle,
+          knownRevision: BigInt.from(appState.device.lastAppliedStateRevision),
+        );
+        final revInt = newRev.toInt();
+        if (revInt > _lastAppliedRemoteRev) {
+          _lastAppliedRemoteRev = revInt;
+        }
+        if (revInt > appState.device.lastAppliedStateRevision) {
+          await appState.updateDevice(
+            appState.device.copyWith(lastAppliedStateRevision: revInt),
+          );
+        }
+      } catch (_) {
+        // Silent retry on next mutation or sync cycle
+      }
+    });
+  }
+
+  Future<void> _handleLocalDelete(List<String> relPaths) async {
+    if (!status.running || relPaths.isEmpty) return;
+    try {
+      await rust_sync.syncEmitDelete(relPaths: relPaths);
+    } catch (_) {}
+  }
+
+  void _handleLibraryScanned() {
+    if (_suppressScanTrigger || !status.running) return;
+    rust_sync.syncTriggerNow();
+  }
+
+  @override
+  void dispose() {
+    if (_observerRegistered) {
+      WidgetsBinding.instance.removeObserver(this);
+      _observerRegistered = false;
+    }
+    _pollTimer?.cancel();
+    _pushDebounce?.cancel();
+    super.dispose();
+  }
+}

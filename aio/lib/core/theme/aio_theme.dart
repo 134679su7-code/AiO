@@ -1,0 +1,190 @@
+import 'dart:io';
+
+import 'package:material_ui/material_ui.dart';
+
+class AioMotion {
+  static const Duration fast = Duration(milliseconds: 180);
+  static const Duration medium = Duration(milliseconds: 280);
+  static const Duration slow = Duration(milliseconds: 420);
+  static const Curve smooth = Curves.easeOutCubic;
+}
+
+class NovelReaderPalette {
+  final String id;
+  final String label;
+  final Color bg;
+  final Color text;
+  final Color muted;
+  final Color surface;
+
+  const NovelReaderPalette({
+    required this.id,
+    required this.label,
+    required this.bg,
+    required this.text,
+    required this.muted,
+    required this.surface,
+  });
+
+  static const paper = NovelReaderPalette(
+    id: 'paper',
+    label: '纸感暖白',
+    bg: Color(0xFFF6F2E9),
+    text: Color(0xFF26231F),
+    muted: Color(0xFF7A7368),
+    surface: Color(0xFFEEE8DC),
+  );
+
+  static const mist = NovelReaderPalette(
+    id: 'mist',
+    label: '静谧浅灰',
+    bg: Color(0xFFF1F2F4),
+    text: Color(0xFF1E2024),
+    muted: Color(0xFF727680),
+    surface: Color(0xFFE4E6EA),
+  );
+
+  static const sage = NovelReaderPalette(
+    id: 'sage',
+    label: '护眼松绿',
+    bg: Color(0xFFE7EFE6),
+    text: Color(0xFF1F2B22),
+    muted: Color(0xFF5F7063),
+    surface: Color(0xFFD9E5D8),
+  );
+
+  static const ink = NovelReaderPalette(
+    id: 'ink',
+    label: '纯粹深墨',
+    bg: Color(0xFF111215),
+    text: Color(0xFFDAD7CF),
+    muted: Color(0xFF7E8088),
+    surface: Color(0xFF1B1D22),
+  );
+
+  static const List<NovelReaderPalette> all = [paper, mist, sage, ink];
+
+  static NovelReaderPalette byId(String id) {
+    return all.firstWhere((e) => e.id == id, orElse: () => paper);
+  }
+}
+
+class AioTheme {
+  static const Color _lightBg = Color(0xFFF7F5F0);
+  static const Color _lightSurface = Color(0xFFFFFFFF);
+  static const Color _lightSurfaceAlt = Color(0xFFEFECE4);
+  static const Color _lightInk = Color(0xFF1B1B1E);
+  static const Color _lightMuted = Color(0xFF75726B);
+  static const Color _lightAccent = Color(0xFF007AFF);
+
+  static const Color _darkBg = Color(0xFF0F1013);
+  static const Color _darkSurface = Color(0xFF17191E);
+  static const Color _darkSurfaceAlt = Color(0xFF20232B);
+  static const Color _darkInk = Color(0xFFEDEBE4);
+  static const Color _darkMuted = Color(0xFF8C8F98);
+  static const Color _darkAccent = Color(0xFF0A84FF);
+
+  static List<String> get cjkFallback => Platform.isWindows
+      ? const ['Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans SC', 'SimHei']
+      : const ['Noto Sans CJK SC', 'Source Han Sans CN', 'sans-serif'];
+
+  static ThemeData light({String? customFont}) {
+    final scheme = ColorScheme.fromSeed(
+      seedColor: _lightAccent,
+      brightness: Brightness.light,
+      surface: _lightSurface,
+    ).copyWith(
+      primary: _lightAccent,
+      surface: _lightSurface,
+      surfaceContainerHighest: _lightSurfaceAlt,
+      onSurface: _lightInk,
+      onSurfaceVariant: _lightMuted,
+      outlineVariant: const Color(0xFFE5E0D6),
+    );
+    return _baseTheme(scheme, _lightBg, customFont: customFont);
+  }
+
+  static ThemeData dark({String? customFont}) {
+    final scheme = ColorScheme.fromSeed(
+      seedColor: _darkAccent,
+      brightness: Brightness.dark,
+      surface: _darkSurface,
+    ).copyWith(
+      primary: _darkAccent,
+      surface: _darkSurface,
+      surfaceContainerHighest: _darkSurfaceAlt,
+      onSurface: _darkInk,
+      onSurfaceVariant: _darkMuted,
+      outlineVariant: const Color(0xFF272B34),
+    );
+    return _baseTheme(scheme, _darkBg, customFont: customFont);
+  }
+
+  static ThemeData _baseTheme(
+    ColorScheme scheme,
+    Color scaffoldBg, {
+    String? customFont,
+  }) {
+    final primaryFont = (customFont != null && customFont.isNotEmpty)
+        ? customFont
+        : 'RobotoMono';
+    final fallback = (customFont != null && customFont.isNotEmpty)
+        ? ['RobotoMono', ...cjkFallback]
+        : cjkFallback;
+
+    return ThemeData(
+      useMaterial3: true,
+      colorScheme: scheme,
+      fontFamily: primaryFont,
+      fontFamilyFallback: fallback,
+      scaffoldBackgroundColor: scaffoldBg,
+      appBarTheme: AppBarTheme(
+        backgroundColor: Colors.transparent,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        centerTitle: false,
+        titleTextStyle: TextStyle(
+          color: scheme.onSurface,
+          fontSize: 22,
+          fontWeight: FontWeight.w600,
+          letterSpacing: -0.3,
+        ),
+      ),
+      cardTheme: CardThemeData(
+        color: scheme.surface,
+        elevation: 0,
+        margin: EdgeInsets.zero,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.7)),
+        ),
+      ),
+      chipTheme: ChipThemeData(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        side: BorderSide(color: scheme.outlineVariant),
+        backgroundColor: scheme.surface,
+        selectedColor: scheme.primary.withValues(alpha: 0.14),
+        labelStyle: TextStyle(fontSize: 13, color: scheme.onSurface),
+      ),
+      dividerTheme: DividerThemeData(
+        color: scheme.outlineVariant.withValues(alpha: 0.6),
+        thickness: 1,
+        space: 1,
+      ),
+      sliderTheme: SliderThemeData(
+        trackHeight: 3,
+        thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+        overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
+        activeTrackColor: scheme.primary,
+        inactiveTrackColor: scheme.outlineVariant,
+      ),
+      pageTransitionsTheme: const PageTransitionsTheme(
+        builders: {
+          TargetPlatform.android: FadeForwardsPageTransitionsBuilder(),
+          TargetPlatform.windows: FadeUpwardsPageTransitionsBuilder(),
+        },
+      ),
+    );
+  }
+}

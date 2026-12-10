@@ -1,0 +1,128 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibraryScanResult {
+    pub root_path: String,
+    pub has_sentinel: bool,
+    pub tracks: Vec<MusicTrack>,
+    pub novels: Vec<NovelItem>,
+    pub comics: Vec<ComicSeries>,
+    pub scanned_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MusicTrack {
+    pub id: String,
+    pub rel_path: String,
+    pub abs_path: String,
+    pub folder: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub track_number: Option<u32>,
+    pub duration_ms: u64,
+    pub size_bytes: u64,
+    pub modified_ms: i64,
+    pub has_embedded_cover: bool,
+    pub folder_cover_path: Option<String>,
+    pub lrc_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LrcLine {
+    pub time_ms: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NovelItem {
+    pub id: String,
+    pub rel_path: String,
+    pub abs_path: String,
+    pub folder: String,
+    pub title: String,
+    pub author: String,
+    pub format: String,
+    pub cover_path: Option<String>,
+    pub has_embedded_cover: bool,
+    pub size_bytes: u64,
+    pub modified_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NovelChapterMeta {
+    pub index: u32,
+    pub title: String,
+    pub char_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NovelTocResult {
+    pub title: String,
+    pub author: String,
+    pub chapters: Vec<NovelChapterMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NovelChapterContent {
+    pub index: u32,
+    pub title: String,
+    pub paragraphs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComicSeries {
+    pub id: String,
+    pub title: String,
+    pub folder: String,
+    pub rel_path: String,
+    pub cover_volume_path: String,
+    pub cover_volume_kind: String,
+    pub volumes: Vec<ComicVolume>,
+    pub total_pages_hint: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComicVolume {
+    pub id: String,
+    pub title: String,
+    pub rel_path: String,
+    pub abs_path: String,
+    pub kind: String,
+    pub page_count: u32,
+    pub size_bytes: u64,
+    pub modified_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComicPageInfo {
+    pub index: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DropPreviewItem {
+    pub source_path: String,
+    pub display_name: String,
+    pub category: String,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DropInspectResult {
+    pub music_count: u32,
+    pub novel_count: u32,
+    pub comic_count: u32,
+    pub ignored_count: u32,
+    pub is_library_root_candidate: bool,
+    pub items: Vec<DropPreviewItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DropImportSummary {
+    pub imported_music: u32,
+    pub imported_novels: u32,
+    pub imported_comics: u32,
+    pub skipped: u32,
+}
+

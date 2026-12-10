@@ -1,0 +1,25 @@
+# Local build outputs & generated artifacts
+/dist/
+/sample_library/
+/.cargo/
+server/target/
+aio/build/
+aio/android/build/
+aio/android/.gradle/
+aio/android/local.properties
+aio/rust/target/
+aio/windows/flutter/ephemeral/
+aio/linux/flutter/ephemeral/
+aio/macos/Flutter/ephemeral/
+
+# Local private signing keys & credentials
+*.jks
+*.keystore
+aio/android/key.properties
+*.env
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+*.tmp
+*.log

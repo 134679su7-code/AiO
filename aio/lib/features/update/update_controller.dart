@@ -1,0 +1,384 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:path_provider/path_provider.dart';
+
+import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/src/rust/api/sync.dart' as rust_sync;
+
+class AioAppVersion {
+  static const String fallbackVersionName = '1.0.0';
+  static const int fallbackVersionCode = 6;
+}
+
+class AvailableUpdateInfo {
+  final String tagName;
+  final String versionName;
+  final int versionCode;
+  final String notes;
+  final String assetName;
+  final int sizeBytes;
+  final String? sha256;
+
+  const AvailableUpdateInfo({
+    required this.tagName,
+    required this.versionName,
+    required this.versionCode,
+    required this.notes,
+    required this.assetName,
+    required this.sizeBytes,
+    this.sha256,
+  });
+
+  String get displayVersion => 'v$versionName+$versionCode';
+}
+
+enum UpdatePhase {
+  idle,
+  checking,
+  upToDate,
+  available,
+  downloading,
+  verifying,
+  installing,
+  error,
+}
+
+class UpdateController extends ChangeNotifier {
+  static const _channel = MethodChannel('com.aio.media.aio/app_updater');
+
+  final AioAppState appState;
+
+  String currentVersionName = AioAppVersion.fallbackVersionName;
+  int currentVersionCode = AioAppVersion.fallbackVersionCode;
+
+  UpdatePhase phase = UpdatePhase.idle;
+  AvailableUpdateInfo? availableUpdate;
+  bool proxyConfigured = true;
+  String? statusMessage;
+  int downloadedBytes = 0;
+  int totalBytes = 0;
+  int speedBps = 0;
+
+  UpdateController(this.appState);
+
+  String get currentVersionDisplay => 'v$currentVersionName+$currentVersionCode';
+  bool get hasUpdate =>
+      availableUpdate != null &&
+      availableUpdate!.versionCode > currentVersionCode;
+  double get downloadRatio =>
+      totalBytes > 0 ? (downloadedBytes / totalBytes).clamp(0.0, 1.0) : 0.0;
+  bool get isDownloading =>
+      phase == UpdatePhase.downloading ||
+      phase == UpdatePhase.verifying ||
+      phase == UpdatePhase.installing;
+
+  Future<void> initAfterFirstFrame() async {
+    await _loadInstalledVersion();
+    // Strictly respect manual opt-in: never make network calls unless user connected private cloud.
+    if (appState.device.syncEnabled && appState.device.hasCloudConfig) {
+      Future<void>.delayed(const Duration(seconds: 3), () {
+        if (appState.device.syncEnabled && appState.device.hasCloudConfig) {
+          checkForUpdate(silent: true);
+        }
+      });
+    }
+  }
+
+  Future<void> _loadInstalledVersion() async {
+    if (!Platform.isAndroid) return;
+    try {
+      final map = await _channel.invokeMapMethod<String, dynamic>('getAppVersion');
+      if (map != null) {
+        currentVersionName =
+            (map['versionName'] as String?) ?? currentVersionName;
+        currentVersionCode =
+            (map['versionCode'] as num?)?.toInt() ?? currentVersionCode;
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> checkForUpdate({
+    bool silent = false,
+    bool forceRefresh = false,
+  }) async {
+    final d = appState.device;
+    if (!d.syncEnabled || !d.hasCloudConfig) {
+      if (!silent) {
+        phase = UpdatePhase.error;
+        statusMessage = '请先在上方连接你的私有云服务器，再检查更新';
+        notifyListeners();
+      }
+      return;
+    }
+    if (isDownloading) return;
+
+    if (!silent) {
+      phase = UpdatePhase.checking;
+      statusMessage = '正在通过私有云检查更新…';
+      notifyListeners();
+    }
+
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final token = rust_sync.syncDeriveAuthToken(familyKey: d.familyKey);
+      final base = d.syncServerUrl.trim().replaceAll(RegExp(r'/+$'), '');
+      final uri = Uri.parse(
+        '$base/api/v1/update/latest${forceRefresh ? '?refresh=1' : ''}',
+      );
+      final req = await client.getUrl(uri);
+      req.headers.set('Authorization', 'Bearer $token');
+      final resp = await req.close().timeout(const Duration(seconds: 12));
+      final body = await resp.transform(utf8.decoder).join();
+
+      if (resp.statusCode == 404) {
+        proxyConfigured = false;
+        if (!silent) {
+          phase = UpdatePhase.error;
+          statusMessage = '你的私有云服务端尚未升级到支持更新代理的版本';
+          notifyListeners();
+        }
+        return;
+      }
+      if (resp.statusCode != 200) {
+        throw Exception('服务器返回 HTTP ${resp.statusCode}');
+      }
+
+      final json = jsonDecode(body) as Map<String, dynamic>;
+      proxyConfigured = (json['configured'] as bool?) ?? false;
+      final hasRelease = (json['has_release'] as bool?) ?? false;
+      if (!proxyConfigured) {
+        if (!silent) {
+          phase = UpdatePhase.idle;
+          statusMessage = '服务端未配置 AIO_GITHUB_REPO 更新源';
+          notifyListeners();
+        }
+        return;
+      }
+      if (!hasRelease) {
+        availableUpdate = null;
+        if (!silent) {
+          phase = UpdatePhase.upToDate;
+          statusMessage = '当前已是最新版本（$currentVersionDisplay）';
+          notifyListeners();
+        }
+        return;
+      }
+
+      final platformKey = Platform.isAndroid ? 'android' : 'windows';
+      final assetMap = json[platformKey] as Map<String, dynamic>?;
+      final remoteCode = (json['version_code'] as num?)?.toInt() ?? 0;
+      final remoteName = (json['version_name'] as String?) ?? '';
+      final tagName = (json['tag_name'] as String?) ?? 'v$remoteName';
+      final notes = (json['notes'] as String?) ?? '';
+
+      if (assetMap != null && remoteCode > currentVersionCode) {
+        availableUpdate = AvailableUpdateInfo(
+          tagName: tagName,
+          versionName: remoteName,
+          versionCode: remoteCode,
+          notes: notes,
+          assetName: (assetMap['asset_name'] as String?) ?? '',
+          sizeBytes: (assetMap['size_bytes'] as num?)?.toInt() ?? 0,
+          sha256: assetMap['sha256'] as String?,
+        );
+        phase = UpdatePhase.available;
+        statusMessage = '发现新版本 ${availableUpdate!.displayVersion}';
+        notifyListeners();
+      } else {
+        availableUpdate = null;
+        if (!silent) {
+          phase = UpdatePhase.upToDate;
+          statusMessage = '当前已是最新版本（$currentVersionDisplay）';
+          notifyListeners();
+        }
+      }
+    } catch (e) {
+      if (!silent) {
+        phase = UpdatePhase.error;
+        statusMessage = '检查更新失败：${e.toString().replaceFirst('Exception: ', '')}';
+        notifyListeners();
+      }
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<void> downloadAndInstall() async {
+    final update = availableUpdate;
+    final d = appState.device;
+    if (update == null || !d.hasCloudConfig || isDownloading) return;
+
+    phase = UpdatePhase.downloading;
+    downloadedBytes = 0;
+    totalBytes = update.sizeBytes;
+    speedBps = 0;
+    statusMessage = '正在通过私有云加速下载…';
+    notifyListeners();
+
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+    File? destFile;
+    try {
+      final token = rust_sync.syncDeriveAuthToken(familyKey: d.familyKey);
+      final base = d.syncServerUrl.trim().replaceAll(RegExp(r'/+$'), '');
+      final platformKey = Platform.isAndroid ? 'android' : 'windows';
+      final uri = Uri.parse('$base/api/v1/update/download/$platformKey');
+
+      final req = await client.getUrl(uri);
+      req.headers.set('Authorization', 'Bearer $token');
+      final resp = await req.close().timeout(const Duration(seconds: 60));
+      if (resp.statusCode != 200) {
+        final errText = await resp.transform(utf8.decoder).join();
+        throw Exception(errText.isNotEmpty ? errText : 'HTTP ${resp.statusCode}');
+      }
+
+      if (resp.contentLength > 0) {
+        totalBytes = resp.contentLength;
+      }
+      final serverSha = resp.headers.value('x-aio-sha256') ?? update.sha256;
+
+      final Directory targetDir;
+      final String fileName;
+      if (Platform.isAndroid) {
+        final cacheRoot = await getTemporaryDirectory();
+        targetDir = Directory('${cacheRoot.path}${Platform.pathSeparator}updates');
+        fileName = 'AiO-${update.versionCode}.apk';
+      } else {
+        targetDir = Directory(
+          '${appState.configDirPath}${Platform.pathSeparator}update',
+        );
+        fileName = 'AiO-Windows-${update.versionCode}.zip';
+      }
+      if (!targetDir.existsSync()) {
+        await targetDir.create(recursive: true);
+      }
+      destFile = File('${targetDir.path}${Platform.pathSeparator}$fileName');
+      final tmpFile = File('${destFile.path}.part');
+      final sink = tmpFile.openWrite();
+
+      final startedAt = DateTime.now();
+      var lastEmit = startedAt;
+      var lastEmitBytes = 0;
+
+      await for (final chunk in resp) {
+        sink.add(chunk);
+        downloadedBytes += chunk.length;
+        final now = DateTime.now();
+        final dtMs = now.difference(lastEmit).inMilliseconds;
+        if (dtMs >= 160) {
+          final delta = downloadedBytes - lastEmitBytes;
+          speedBps = (delta * 1000) ~/ dtMs;
+          lastEmit = now;
+          lastEmitBytes = downloadedBytes;
+          notifyListeners();
+        }
+      }
+      await sink.flush();
+      await sink.close();
+
+      if (await destFile.exists()) {
+        await destFile.delete();
+      }
+      await tmpFile.rename(destFile.path);
+
+      // SHA-256 verification via Rust
+      phase = UpdatePhase.verifying;
+      speedBps = 0;
+      statusMessage = '正在校验安装包完整性 (SHA-256)…';
+      notifyListeners();
+
+      if (serverSha != null && serverSha.trim().isNotEmpty) {
+        final actualSha =
+            await rust_sync.computeFileSha256(absPath: destFile.path);
+        if (actualSha.toLowerCase() != serverSha.trim().toLowerCase()) {
+          await destFile.delete();
+          throw Exception('安装包 SHA-256 校验失败，已自动删除');
+        }
+      }
+
+      phase = UpdatePhase.installing;
+      statusMessage = Platform.isAndroid
+          ? '正在唤起系统安装器…'
+          : '正在应用便携版热更新并重启…';
+      notifyListeners();
+
+      if (Platform.isAndroid) {
+        await _channel.invokeMethod<bool>('installApk', destFile.path);
+        phase = UpdatePhase.available;
+        statusMessage = '已调起安装器，请在系统界面点击「更新」';
+        notifyListeners();
+      } else if (Platform.isWindows) {
+        await _applyWindowsPortableUpdate(destFile);
+      }
+    } catch (e) {
+      phase = UpdatePhase.error;
+      speedBps = 0;
+      statusMessage = '更新失败：${e.toString().replaceFirst('Exception: ', '')}';
+      notifyListeners();
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// Launches a detached PowerShell updater that waits for current `aio.exe` to exit,
+  /// replaces ONLY `aio.exe`, `*.dll`, and `data/` (never touching `Library/` or `config/`),
+  /// and cleanly restarts the updated app.
+  Future<void> _applyWindowsPortableUpdate(File zipFile) async {
+    final exeFile = File(Platform.resolvedExecutable);
+    final appDir = exeFile.parent.path;
+    final updateDir = zipFile.parent.path;
+    final scriptFile = File('$updateDir${Platform.pathSeparator}apply_update.ps1');
+
+    final ps = '''
+param([int]\$TargetPid, [string]\$ZipPath, [string]\$AppDir)
+for (\$i = 0; \$i -lt 40; \$i++) {
+    if (-not (Get-Process -Id \$TargetPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 500
+}
+\$stage = Join-Path \$env:TEMP ("aio_apply_" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path \$stage | Out-Null
+try {
+    Expand-Archive -Path \$ZipPath -DestinationPath \$stage -Force
+    Get-ChildItem -Path \$stage -File -Include "*.exe","*.dll" | ForEach-Object {
+        Copy-Item -Force \$_.FullName (Join-Path \$AppDir \$_.Name)
+    }
+    \$newData = Join-Path \$stage "data"
+    if (Test-Path \$newData) {
+        \$oldData = Join-Path \$AppDir "data"
+        if (Test-Path \$oldData) { Remove-Item -Recurse -Force \$oldData }
+        Copy-Item -Recurse -Force \$newData \$oldData
+    }
+    Start-Process -FilePath (Join-Path \$AppDir "aio.exe") -WorkingDirectory \$AppDir
+} finally {
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue \$stage
+    Remove-Item -Force -ErrorAction SilentlyContinue \$ZipPath
+}
+''';
+
+    await scriptFile.writeAsString(ps, flush: true);
+    await Process.start(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-WindowStyle',
+        'Hidden',
+        '-File',
+        scriptFile.path,
+        '-TargetPid',
+        '$pid',
+        '-ZipPath',
+        zipFile.path,
+        '-AppDir',
+        appDir,
+      ],
+      mode: ProcessStartMode.detached,
+    );
+    exit(0);
+  }
+}

@@ -1,0 +1,1734 @@
+use crate::api::sync::{
+    PendingOfflineItem, ServerHealthInfo, SyncDeviceInfo, SyncStartConfig, SyncStatusSnapshot,
+    SyncTransferItem,
+};
+use crate::core::sync::{crypto, p2p};
+use crate::core::{comic, util};
+use anyhow::{anyhow, Result};
+use futures_util::{SinkExt, StreamExt};
+use iroh::Endpoint;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::runtime::Runtime;
+use tokio::sync::{watch, Notify, RwLock};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use walkdir::WalkDir;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Coordinator Wire Models (match server/src/main.rs)
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DeviceRecordWire {
+    device_id: String,
+    enc_name: String,
+    node_id: String,
+    iroh_addr_json: String,
+    subscribed_categories: Vec<String>,
+    online: bool,
+    last_seen_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CatalogItemWire {
+    item_id: String,
+    category: String,
+    content_hash: String,
+    size_bytes: u64,
+    is_dir: bool,
+    revision: u64,
+    deleted: bool,
+    deleted_by: Option<String>,
+    enc_meta: String,
+    holders: Vec<String>,
+    updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GlobalStateBlobWire {
+    revision: u64,
+    enc_payload: String,
+    updated_by: String,
+    updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SnapshotResponseWire {
+    devices: Vec<DeviceRecordWire>,
+    items: Vec<CatalogItemWire>,
+    global_state: Option<GlobalStateBlobWire>,
+    server_time_ms: i64,
+}
+
+#[derive(Debug, Serialize)]
+struct RegisterDeviceReq {
+    device_id: String,
+    enc_name: String,
+    node_id: String,
+    iroh_addr_json: String,
+    subscribed_categories: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct IncomingManifestItemReq {
+    item_id: String,
+    category: String,
+    content_hash: String,
+    size_bytes: u64,
+    is_dir: bool,
+    revision: u64,
+    deleted: bool,
+    enc_meta: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PushManifestReq {
+    device_id: String,
+    present_item_ids: Vec<String>,
+    mutations: Vec<IncomingManifestItemReq>,
+}
+
+#[derive(Debug, Serialize)]
+struct AckHolderReq {
+    device_id: String,
+    item_id: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PushGlobalStateReq {
+    device_id: String,
+    revision: u64,
+    enc_payload: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WsPushEventWire {
+    event: String,
+    device_id: Option<String>,
+    #[allow(dead_code)]
+    revision: Option<u64>,
+}
+
+/// Encrypted client-side inside `CatalogItem.enc_meta`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DecryptedItemMeta {
+    rel_path: String,
+    title: String,
+    sidecars: Vec<String>,
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Local Manifest Persistence (<config_dir>/sync_manifest.json)
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LocalManifestEntry {
+    item_id: String,
+    category: String,
+    rel_path: String,
+    title: String,
+    content_hash: String,
+    size_bytes: u64,
+    modified_ms: i64,
+    is_dir: bool,
+    sidecars: Vec<String>,
+    revision: u64,
+    deleted: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct LocalManifestFile {
+    entries: HashMap<String, LocalManifestEntry>,
+}
+
+fn manifest_file_path(config_dir: &str) -> PathBuf {
+    Path::new(config_dir).join("sync_manifest.json")
+}
+
+fn load_local_manifest(config_dir: &str) -> LocalManifestFile {
+    let p = manifest_file_path(config_dir);
+    if !p.is_file() {
+        return LocalManifestFile::default();
+    }
+    fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_local_manifest(config_dir: &str, mf: &LocalManifestFile) {
+    let p = manifest_file_path(config_dir);
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = p.with_extension("json.tmp");
+    if let Ok(json) = serde_json::to_string(mf) {
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, &p);
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Global Singleton Tokio Runtime & Running Session Handle
+// ─────────────────────────────────────────────────────────────────────────────
+
+static TOKIO_RT: OnceLock<Runtime> = OnceLock::new();
+
+fn runtime() -> &'static Runtime {
+    TOKIO_RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("aio-sync")
+            .build()
+            .expect("Failed to create AiO sync tokio runtime")
+    })
+}
+
+struct ActiveSession {
+    config: SyncStartConfig,
+    auth_token: String,
+    http: reqwest::Client,
+    shutdown_tx: watch::Sender<bool>,
+    trigger_notify: Arc<Notify>,
+    manifest_lock: Arc<Mutex<LocalManifestFile>>,
+    endpoint: Endpoint,
+}
+
+static ACTIVE_SESSION: OnceLock<Mutex<Option<Arc<ActiveSession>>>> = OnceLock::new();
+static LATEST_STATUS: OnceLock<Mutex<SyncStatusSnapshot>> = OnceLock::new();
+
+fn session_slot() -> &'static Mutex<Option<Arc<ActiveSession>>> {
+    ACTIVE_SESSION.get_or_init(|| Mutex::new(None))
+}
+
+fn status_slot() -> &'static Mutex<SyncStatusSnapshot> {
+    LATEST_STATUS.get_or_init(|| Mutex::new(SyncStatusSnapshot::default()))
+}
+
+fn update_status<F: FnOnce(&mut SyncStatusSnapshot)>(f: F) {
+    if let Ok(mut guard) = status_slot().lock() {
+        f(&mut guard);
+    }
+}
+
+pub fn get_status() -> SyncStatusSnapshot {
+    status_slot()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Public Sync Control Functions
+// ─────────────────────────────────────────────────────────────────────────────
+
+pub fn test_server(server_url: &str, relay_url: &str) -> Result<ServerHealthInfo> {
+    let s_url = server_url.trim().trim_end_matches('/').to_string();
+    let r_url = relay_url.trim().trim_end_matches('/').to_string();
+    if s_url.is_empty() {
+        return Err(anyhow!("请填写协调服务器地址"));
+    }
+
+    runtime().block_on(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(6))
+            .build()?;
+
+        let started = Instant::now();
+        let coord_res = client.get(format!("{}/health", s_url)).send().await;
+        let latency_ms = started.elapsed().as_millis() as u64;
+
+        let (coordinator_ok, coord_err) = match coord_res {
+            Ok(resp) if resp.status().is_success() => (true, None),
+            Ok(resp) => (false, Some(format!("HTTP {}", resp.status().as_u16()))),
+            Err(e) => (false, Some(e.to_string())),
+        };
+
+        let (relay_ok, relay_err) = if r_url.is_empty() {
+            (false, Some("未填写中继地址".to_string()))
+        } else {
+            match client.get(format!("{}/ping", r_url)).send().await {
+                Ok(resp) if resp.status().is_success() => (true, None),
+                Ok(resp) => (false, Some(format!("HTTP {}", resp.status().as_u16()))),
+                Err(e) => (false, Some(e.to_string())),
+            }
+        };
+
+        let message = match (coordinator_ok, relay_ok) {
+            (true, true) => format!("连接正常（延迟 {} ms）", latency_ms),
+            (true, false) => format!(
+                "协调服正常，但中继服不可达（{}）",
+                relay_err.unwrap_or_default()
+            ),
+            (false, true) => format!(
+                "中继服正常，但协调服不可达（{}）",
+                coord_err.unwrap_or_default()
+            ),
+            (false, false) => format!(
+                "协调服不可达（{}）",
+                coord_err.unwrap_or_default()
+            ),
+        };
+
+        Ok(ServerHealthInfo {
+            coordinator_ok,
+            relay_ok,
+            latency_ms,
+            message,
+        })
+    })
+}
+
+pub fn stop_sync() -> Result<bool> {
+    let prev = {
+        let mut slot = session_slot()
+            .lock()
+            .map_err(|_| anyhow!("同步锁状态异常"))?;
+        slot.take()
+    };
+
+    if let Some(session) = prev {
+        let _ = session.shutdown_tx.send(true);
+        session.trigger_notify.notify_waiters();
+        runtime().spawn(async move {
+            session.endpoint.close().await;
+            drop(session);
+        });
+    }
+
+    update_status(|s| {
+        let seq = s.library_changed_seq;
+        let rev = s.remote_state_revision;
+        let key_hex = s.iroh_secret_key_hex.clone();
+        *s = SyncStatusSnapshot {
+            running: false,
+            phase: "disconnected".to_string(),
+            ws_connected: false,
+            iroh_secret_key_hex: key_hex,
+            library_changed_seq: seq,
+            remote_state_revision: rev,
+            ..Default::default()
+        };
+    });
+
+    Ok(true)
+}
+
+pub fn trigger_sync_now() -> bool {
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(session) = slot.as_ref() {
+            session.trigger_notify.notify_one();
+            return true;
+        }
+    }
+    false
+}
+
+pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
+    // Cleanly stop any existing sync session before starting a new one
+    let _ = stop_sync();
+
+    config.server_url = config.server_url.trim().trim_end_matches('/').to_string();
+    config.relay_url = config.relay_url.trim().trim_end_matches('/').to_string();
+    config.family_key = config.family_key.trim().to_string();
+
+    if config.server_url.is_empty() || config.relay_url.is_empty() || config.family_key.is_empty() {
+        return Err(anyhow!("请先配置服务器地址、中继地址和家庭主密钥"));
+    }
+
+    let auth_token = crypto::derive_auth_token(&config.family_key)?;
+
+    let (secret_key, key_hex) = p2p::load_or_create_secret_key(
+        if config.iroh_secret_key_hex.trim().is_empty() {
+            None
+        } else {
+            Some(config.iroh_secret_key_hex.trim())
+        },
+    );
+    config.iroh_secret_key_hex = key_hex.clone();
+
+    let relay_url_clone = config.relay_url.clone();
+    let config_for_rt = config.clone();
+
+    runtime().block_on(async move {
+        let endpoint = p2p::bind_iroh_endpoint(secret_key, &relay_url_clone).await?;
+        let node_id = endpoint.id().to_string();
+
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()?;
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let trigger_notify = Arc::new(Notify::new());
+        let trusted_peers = Arc::new(RwLock::new(HashSet::<String>::new()));
+        let manifest = load_local_manifest(&config_for_rt.config_dir);
+        let manifest_lock = Arc::new(Mutex::new(manifest));
+
+        update_status(|s| {
+            s.running = true;
+            s.phase = "connecting".to_string();
+            s.ws_connected = false;
+            s.node_id = node_id.clone();
+            s.iroh_secret_key_hex = key_hex.clone();
+            s.active_transfer = None;
+            s.last_error = None;
+            s.warning = None;
+            if s.remote_state_revision < config_for_rt.last_applied_state_revision {
+                s.remote_state_revision = config_for_rt.last_applied_state_revision;
+            }
+        });
+
+        let session = Arc::new(ActiveSession {
+            config: config_for_rt.clone(),
+            auth_token,
+            http,
+            shutdown_tx,
+            trigger_notify: trigger_notify.clone(),
+            manifest_lock,
+            endpoint: endpoint.clone(),
+        });
+
+        {
+            let mut slot = session_slot()
+                .lock()
+                .map_err(|_| anyhow!("同步锁状态异常"))?;
+            *slot = Some(session.clone());
+        }
+
+        // Spawn iroh incoming P2P/relay file-serving loop (inside Tokio runtime)
+        let accept_handle = p2p::spawn_accept_loop(
+            endpoint.clone(),
+            PathBuf::from(&config_for_rt.library_root),
+            trusted_peers.clone(),
+            Some(trigger_notify.clone()),
+        );
+
+        // Spawn WebSocket listener + reconnect loop
+        let ws_session = session.clone();
+        let mut ws_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            run_ws_loop(ws_session, &mut ws_shutdown).await;
+        });
+
+        // Spawn main reconciliation + P2P sync loop
+        let sync_session = session.clone();
+        let mut sync_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            run_sync_loop(sync_session, trusted_peers, &mut sync_shutdown).await;
+            accept_handle.abort();
+        });
+
+        // Trigger first immediate sync pass
+        trigger_notify.notify_one();
+
+        Ok(get_status())
+    })
+}
+
+pub fn push_global_state(json_payload: String, known_revision: u64) -> Result<u64> {
+    let session = {
+        let slot = session_slot()
+            .lock()
+            .map_err(|_| anyhow!("同步锁状态异常"))?;
+        slot.clone()
+    }
+    .ok_or_else(|| anyhow!("云同步未开启"))?;
+
+    let enc_payload = crypto::encrypt_str(&session.config.family_key, &json_payload)?;
+    let url = format!("{}/api/v1/state/push", session.config.server_url);
+    let bearer = format!("Bearer {}", session.auth_token);
+    let req_body = PushGlobalStateReq {
+        device_id: session.config.device_id.clone(),
+        revision: known_revision + 1,
+        enc_payload,
+    };
+
+    let blob: GlobalStateBlobWire = runtime().block_on(async move {
+        let resp = session
+            .http
+            .post(&url)
+            .header("Authorization", bearer)
+            .json(&req_body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("推送全局状态失败: HTTP {}", resp.status().as_u16()));
+        }
+        Ok::<GlobalStateBlobWire, anyhow::Error>(resp.json().await?)
+    })?;
+
+    update_status(|s| {
+        if blob.revision > s.remote_state_revision {
+            s.remote_state_revision = blob.revision;
+        }
+    });
+    Ok(blob.revision)
+}
+
+pub fn emit_delete(rel_paths: Vec<String>) -> Result<u32> {
+    let session = {
+        let slot = session_slot()
+            .lock()
+            .map_err(|_| anyhow!("同步锁状态异常"))?;
+        slot.clone()
+    };
+
+    let Some(session) = session else {
+        return Ok(0);
+    };
+
+    if !session.config.sync_delete_enabled {
+        return Ok(0);
+    }
+
+    let normalized_targets: Vec<String> = rel_paths
+        .into_iter()
+        .map(|p| p.replace('\\', "/").trim_matches('/').to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+
+    if normalized_targets.is_empty() {
+        return Ok(0);
+    }
+
+    let mut marked = 0u32;
+    {
+        let mut mf = session
+            .manifest_lock
+            .lock()
+            .map_err(|_| anyhow!("本地清单锁异常"))?;
+        for entry in mf.entries.values_mut() {
+            let entry_rel = entry.rel_path.replace('\\', "/");
+            let matches = normalized_targets.iter().any(|t| {
+                entry_rel == *t || entry_rel.starts_with(&format!("{}/", t))
+            });
+            if matches && !entry.deleted {
+                entry.deleted = true;
+                entry.revision += 1;
+                marked += 1;
+            }
+        }
+        if marked > 0 {
+            save_local_manifest(&session.config.config_dir, &mf);
+        }
+    }
+
+    if marked > 0 {
+        session.trigger_notify.notify_one();
+    }
+    Ok(marked)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Background Loops (WebSocket Presence + Periodic/Triggered Sync Engine)
+// ─────────────────────────────────────────────────────────────────────────────
+
+async fn register_self_on_server(session: &ActiveSession) -> Result<SnapshotResponseWire> {
+    let enc_name = crypto::encrypt_str(&session.config.family_key, &session.config.device_name)?;
+    let raw_addr_json = serde_json::to_string(&session.endpoint.addr())?;
+    let enc_addr_json = crypto::encrypt_str(&session.config.family_key, &raw_addr_json)?;
+
+    let body = RegisterDeviceReq {
+        device_id: session.config.device_id.clone(),
+        enc_name,
+        node_id: session.endpoint.id().to_string(),
+        iroh_addr_json: enc_addr_json,
+        subscribed_categories: session.config.subscribed_categories.clone(),
+    };
+
+    let resp = session
+        .http
+        .post(format!("{}/api/v1/device/register", session.config.server_url))
+        .header("Authorization", format!("Bearer {}", session.auth_token))
+        .json(&body)
+        .send()
+        .await?;
+
+    if !resp.status().is_success() {
+        return Err(anyhow!("注册设备失败: HTTP {}", resp.status().as_u16()));
+    }
+    Ok(resp.json().await?)
+}
+
+fn build_ws_url(server_url: &str, token: &str, device_id: &str) -> String {
+    let base = if let Some(rest) = server_url.strip_prefix("https://") {
+        format!("wss://{}", rest)
+    } else if let Some(rest) = server_url.strip_prefix("http://") {
+        format!("ws://{}", rest)
+    } else {
+        format!("ws://{}", server_url)
+    };
+    format!(
+        "{}/api/v1/ws?token={}&device_id={}",
+        base.trim_end_matches('/'),
+        urlencoding::encode(token),
+        urlencoding::encode(device_id),
+    )
+}
+
+async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Receiver<bool>) {
+    let mut backoff_secs = 2u64;
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        // Always register before opening WS so server immediately flips `online = true`
+        if let Err(e) = register_self_on_server(&session).await {
+            update_status(|s| {
+                s.ws_connected = false;
+                s.phase = "error".to_string();
+                s.last_error = Some(format!("连接服务器失败: {}", e));
+            });
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                _ = shutdown_rx.changed() => { break; }
+            }
+            backoff_secs = (backoff_secs * 2).min(30);
+            continue;
+        }
+
+        let ws_url = build_ws_url(
+            &session.config.server_url,
+            &session.auth_token,
+            &session.config.device_id,
+        );
+
+        match tokio_tungstenite::connect_async(&ws_url).await {
+            Ok((ws_stream, _)) => {
+                backoff_secs = 2;
+                update_status(|s| {
+                    s.ws_connected = true;
+                    s.last_error = None;
+                    if s.phase == "connecting" || s.phase == "error" {
+                        s.phase = "idle".to_string();
+                    }
+                });
+                // Trigger sync immediately once online
+                session.trigger_notify.notify_one();
+
+                let (mut writer, mut reader) = ws_stream.split();
+                let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
+                ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            let _ = writer.close().await;
+                            return;
+                        }
+                        _ = ping_interval.tick() => {
+                            if writer.send(WsMessage::Text("ping".into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        incoming = reader.next() => {
+                            match incoming {
+                                Some(Ok(WsMessage::Text(txt))) => {
+                                    if let Ok(ev) = serde_json::from_str::<WsPushEventWire>(&txt) {
+                                        let is_self_ev = ev.device_id.as_deref() == Some(&session.config.device_id);
+                                        if !is_self_ev || ev.event == "device_online" || ev.event == "device_offline" {
+                                            session.trigger_notify.notify_one();
+                                        }
+                                    }
+                                }
+                                Some(Ok(WsMessage::Close(_))) | None => break,
+                                Some(Err(_)) => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+
+                update_status(|s| {
+                    s.ws_connected = false;
+                });
+            }
+            Err(e) => {
+                update_status(|s| {
+                    s.ws_connected = false;
+                    s.last_error = Some(format!("实时通道连接失败: {}", e));
+                });
+            }
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+            _ = shutdown_rx.changed() => { break; }
+        }
+        backoff_secs = (backoff_secs * 2).min(30);
+    }
+}
+
+async fn run_sync_loop(
+    session: Arc<ActiveSession>,
+    trusted_peers: Arc<RwLock<HashSet<String>>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    let mut last_addr_json = String::new();
+    let mut periodic = tokio::time::interval(Duration::from_secs(30));
+    periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => { break; }
+            _ = session.trigger_notify.notified() => {}
+            _ = periodic.tick() => {}
+        }
+
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        // Refresh our iroh endpoint addr on coordinator if direct/relay addrs updated
+        if let Ok(cur_addr) = serde_json::to_string(&session.endpoint.addr()) {
+            if cur_addr != last_addr_json {
+                if register_self_on_server(&session).await.is_ok() {
+                    last_addr_json = cur_addr;
+                }
+            }
+        }
+
+        if let Err(e) = perform_sync_cycle(&session, &trusted_peers).await {
+            update_status(|s| {
+                s.phase = "error".to_string();
+                s.active_transfer = None;
+                s.last_error = Some(e.to_string());
+            });
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Core Sync Reconciliation Cycle
+// ─────────────────────────────────────────────────────────────────────────────
+
+async fn perform_sync_cycle(
+    session: &ActiveSession,
+    trusted_peers: &Arc<RwLock<HashSet<String>>>,
+) -> Result<()> {
+    let cfg = &session.config;
+    let lib_root = PathBuf::from(&cfg.library_root);
+    let subscribed: HashSet<String> = cfg.subscribed_categories.iter().cloned().collect();
+
+    update_status(|s| {
+        s.phase = "syncing".to_string();
+        s.last_error = None;
+    });
+
+    // 1. Scan local disk (blocking IO offloaded to blocking thread pool)
+    let lib_root_scan = lib_root.clone();
+    let subscribed_scan = subscribed.clone();
+    let manifest_lock_scan = session.manifest_lock.clone();
+    let sync_delete_enabled = cfg.sync_delete_enabled;
+    let config_dir_scan = cfg.config_dir.clone();
+
+    let (present_ids, mutations, warning_msg) = tokio::task::spawn_blocking(move || {
+        scan_and_diff_local(
+            &lib_root_scan,
+            &config_dir_scan,
+            &subscribed_scan,
+            sync_delete_enabled,
+            &manifest_lock_scan,
+        )
+    })
+    .await??;
+
+    update_status(|s| {
+        s.warning = warning_msg.clone();
+    });
+
+    // 2. Encrypt local mutations and push manifest to coordinator
+    let mut wire_mutations = Vec::with_capacity(mutations.len());
+    for entry in mutations {
+        let meta = DecryptedItemMeta {
+            rel_path: entry.rel_path,
+            title: entry.title,
+            sidecars: entry.sidecars,
+        };
+        let enc_meta = crypto::encrypt_json(&cfg.family_key, &meta)?;
+        wire_mutations.push(IncomingManifestItemReq {
+            item_id: entry.item_id,
+            category: entry.category,
+            content_hash: entry.content_hash,
+            size_bytes: entry.size_bytes,
+            is_dir: entry.is_dir,
+            revision: entry.revision,
+            deleted: entry.deleted,
+            enc_meta,
+        });
+    }
+
+    let push_req = PushManifestReq {
+        device_id: cfg.device_id.clone(),
+        present_item_ids: present_ids,
+        mutations: wire_mutations,
+    };
+
+    let resp = session
+        .http
+        .post(format!("{}/api/v1/manifest/push", cfg.server_url))
+        .header("Authorization", format!("Bearer {}", session.auth_token))
+        .json(&push_req)
+        .send()
+        .await?;
+
+    if !resp.status().is_success() {
+        return Err(anyhow!("同步目录清单失败: HTTP {}", resp.status().as_u16()));
+    }
+    let snapshot: SnapshotResponseWire = resp.json().await?;
+
+    // 3. Update trusted peer whitelist & decrypt device table
+    let mut device_infos = Vec::new();
+    let mut device_name_map: HashMap<String, String> = HashMap::new();
+    let mut online_peer_addrs: HashMap<String, String> = HashMap::new();
+
+    {
+        let mut peer_set = trusted_peers.write().await;
+        for dev in &snapshot.devices {
+            if !dev.node_id.is_empty() {
+                peer_set.insert(dev.node_id.clone());
+            }
+        }
+    }
+
+    for dev in &snapshot.devices {
+        let name = crypto::decrypt_str(&cfg.family_key, &dev.enc_name)
+            .unwrap_or_else(|_| "未知设备".to_string());
+        device_name_map.insert(dev.device_id.clone(), name.clone());
+
+        if dev.online && dev.device_id != cfg.device_id {
+            if let Ok(plain_addr) = crypto::decrypt_str(&cfg.family_key, &dev.iroh_addr_json) {
+                online_peer_addrs.insert(dev.device_id.clone(), plain_addr);
+            } else if dev.iroh_addr_json.trim_start().starts_with('{') {
+                online_peer_addrs.insert(dev.device_id.clone(), dev.iroh_addr_json.clone());
+            }
+        }
+
+        device_infos.push(SyncDeviceInfo {
+            device_id: dev.device_id.clone(),
+            name,
+            online: dev.online,
+            last_seen_ms: dev.last_seen_ms,
+            subscribed_categories: dev.subscribed_categories.clone(),
+            is_self: dev.device_id == cfg.device_id,
+        });
+    }
+    device_infos.sort_by(|a, b| b.is_self.cmp(&a.is_self).then_with(|| b.online.cmp(&a.online)));
+
+    // 4. Decrypt remote GlobalState if newer than local
+    if let Some(gs) = &snapshot.global_state {
+        let current_known_rev = get_status().remote_state_revision;
+        if gs.revision > current_known_rev && gs.updated_by != cfg.device_id {
+            if let Ok(plain_json) = crypto::decrypt_str(&cfg.family_key, &gs.enc_payload) {
+                update_status(|s| {
+                    s.remote_state_revision = gs.revision;
+                    s.remote_state_json = Some(plain_json);
+                });
+            }
+        } else if gs.revision > current_known_rev {
+            update_status(|s| {
+                s.remote_state_revision = gs.revision;
+            });
+        }
+    }
+
+    // 5. Reconcile remote items: apply tombstones first, then build transfer queue with live per-item progress
+    let mut pending_offline: Vec<PendingOfflineItem> = Vec::new();
+    let mut wifi_wait_tasks: Vec<SyncTransferItem> = Vec::new();
+    let mut tombstone_mutated = false;
+
+    struct PullJob {
+        item: CatalogItemWire,
+        meta: DecryptedItemMeta,
+        /// (device_id, device_name, addr_json) sorted with desktop PCs first
+        online_holders: Vec<(String, String, String)>,
+        holder_names: Vec<String>,
+    }
+
+    let mut pull_jobs: Vec<PullJob> = Vec::new();
+
+    for item in &snapshot.items {
+        if !subscribed.contains(&item.category) {
+            continue;
+        }
+        let Ok(meta) = crypto::decrypt_json::<DecryptedItemMeta>(&cfg.family_key, &item.enc_meta)
+        else {
+            continue;
+        };
+
+        let local_entry_opt = {
+            session
+                .manifest_lock
+                .lock()
+                .ok()
+                .and_then(|mf| mf.entries.get(&item.item_id).cloned())
+        };
+
+        // 5a. Remote deletion tombstone
+        if item.deleted {
+            if cfg.sync_delete_enabled {
+                let local_rev = local_entry_opt.as_ref().map(|e| e.revision).unwrap_or(0);
+                let already_deleted = local_entry_opt.as_ref().map(|e| e.deleted).unwrap_or(false);
+                if item.revision >= local_rev && !already_deleted {
+                    if apply_remote_delete(&lib_root, &meta, cfg.use_local_trash).is_ok() {
+                        tombstone_mutated = true;
+                    }
+                    if let Ok(mut mf) = session.manifest_lock.lock() {
+                        mf.entries.insert(
+                            item.item_id.clone(),
+                            LocalManifestEntry {
+                                item_id: item.item_id.clone(),
+                                category: item.category.clone(),
+                                rel_path: meta.rel_path.clone(),
+                                title: meta.title.clone(),
+                                content_hash: item.content_hash.clone(),
+                                size_bytes: item.size_bytes,
+                                modified_ms: util::now_ms(),
+                                is_dir: item.is_dir,
+                                sidecars: meta.sidecars.clone(),
+                                revision: item.revision,
+                                deleted: true,
+                            },
+                        );
+                        save_local_manifest(&cfg.config_dir, &mf);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 5b. Check if we already have this exact version locally
+        let target_abs = lib_root.join(&meta.rel_path);
+        let already_have = match &local_entry_opt {
+            Some(local) => {
+                !local.deleted
+                    && local.content_hash == item.content_hash
+                    && target_abs.exists()
+            }
+            None => false,
+        };
+        if already_have {
+            continue;
+        }
+
+        // 5c. Find online holders vs offline holders (prefer desktop PC holders first)
+        let mut online_holders: Vec<(String, String, String)> = Vec::new();
+        let mut holder_names: Vec<String> = Vec::new();
+        for h_id in &item.holders {
+            if h_id == &cfg.device_id {
+                continue;
+            }
+            let h_name = device_name_map
+                .get(h_id)
+                .cloned()
+                .unwrap_or_else(|| "其他设备".to_string());
+            if !holder_names.contains(&h_name) {
+                holder_names.push(h_name.clone());
+            }
+            if let Some(addr_json) = online_peer_addrs.get(h_id) {
+                online_holders.push((h_id.clone(), h_name, addr_json.clone()));
+            }
+        }
+        // Prefer desktop Windows PC holders over background-prone mobile devices
+        online_holders.sort_by(|a, b| {
+            let a_win = a.0.starts_with("win_");
+            let b_win = b.0.starts_with("win_");
+            b_win.cmp(&a_win)
+        });
+
+        if online_holders.is_empty() {
+            pending_offline.push(PendingOfflineItem {
+                item_id: item.item_id.clone(),
+                category: item.category.clone(),
+                title: meta.title.clone(),
+                rel_path: meta.rel_path.clone(),
+                size_bytes: item.size_bytes,
+                holder_names,
+            });
+        } else if cfg.max_auto_pull_bytes > 0 && item.size_bytes > cfg.max_auto_pull_bytes {
+            let primary_source = online_holders
+                .first()
+                .map(|h| h.1.clone())
+                .unwrap_or_default();
+            wifi_wait_tasks.push(SyncTransferItem {
+                item_id: item.item_id.clone(),
+                category: item.category.clone(),
+                title: meta.title.clone(),
+                rel_path: meta.rel_path.clone(),
+                state: "wifi_wait".to_string(),
+                transferred_bytes: 0,
+                total_bytes: item.size_bytes,
+                speed_bps: 0,
+                source_device: primary_source,
+                error: Some("等待 Wi-Fi（移动流量已暂缓拉取大文件）".to_string()),
+                updated_at_ms: util::now_ms(),
+            });
+        } else {
+            pull_jobs.push(PullJob {
+                item: item.clone(),
+                meta,
+                online_holders,
+                holder_names,
+            });
+        }
+    }
+
+    // Update devices, offline list, and initialize full download-style transfer queue before pulling
+    let now_ts = util::now_ms();
+    update_status(|s| {
+        s.devices = device_infos.clone();
+        s.pending_offline_items = pending_offline.clone();
+        if tombstone_mutated {
+            s.library_changed_seq += 1;
+        }
+        // Retain up to 25 recently completed items from this session
+        let mut recent_completed: Vec<SyncTransferItem> = s
+            .transfer_tasks
+            .iter()
+            .filter(|t| t.state == "completed")
+            .cloned()
+            .collect();
+        recent_completed.truncate(25);
+
+        let mut next_tasks: Vec<SyncTransferItem> = Vec::new();
+        for job in &pull_jobs {
+            let primary_source = job
+                .online_holders
+                .first()
+                .map(|h| h.1.clone())
+                .unwrap_or_default();
+            next_tasks.push(SyncTransferItem {
+                item_id: job.item.item_id.clone(),
+                category: job.item.category.clone(),
+                title: job.meta.title.clone(),
+                rel_path: job.meta.rel_path.clone(),
+                state: "queued".to_string(),
+                transferred_bytes: 0,
+                total_bytes: job.item.size_bytes,
+                speed_bps: 0,
+                source_device: primary_source,
+                error: None,
+                updated_at_ms: now_ts,
+            });
+        }
+        for off in &pending_offline {
+            next_tasks.push(SyncTransferItem {
+                item_id: off.item_id.clone(),
+                category: off.category.clone(),
+                title: off.title.clone(),
+                rel_path: off.rel_path.clone(),
+                state: "offline".to_string(),
+                transferred_bytes: 0,
+                total_bytes: off.size_bytes,
+                speed_bps: 0,
+                source_device: off.holder_names.join(" / "),
+                error: None,
+                updated_at_ms: now_ts,
+            });
+        }
+        for w in &wifi_wait_tasks {
+            next_tasks.push(w.clone());
+        }
+        for done in recent_completed {
+            if !next_tasks.iter().any(|t| t.item_id == done.item_id) {
+                next_tasks.push(done);
+            }
+        }
+        s.transfer_tasks = next_tasks;
+    });
+
+    // 5d. Execute pull jobs one by one with live per-item byte progress & instant shelf refresh
+    let total_jobs = pull_jobs.len();
+    for (job_idx, job) in pull_jobs.into_iter().enumerate() {
+        let item = job.item;
+        let meta = job.meta;
+        let target_abs = lib_root.join(&meta.rel_path);
+
+        update_status(|s| {
+            s.active_transfer = Some(format!(
+                "正在同步 ({}/{}) {}",
+                job_idx + 1,
+                total_jobs,
+                meta.title
+            ));
+            if let Some(t) = s.transfer_tasks.iter_mut().find(|t| t.item_id == item.item_id) {
+                t.state = "downloading".to_string();
+                t.error = None;
+                t.updated_at_ms = util::now_ms();
+            }
+        });
+
+        let mut pulled = false;
+        let mut last_err_msg: Option<String> = None;
+
+        for (_, holder_name, peer_addr_json) in &job.online_holders {
+            let item_id_cb = item.item_id.clone();
+            let holder_cb = holder_name.clone();
+            update_status(|s| {
+                if let Some(t) = s.transfer_tasks.iter_mut().find(|t| t.item_id == item_id_cb) {
+                    t.source_device = holder_cb.clone();
+                    t.transferred_bytes = 0;
+                    t.speed_bps = 0;
+                }
+            });
+
+            match p2p::pull_item_from_peer(
+                &session.endpoint,
+                peer_addr_json,
+                &lib_root,
+                &meta.rel_path,
+                &item.content_hash,
+                item.is_dir,
+                meta.sidecars.clone(),
+                |done_bytes, total_bytes, speed_bps| {
+                    update_status(|s| {
+                        if let Some(t) =
+                            s.transfer_tasks.iter_mut().find(|t| t.item_id == item_id_cb)
+                        {
+                            t.transferred_bytes = done_bytes;
+                            if total_bytes > 0 {
+                                t.total_bytes = total_bytes;
+                            }
+                            t.speed_bps = speed_bps;
+                            t.updated_at_ms = util::now_ms();
+                        }
+                    });
+                },
+            )
+            .await
+            {
+                Ok(()) => {
+                    pulled = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err_msg = Some(e.to_string());
+                }
+            }
+        }
+
+        if pulled {
+            let mod_ms = fs::metadata(&target_abs)
+                .map(|m| util::modified_ms(&m))
+                .unwrap_or_else(|_| util::now_ms());
+
+            if let Ok(mut mf) = session.manifest_lock.lock() {
+                mf.entries.insert(
+                    item.item_id.clone(),
+                    LocalManifestEntry {
+                        item_id: item.item_id.clone(),
+                        category: item.category.clone(),
+                        rel_path: meta.rel_path.clone(),
+                        title: meta.title.clone(),
+                        content_hash: item.content_hash.clone(),
+                        size_bytes: item.size_bytes,
+                        modified_ms: mod_ms,
+                        is_dir: item.is_dir,
+                        sidecars: meta.sidecars.clone(),
+                        revision: item.revision,
+                        deleted: false,
+                    },
+                );
+                save_local_manifest(&cfg.config_dir, &mf);
+            }
+
+            // Immediately mark completed & bump library_changed_seq so UI displays this item right away
+            update_status(|s| {
+                s.library_changed_seq += 1;
+                if let Some(t) = s.transfer_tasks.iter_mut().find(|t| t.item_id == item.item_id) {
+                    t.state = "completed".to_string();
+                    t.transferred_bytes = t.total_bytes.max(item.size_bytes);
+                    t.speed_bps = 0;
+                    t.error = None;
+                    t.updated_at_ms = util::now_ms();
+                }
+            });
+
+            // Register ourselves as a mesh holder on coordinator
+            let _ = session
+                .http
+                .post(format!("{}/api/v1/manifest/ack_holder", cfg.server_url))
+                .header("Authorization", format!("Bearer {}", session.auth_token))
+                .json(&AckHolderReq {
+                    device_id: cfg.device_id.clone(),
+                    item_id: item.item_id.clone(),
+                })
+                .send()
+                .await;
+        } else {
+            let err_text = last_err_msg.unwrap_or_else(|| "对端响应超时，点击重试".to_string());
+            update_status(|s| {
+                if let Some(t) = s.transfer_tasks.iter_mut().find(|t| t.item_id == item.item_id) {
+                    t.state = "failed".to_string();
+                    t.speed_bps = 0;
+                    t.error = Some(err_text.clone());
+                    t.updated_at_ms = util::now_ms();
+                }
+            });
+            pending_offline.push(PendingOfflineItem {
+                item_id: item.item_id.clone(),
+                category: item.category.clone(),
+                title: meta.title.clone(),
+                rel_path: meta.rel_path.clone(),
+                size_bytes: item.size_bytes,
+                holder_names: job.holder_names,
+            });
+        }
+    }
+
+    update_status(|s| {
+        s.phase = "idle".to_string();
+        s.active_transfer = None;
+        s.last_sync_ms = util::now_ms();
+        s.devices = device_infos;
+        s.pending_offline_items = pending_offline;
+    });
+
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Local Disk Scanner, Fast BLAKE3 Cache & Mass-Delete Circuit Breaker
+// ─────────────────────────────────────────────────────────────────────────────
+
+struct ScannedItem {
+    item_id: String,
+    category: String,
+    rel_path: String,
+    title: String,
+    abs_path: PathBuf,
+    size_bytes: u64,
+    modified_ms: i64,
+    is_dir: bool,
+    sidecars: Vec<String>,
+}
+
+fn scan_local_sync_items(
+    library_root: &Path,
+    subscribed: &HashSet<String>,
+) -> Vec<ScannedItem> {
+    let mut out = Vec::new();
+    if !library_root.is_dir() {
+        return out;
+    }
+
+    // 1. Music
+    if subscribed.contains("music") {
+        let music_dir = if library_root.join("Music").is_dir() {
+            Some(library_root.join("Music"))
+        } else if library_root.join("音乐").is_dir() {
+            Some(library_root.join("音乐"))
+        } else {
+            None
+        };
+        if let Some(dir) = music_dir {
+            for entry in WalkDir::new(&dir)
+                .into_iter()
+                .filter_entry(|e| !util::is_hidden_or_junk(&e.file_name().to_string_lossy()))
+                .flatten()
+            {
+                let p = entry.path();
+                if p.is_file() && util::is_audio_ext(p) {
+                    if let Ok(m) = fs::metadata(p) {
+                        let rel = util::normalize_rel_path(library_root, p);
+                        let title = p
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| rel.clone());
+                        let mut sidecars = Vec::new();
+                        let lrc = p.with_extension("lrc");
+                        if lrc.is_file() {
+                            sidecars.push(util::normalize_rel_path(library_root, &lrc));
+                        }
+                        if let Some(cov) = util::find_sibling_cover(p) {
+                            let cov_rel = util::normalize_rel_path(library_root, Path::new(&cov));
+                            if !sidecars.contains(&cov_rel) {
+                                sidecars.push(cov_rel);
+                            }
+                        }
+                        out.push(ScannedItem {
+                            item_id: util::make_stable_id("sync_m", &rel),
+                            category: "music".to_string(),
+                            rel_path: rel,
+                            title,
+                            abs_path: p.to_path_buf(),
+                            size_bytes: m.len(),
+                            modified_ms: util::modified_ms(&m),
+                            is_dir: false,
+                            sidecars,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Novels
+    if subscribed.contains("novel") {
+        let novels_dir = if library_root.join("Novels").is_dir() {
+            Some(library_root.join("Novels"))
+        } else if library_root.join("小说").is_dir() {
+            Some(library_root.join("小说"))
+        } else {
+            None
+        };
+        if let Some(dir) = novels_dir {
+            for entry in WalkDir::new(&dir)
+                .into_iter()
+                .filter_entry(|e| !util::is_hidden_or_junk(&e.file_name().to_string_lossy()))
+                .flatten()
+            {
+                let p = entry.path();
+                if p.is_file() && util::is_novel_ext(p).is_some() {
+                    if let Ok(m) = fs::metadata(p) {
+                        let rel = util::normalize_rel_path(library_root, p);
+                        let title = p
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| rel.clone());
+                        let mut sidecars = Vec::new();
+                        if let Some(cov) = util::find_sibling_cover(p) {
+                            sidecars.push(util::normalize_rel_path(library_root, Path::new(&cov)));
+                        }
+                        out.push(ScannedItem {
+                            item_id: util::make_stable_id("sync_n", &rel),
+                            category: "novel".to_string(),
+                            rel_path: rel,
+                            title,
+                            abs_path: p.to_path_buf(),
+                            size_bytes: m.len(),
+                            modified_ms: util::modified_ms(&m),
+                            is_dir: false,
+                            sidecars,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Comics (sync at ComicVolume granularity: each CBZ or scatter-image folder)
+    if subscribed.contains("comic") {
+        let comics_dir = if library_root.join("Comics").is_dir() {
+            Some(library_root.join("Comics"))
+        } else if library_root.join("漫画").is_dir() {
+            Some(library_root.join("漫画"))
+        } else {
+            None
+        };
+        if let Some(dir) = comics_dir {
+            let series_list = comic::scan_comics_dir(library_root, &dir);
+            for series in series_list {
+                let multi = series.volumes.len() > 1;
+                for vol in series.volumes {
+                    let abs = PathBuf::from(&vol.abs_path);
+                    let is_dir = vol.kind == "dir";
+                    let (size_bytes, mod_ms) = if is_dir {
+                        dir_size_and_latest_mtime(&abs)
+                    } else {
+                        fs::metadata(&abs)
+                            .map(|m| (m.len(), util::modified_ms(&m)))
+                            .unwrap_or((0, 0))
+                    };
+                    let title = if multi {
+                        format!("{} · {}", series.title, vol.title)
+                    } else {
+                        series.title.clone()
+                    };
+                    out.push(ScannedItem {
+                        item_id: util::make_stable_id("sync_c", &vol.rel_path),
+                        category: "comic".to_string(),
+                        rel_path: vol.rel_path,
+                        title,
+                        abs_path: abs,
+                        size_bytes,
+                        modified_ms: mod_ms,
+                        is_dir,
+                        sidecars: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn dir_size_and_latest_mtime(dir: &Path) -> (u64, i64) {
+    let mut total_size = 0u64;
+    let mut latest = 0i64;
+    for entry in WalkDir::new(dir).into_iter().flatten() {
+        if entry.file_type().is_file() {
+            if let Ok(m) = entry.metadata() {
+                total_size = total_size.saturating_add(m.len());
+                latest = latest.max(util::modified_ms(&m));
+            }
+        }
+    }
+    (total_size, latest)
+}
+
+fn hash_file_blake3(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn hash_dir_blake3(dir: &Path) -> Result<String> {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in WalkDir::new(dir).into_iter().flatten() {
+        if entry.file_type().is_file() {
+            let rel = util::normalize_rel_path(dir, entry.path());
+            files.push((rel, entry.path().to_path_buf()));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    for (rel, abs) in files {
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        if let Ok(mut f) = File::open(&abs) {
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+        }
+        hasher.update(b"\n");
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn scan_and_diff_local(
+    library_root: &Path,
+    config_dir: &str,
+    subscribed: &HashSet<String>,
+    sync_delete_enabled: bool,
+    manifest_lock: &Arc<Mutex<LocalManifestFile>>,
+) -> Result<(Vec<String>, Vec<LocalManifestEntry>, Option<String>)> {
+    let scanned = scan_local_sync_items(library_root, subscribed);
+    let scanned_map: HashMap<String, ScannedItem> = scanned
+        .into_iter()
+        .map(|s| (s.item_id.clone(), s))
+        .collect();
+
+    let mut mf = manifest_lock
+        .lock()
+        .map_err(|_| anyhow!("本地清单锁异常"))?;
+
+    let mut mutations: Vec<LocalManifestEntry> = Vec::new();
+    let mut present_ids: Vec<String> = Vec::with_capacity(scanned_map.len());
+    let mut dirty = false;
+
+    // 1. Check present items: compute BLAKE3 only when new or modified
+    for (id, item) in &scanned_map {
+        present_ids.push(id.clone());
+        let needs_rehash = match mf.entries.get(id) {
+            Some(prev) => {
+                prev.deleted
+                    || prev.size_bytes != item.size_bytes
+                    || prev.modified_ms != item.modified_ms
+                    || prev.sidecars != item.sidecars
+            }
+            None => true,
+        };
+
+        if needs_rehash {
+            let hash = if item.is_dir {
+                hash_dir_blake3(&item.abs_path).unwrap_or_default()
+            } else {
+                hash_file_blake3(&item.abs_path).unwrap_or_default()
+            };
+            if hash.is_empty() {
+                continue;
+            }
+            let prev_rev = mf.entries.get(id).map(|e| e.revision).unwrap_or(0);
+            let prev_hash = mf
+                .entries
+                .get(id)
+                .map(|e| e.content_hash.as_str())
+                .unwrap_or("");
+            let prev_deleted = mf.entries.get(id).map(|e| e.deleted).unwrap_or(true);
+            let next_rev = if prev_deleted || prev_hash != hash || prev_rev == 0 {
+                prev_rev + 1
+            } else {
+                prev_rev
+            };
+
+            let entry = LocalManifestEntry {
+                item_id: item.item_id.clone(),
+                category: item.category.clone(),
+                rel_path: item.rel_path.clone(),
+                title: item.title.clone(),
+                content_hash: hash,
+                size_bytes: item.size_bytes,
+                modified_ms: item.modified_ms,
+                is_dir: item.is_dir,
+                sidecars: item.sidecars.clone(),
+                revision: next_rev,
+                deleted: false,
+            };
+            mf.entries.insert(id.clone(), entry.clone());
+            mutations.push(entry);
+            dirty = true;
+        } else if let Some(existing) = mf.entries.get(id) {
+            // Also include in mutations if we want server to know about it (idempotent on server)
+            mutations.push(existing.clone());
+        }
+    }
+
+    // 2. Detect missing items (potential local deletions) with .sync-root & 30% mass-delete protection
+    let mut warning: Option<String> = None;
+    let prev_alive_ids: Vec<String> = mf
+        .entries
+        .iter()
+        .filter(|(_, e)| !e.deleted && subscribed.contains(&e.category))
+        .map(|(k, _)| k.clone())
+        .collect();
+    let missing_ids: Vec<String> = prev_alive_ids
+        .iter()
+        .filter(|id| !scanned_map.contains_key(*id))
+        .cloned()
+        .collect();
+
+    if !missing_ids.is_empty() && sync_delete_enabled {
+        let has_sentinel = library_root.join(".sync-root").is_file();
+        if !has_sentinel {
+            warning = Some("未检测到 .sync-root 标识文件，已暂停删除同步以防磁盘未挂载导致误删".to_string());
+        } else if prev_alive_ids.len() >= 10 && missing_ids.len() * 100 >= prev_alive_ids.len() * 30
+        {
+            warning = Some(format!(
+                "检测到批量消失 {}/{} 个媒体文件（超过 30% 熔断阈值），已保护性暂停删除同步",
+                missing_ids.len(),
+                prev_alive_ids.len()
+            ));
+        } else {
+            for id in missing_ids {
+                if let Some(entry) = mf.entries.get_mut(&id) {
+                    entry.deleted = true;
+                    entry.revision += 1;
+                    mutations.push(entry.clone());
+                    dirty = true;
+                }
+            }
+        }
+    }
+
+    // Also include explicit tombstones already marked deleted in manifest so coordinator receives them
+    for entry in mf.entries.values() {
+        if entry.deleted && subscribed.contains(&entry.category) {
+            if !mutations.iter().any(|m| m.item_id == entry.item_id) {
+                mutations.push(entry.clone());
+            }
+        }
+    }
+
+    if dirty {
+        save_local_manifest(config_dir, &mf);
+    }
+
+    Ok((present_ids, mutations, warning))
+}
+
+fn apply_remote_delete(
+    library_root: &Path,
+    meta: &DecryptedItemMeta,
+    use_local_trash: bool,
+) -> Result<()> {
+    let mut targets = vec![meta.rel_path.clone()];
+    for sc in &meta.sidecars {
+        targets.push(sc.clone());
+    }
+
+    for rel in targets {
+        let abs = library_root.join(&rel);
+        if !abs.exists() || !util::is_inside_root(library_root, &abs) {
+            continue;
+        }
+        if use_local_trash {
+            let trash_dir = library_root.join(".trash");
+            let _ = fs::create_dir_all(&trash_dir);
+            let name = abs
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "item".to_string());
+            let dest = trash_dir.join(format!("{}_{}", util::now_ms(), name));
+            if fs::rename(&abs, &dest).is_err() {
+                if abs.is_dir() {
+                    let _ = fs::remove_dir_all(&abs);
+                } else {
+                    let _ = fs::remove_file(&abs);
+                }
+            }
+        } else if abs.is_dir() {
+            let _ = fs::remove_dir_all(&abs);
+        } else {
+            let _ = fs::remove_file(&abs);
+        }
+    }
+
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Unit & Integration Tests
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crypto_roundtrip_and_pairing_uri() {
+        let key = crypto::generate_family_key();
+        let token = crypto::derive_auth_token(&key).unwrap();
+        assert_eq!(token.len(), 64);
+
+        let ct = crypto::encrypt_str(&key, "我的小说《三体》.epub").unwrap();
+        assert_ne!(ct, "我的小说《三体》.epub");
+        let pt = crypto::decrypt_str(&key, &ct).unwrap();
+        assert_eq!(pt, "我的小说《三体》.epub");
+
+        let uri = crypto::build_pairing_uri("http://example.com:18443/", "http://example.com:18444/", &key);
+        let (s, r, k) = crypto::parse_pairing_uri(&uri).unwrap();
+        assert_eq!(s, "http://example.com:18443");
+        assert_eq!(r, "http://example.com:18444");
+        assert_eq!(k, key);
+    }
+
+    #[test]
+    fn wrong_key_cannot_decrypt() {
+        let k1 = crypto::generate_family_key();
+        let k2 = crypto::generate_family_key();
+        let ct = crypto::encrypt_str(&k1, "secret metadata").unwrap();
+        assert!(crypto::decrypt_str(&k2, &ct).is_err());
+    }
+
+    #[test]
+    #[ignore]
+    fn live_p2p_and_coordinator_roundtrip() {
+        let server_url = std::env::var("AIO_TEST_SERVER").expect("AIO_TEST_SERVER required");
+        let relay_url = std::env::var("AIO_TEST_RELAY").expect("AIO_TEST_RELAY required");
+
+        // 1. Verify coordinator & relay health endpoints
+        let health = test_server(&server_url, &relay_url).unwrap();
+        assert!(health.coordinator_ok, "Coordinator not OK: {}", health.message);
+        assert!(health.relay_ok, "Relay not OK: {}", health.message);
+
+        // 2. Verify two iroh endpoints connect via custom VPS relay & transfer a file with BLAKE3 check
+        let tmp = std::env::temp_dir().join(format!("aio_p2p_test_{}", util::now_ms()));
+        let dir_a = tmp.join("peer_a");
+        let dir_b = tmp.join("peer_b");
+        fs::create_dir_all(dir_a.join("Novels")).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let payload = "第一章 星海启程\nAiO 端到端加密与 P2P 同步实测内容！".repeat(256);
+        let src_file = dir_a.join("Novels").join("test_book.txt");
+        fs::write(&src_file, payload.as_bytes()).unwrap();
+        let expected_hash = hash_file_blake3(&src_file).unwrap();
+
+        runtime().block_on(async {
+            let (sk_a, _) = p2p::load_or_create_secret_key(None);
+            let (sk_b, _) = p2p::load_or_create_secret_key(None);
+            let ep_a = p2p::bind_iroh_endpoint(sk_a, &relay_url).await.unwrap();
+            let ep_b = p2p::bind_iroh_endpoint(sk_b, &relay_url).await.unwrap();
+
+            let trusted = Arc::new(RwLock::new(HashSet::from([ep_b.id().to_string()])));
+            let accept_handle = p2p::spawn_accept_loop(ep_a.clone(), dir_a.clone(), trusted, None);
+
+            let addr_a_json = serde_json::to_string(&ep_a.addr()).unwrap();
+            p2p::pull_item_from_peer(
+                &ep_b,
+                &addr_a_json,
+                &dir_b,
+                "Novels/test_book.txt",
+                &expected_hash,
+                false,
+                vec![],
+                |_, _, _| {},
+            )
+            .await
+            .unwrap();
+
+            accept_handle.abort();
+            ep_a.close().await;
+            ep_b.close().await;
+        });
+
+        let pulled_bytes = fs::read(dir_b.join("Novels").join("test_book.txt")).unwrap();
+        assert_eq!(pulled_bytes, payload.as_bytes());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_start_sync_from_non_tokio_thread() {
+        let server_url = std::env::var("AIO_TEST_SERVER").expect("AIO_TEST_SERVER required");
+        let relay_url = std::env::var("AIO_TEST_RELAY").expect("AIO_TEST_RELAY required");
+        let tmp = std::env::temp_dir().join(format!("aio_start_test_{}", util::now_ms()));
+        let lib = tmp.join("Library");
+        let cfg_dir = tmp.join("config");
+        fs::create_dir_all(lib.join("Novels")).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(lib.join(".sync-root"), "AiO").unwrap();
+
+        let key = crypto::generate_family_key();
+        let snap = start_sync(SyncStartConfig {
+            device_id: "test_dev_1".to_string(),
+            device_name: "Test PC".to_string(),
+            iroh_secret_key_hex: String::new(),
+            server_url,
+            relay_url,
+            family_key: key,
+            library_root: lib.to_string_lossy().to_string(),
+            config_dir: cfg_dir.to_string_lossy().to_string(),
+            subscribed_categories: vec!["novel".to_string(), "comic".to_string(), "music".to_string()],
+            sync_delete_enabled: true,
+            use_local_trash: true,
+            last_applied_state_revision: 0,
+            max_auto_pull_bytes: 0,
+        })
+        .unwrap();
+
+        assert!(snap.running);
+        assert!(!snap.node_id.is_empty());
+        assert_eq!(snap.iroh_secret_key_hex.len(), 64);
+
+        // Wait up to 4s for WebSocket online registration & first sync cycle
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(500));
+            let st = get_status();
+            if st.ws_connected && !st.devices.is_empty() {
+                break;
+            }
+        }
+        let st = get_status();
+        assert!(st.ws_connected, "Expected WS connected, got err={:?}", st.last_error);
+        assert!(!st.devices.is_empty(), "Expected self device in snapshot");
+        assert_eq!(st.devices[0].name, "Test PC");
+
+        stop_sync().unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
