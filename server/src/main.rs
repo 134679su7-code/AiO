@@ -357,7 +357,11 @@ async fn resolve_latest_release(
             mreq = mreq.header("Authorization", format!("Bearer {}", tok));
         }
         match mreq.send().await {
-            Ok(r) if r.status().is_success() => r.json::<LatestManifestJson>().await.ok(),
+            Ok(r) if r.status().is_success() => r
+                .text()
+                .await
+                .ok()
+                .and_then(|t| serde_json::from_str::<LatestManifestJson>(t.trim_start_matches('\u{feff}')).ok()),
             _ => None,
         }
     } else {

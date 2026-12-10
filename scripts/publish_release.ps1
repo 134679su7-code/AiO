@@ -67,7 +67,8 @@ $manifest = [ordered]@{
     windows         = $windowsInfo
 }
 
-$manifest | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 $manifestPath
+$jsonText = $manifest | ConvertTo-Json -Depth 4
+[System.IO.File]::WriteAllText($manifestPath, $jsonText, [System.Text.UTF8Encoding]::new($false))
 Write-Host "Generated manifest: $manifestPath" -ForegroundColor Green
 
 if ($UploadToGitHub) {
