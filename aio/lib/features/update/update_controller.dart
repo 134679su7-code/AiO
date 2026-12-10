@@ -332,55 +332,136 @@ class UpdateController extends ChangeNotifier {
     final exeFile = File(Platform.resolvedExecutable);
     final appDir = exeFile.parent.path;
     final updateDir = zipFile.parent.path;
-    final scriptFile = File('$updateDir${Platform.pathSeparator}apply_update.ps1');
+    final logPath = '$updateDir${Platform.pathSeparator}last_update.log';
 
-    final ps = '''
-param([int]\$TargetPid, [string]\$ZipPath, [string]\$AppDir)
-for (\$i = 0; \$i -lt 40; \$i++) {
-    if (-not (Get-Process -Id \$TargetPid -ErrorAction SilentlyContinue)) { break }
+    final tempBase = Platform.environment['TEMP'] ?? Directory.systemTemp.path;
+    final helperDir = Directory('$tempBase${Platform.pathSeparator}aio_updater');
+    if (!helperDir.existsSync()) {
+      await helperDir.create(recursive: true);
+    }
+    final stamp = DateTime.now().millisecondsSinceEpoch;
+    final jobFile =
+        File('${helperDir.path}${Platform.pathSeparator}job_$stamp.json');
+    final scriptFile =
+        File('${helperDir.path}${Platform.pathSeparator}apply_update.ps1');
+
+    await jobFile.writeAsString(
+      jsonEncode({
+        'targetPid': pid,
+        'zipPath': zipFile.path,
+        'appDir': appDir,
+        'logPath': logPath,
+      }),
+      flush: true,
+    );
+
+    const ps = r'''
+param([string]$JobFile)
+$ErrorActionPreference = 'Stop'
+$raw = [System.IO.File]::ReadAllText($JobFile, [System.Text.Encoding]::UTF8)
+$job = $raw | ConvertFrom-Json
+$TargetPid = [int]$job.targetPid
+$ZipPath = [string]$job.zipPath
+$AppDir = [string]$job.appDir
+$LogPath = [string]$job.logPath
+
+function Write-Log([string]$msg) {
+    try {
+        $line = "[$(Get-Date -Format 'HH:mm:ss')] $msg`r`n"
+        [System.IO.File]::AppendAllText($LogPath, $line, [System.Text.Encoding]::UTF8)
+    } catch {}
+}
+
+Write-Log "Updater started for PID=$TargetPid AppDir=$AppDir"
+for ($i = 0; $i -lt 60; $i++) {
+    if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }
     Start-Sleep -Milliseconds 500
 }
-\$stage = Join-Path \$env:TEMP ("aio_apply_" + [Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Force -Path \$stage | Out-Null
+Start-Sleep -Milliseconds 400
+
+$stage = Join-Path $env:TEMP ("aio_apply_" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $stage | Out-Null
 try {
-    Expand-Archive -Path \$ZipPath -DestinationPath \$stage -Force
-    Get-ChildItem -Path \$stage -File -Include "*.exe","*.dll" | ForEach-Object {
-        Copy-Item -Force \$_.FullName (Join-Path \$AppDir \$_.Name)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $stage)
+    Write-Log "Extracted zip to $stage"
+
+    $binFiles = Get-ChildItem -LiteralPath $stage -File | Where-Object {
+        $_.Extension -ieq '.exe' -or $_.Extension -ieq '.dll'
     }
-    \$newData = Join-Path \$stage "data"
-    if (Test-Path \$newData) {
-        \$oldData = Join-Path \$AppDir "data"
-        if (Test-Path \$oldData) { Remove-Item -Recurse -Force \$oldData }
-        Copy-Item -Recurse -Force \$newData \$oldData
+    foreach ($f in $binFiles) {
+        $dest = Join-Path $AppDir $f.Name
+        for ($try = 0; $try -lt 10; $try++) {
+            try {
+                Copy-Item -LiteralPath $f.FullName -Destination $dest -Force
+                break
+            } catch {
+                if ($try -eq 9) { throw }
+                Start-Sleep -Milliseconds 300
+            }
+        }
     }
-    Start-Process -FilePath (Join-Path \$AppDir "aio.exe") -WorkingDirectory \$AppDir
+    Write-Log "Updated $($binFiles.Count) binary files"
+
+    $newData = Join-Path $stage "data"
+    if (Test-Path -LiteralPath $newData) {
+        $oldData = Join-Path $AppDir "data"
+        if (Test-Path -LiteralPath $oldData) {
+            for ($try = 0; $try -lt 10; $try++) {
+                try {
+                    Remove-Item -LiteralPath $oldData -Recurse -Force
+                    break
+                } catch {
+                    if ($try -eq 9) { throw }
+                    Start-Sleep -Milliseconds 300
+                }
+            }
+        }
+        Copy-Item -LiteralPath $newData -Destination $oldData -Recurse -Force
+        Write-Log "Updated data directory"
+    }
+
+    $exe = Join-Path $AppDir "aio.exe"
+    Write-Log "Relaunching $exe"
+    Start-Process -FilePath $exe -WorkingDirectory $AppDir
+} catch {
+    Write-Log "ERROR: $($_.Exception.Message)"
+    throw
 } finally {
-    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue \$stage
-    Remove-Item -Force -ErrorAction SilentlyContinue \$ZipPath
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $JobFile -Force -ErrorAction SilentlyContinue
 }
 ''';
 
     await scriptFile.writeAsString(ps, flush: true);
+    await WindowChrome.prepareExit();
+    // Launching powershell.exe directly with ProcessStartMode.detached fails on Windows
+    // due to invalid std handles; routing via `cmd /c start "" /b` detaches reliably.
     await Process.start(
-      'powershell.exe',
+      'cmd.exe',
       [
+        '/c',
+        'start',
+        '""',
+        '/b',
+        'powershell.exe',
         '-NoProfile',
+        '-NonInteractive',
+        '-InputFormat',
+        'None',
         '-ExecutionPolicy',
         'Bypass',
         '-WindowStyle',
         'Hidden',
         '-File',
         scriptFile.path,
-        '-TargetPid',
-        '$pid',
-        '-ZipPath',
-        zipFile.path,
-        '-AppDir',
-        appDir,
+        '-JobFile',
+        jobFile.path,
       ],
       mode: ProcessStartMode.detached,
+      workingDirectory: helperDir.path,
     );
-    await WindowChrome.prepareExit();
     exit(0);
   }
 }
