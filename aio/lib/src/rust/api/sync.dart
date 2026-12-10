@@ -60,6 +60,9 @@ Future<BigInt> syncPushGlobalState({
 Future<int> syncEmitDelete({required List<String> relPaths}) =>
     RustLib.instance.api.crateApiSyncSyncEmitDelete(relPaths: relPaths);
 
+Future<bool> syncRemoveDevice({required String deviceId}) =>
+    RustLib.instance.api.crateApiSyncSyncRemoveDevice(deviceId: deviceId);
+
 class PairingBundle {
   final String serverUrl;
   final String relayUrl;

@@ -389,9 +389,11 @@ class SyncQueueSheet extends StatelessWidget {
         detailLine = '${_fmtBytes(task.totalBytes)}$src';
       case 'offline':
         accent = const Color(0xFFFF9F0A);
-        statusBadge = '源离线';
+        statusBadge = done > 0 ? '待续传 $pct%' : '源离线';
         final src = task.sourceDevice.isNotEmpty ? task.sourceDevice : '源设备';
-        detailLine = '$src 当前离线 · ${_fmtBytes(task.totalBytes)}';
+        detailLine = done > 0
+            ? '${_fmtBytes(task.transferredBytes)} / ${_fmtBytes(task.totalBytes)} · $src 离线，上线后自动续传'
+            : '$src 当前离线 · ${_fmtBytes(task.totalBytes)}';
       case 'wifi_wait':
         accent = const Color(0xFF0A84FF);
         statusBadge = '等 Wi-Fi';

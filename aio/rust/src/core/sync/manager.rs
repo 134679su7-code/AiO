@@ -368,6 +368,7 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let trigger_notify = Arc::new(Notify::new());
         let trusted_peers = Arc::new(RwLock::new(HashSet::<String>::new()));
+        p2p::cleanup_stale_tmp(Path::new(&config_for_rt.library_root));
         let manifest = load_local_manifest(&config_for_rt.config_dir);
         let manifest_lock = Arc::new(Mutex::new(manifest));
 
@@ -524,6 +525,48 @@ pub fn emit_delete(rel_paths: Vec<String>) -> Result<u32> {
         session.trigger_notify.notify_one();
     }
     Ok(marked)
+}
+
+pub fn remove_device(device_id: String) -> Result<bool> {
+    let target = device_id.trim().to_string();
+    if target.is_empty() {
+        return Ok(false);
+    }
+    let session = {
+        let slot = session_slot()
+            .lock()
+            .map_err(|_| anyhow!("同步锁状态异常"))?;
+        slot.clone()
+    }
+    .ok_or_else(|| anyhow!("云同步未开启"))?;
+
+    let url = format!("{}/api/v1/device/remove", session.config.server_url);
+    let bearer = format!("Bearer {}", session.auth_token);
+    let body = serde_json::json!({ "device_id": target });
+
+    runtime().block_on(async move {
+        let resp = session
+            .http
+            .post(&url)
+            .header("Authorization", bearer)
+            .json(&body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("注销设备失败: HTTP {}", resp.status().as_u16()));
+        }
+        Ok::<(), anyhow::Error>(())
+    })?;
+
+    update_status(|s| {
+        s.devices.retain(|d| d.device_id != device_id);
+    });
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(sess) = slot.as_ref() {
+            sess.trigger_notify.notify_one();
+        }
+    }
+    Ok(true)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1069,12 +1112,41 @@ async fn perform_sync_cycle(
         s.transfer_tasks = next_tasks;
     });
 
-    // 5d. Execute pull jobs one by one with live per-item byte progress & instant shelf refresh
+    // 5d. Execute pull jobs one by one with live per-item byte progress & instant dead-peer circuit breaker
     let total_jobs = pull_jobs.len();
+    let mut dead_peers: HashSet<String> = HashSet::new();
+
     for (job_idx, job) in pull_jobs.into_iter().enumerate() {
         let item = job.item;
         let meta = job.meta;
         let target_abs = lib_root.join(&meta.rel_path);
+
+        let healthy_holders: Vec<&(String, String, String)> = job
+            .online_holders
+            .iter()
+            .filter(|(h_id, _, _)| !dead_peers.contains(h_id))
+            .collect();
+
+        if healthy_holders.is_empty() {
+            // Peer exited mid-batch: fail fast in 0ms and move remaining items cleanly to offline queue
+            update_status(|s| {
+                if let Some(t) = s.transfer_tasks.iter_mut().find(|t| t.item_id == item.item_id) {
+                    t.state = "offline".to_string();
+                    t.speed_bps = 0;
+                    t.error = None;
+                    t.updated_at_ms = util::now_ms();
+                }
+            });
+            pending_offline.push(PendingOfflineItem {
+                item_id: item.item_id.clone(),
+                category: item.category.clone(),
+                title: meta.title.clone(),
+                rel_path: meta.rel_path.clone(),
+                size_bytes: item.size_bytes,
+                holder_names: job.holder_names,
+            });
+            continue;
+        }
 
         update_status(|s| {
             s.active_transfer = Some(format!(
@@ -1094,7 +1166,7 @@ async fn perform_sync_cycle(
         let mut final_route = String::new();
         let mut last_err_msg: Option<String> = None;
 
-        for (_, holder_name, peer_addr_json) in &job.online_holders {
+        for (holder_id, holder_name, peer_addr_json) in &healthy_holders {
             let item_id_cb = item.item_id.clone();
             let holder_cb = holder_name.clone();
             update_status(|s| {
@@ -1140,7 +1212,12 @@ async fn perform_sync_cycle(
                     break;
                 }
                 Err(e) => {
-                    last_err_msg = Some(e.to_string());
+                    let msg = e.to_string();
+                    // If peer disconnected / timed out mid-transfer, mark it dead for the rest of this batch
+                    if !msg.contains("BLAKE3") && !msg.contains("未找到文件") {
+                        dead_peers.insert((*holder_id).clone());
+                    }
+                    last_err_msg = Some(msg);
                 }
             }
         }
@@ -1197,12 +1274,21 @@ async fn perform_sync_cycle(
                 .send()
                 .await;
         } else {
+            let all_dead = job
+                .online_holders
+                .iter()
+                .all(|(h_id, _, _)| dead_peers.contains(h_id));
             let err_text = last_err_msg.unwrap_or_else(|| "对端响应超时，点击重试".to_string());
             update_status(|s| {
                 if let Some(t) = s.transfer_tasks.iter_mut().find(|t| t.item_id == item.item_id) {
-                    t.state = "failed".to_string();
+                    if all_dead {
+                        t.state = "offline".to_string();
+                        t.error = Some("发送端已离线，上线后自动续传".to_string());
+                    } else {
+                        t.state = "failed".to_string();
+                        t.error = Some(err_text.clone());
+                    }
                     t.speed_bps = 0;
-                    t.error = Some(err_text.clone());
                     t.updated_at_ms = util::now_ms();
                 }
             });

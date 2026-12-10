@@ -192,3 +192,7 @@ pub fn sync_push_global_state(json_payload: String, known_revision: u64) -> Resu
 pub fn sync_emit_delete(rel_paths: Vec<String>) -> Result<u32> {
     manager::emit_delete(rel_paths)
 }
+
+pub fn sync_remove_device(device_id: String) -> Result<bool> {
+    manager::remove_device(device_id)
+}

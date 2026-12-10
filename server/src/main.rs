@@ -316,7 +316,7 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
         "service": "aio-coordinator",
-        "version": "0.3.0",
+        "version": "0.3.1",
         "update_proxy_enabled": state.github_repo.is_some(),
         "time_ms": now_ms(),
     }))
@@ -743,6 +743,58 @@ async fn register_device(
             },
         )
         .await;
+    Ok(Json(snap))
+}
+
+#[derive(Deserialize)]
+struct RemoveDeviceReq {
+    device_id: String,
+}
+
+fn remove_device_from_room(room: &mut RoomData, device_id: &str) -> bool {
+    let removed = room.devices.remove(device_id).is_some();
+    for item in room.items.values_mut() {
+        item.holders.retain(|h| h != device_id);
+    }
+    if let Some(gs) = room.global_state.as_mut() {
+        gs.delivered_to.retain(|d| d != device_id);
+    }
+    purge_global_state_if_fully_delivered(room);
+    removed
+}
+
+async fn remove_device(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<RemoveDeviceReq>,
+) -> Result<Json<SnapshotResponse>, StatusCode> {
+    let room_key = extract_room_token(&headers)?;
+    let (snap, removed) = {
+        let mut guard = state.store.write().await;
+        let room = guard.rooms.entry(room_key.clone()).or_default();
+        let removed = remove_device_from_room(room, &req.device_id);
+        (build_snapshot(room), removed)
+    };
+    {
+        let mut counts = state.ws_counts.write().await;
+        if let Some(room_map) = counts.get_mut(&room_key) {
+            room_map.remove(&req.device_id);
+        }
+    }
+    if removed {
+        state.persist().await;
+        state
+            .broadcast_event(
+                &room_key,
+                WsPushEvent {
+                    event: "device_removed".to_string(),
+                    device_id: Some(req.device_id),
+                    revision: None,
+                    server_time_ms: now_ms(),
+                },
+            )
+            .await;
+    }
     Ok(Json(snap))
 }
 
@@ -1193,6 +1245,7 @@ async fn main() {
         .route("/health", get(health))
         .route("/api/v1/snapshot", get(get_snapshot))
         .route("/api/v1/device/register", post(register_device))
+        .route("/api/v1/device/remove", post(remove_device))
         .route("/api/v1/manifest/push", post(push_manifest))
         .route("/api/v1/manifest/ack_holder", post(ack_holder))
         .route("/api/v1/state/push", post(push_global_state))
@@ -1256,5 +1309,41 @@ mod tests {
         assert!(purge_global_state_if_fully_delivered(&mut room));
         assert!(room.global_state.is_none());
         assert_eq!(room.last_state_revision, 5);
+    }
+
+    #[test]
+    fn removes_device_from_holders_and_purges_state() {
+        let mut room = RoomData::default();
+        room.devices.insert("dev_a".into(), mk_dev("dev_a"));
+        room.devices.insert("dev_ghost".into(), mk_dev("dev_ghost"));
+        room.items.insert(
+            "item1".into(),
+            CatalogItem {
+                item_id: "item1".into(),
+                category: "music".into(),
+                content_hash: "h".into(),
+                size_bytes: 100,
+                is_dir: false,
+                revision: 1,
+                deleted: false,
+                deleted_by: None,
+                enc_meta: String::new(),
+                holders: vec!["dev_a".into(), "dev_ghost".into()],
+                updated_at_ms: 0,
+            },
+        );
+        room.global_state = Some(GlobalStateBlob {
+            revision: 2,
+            enc_payload: "cipher".into(),
+            updated_by: "dev_a".into(),
+            updated_at_ms: 100,
+            delivered_to: vec!["dev_a".into()],
+        });
+
+        assert!(remove_device_from_room(&mut room, "dev_ghost"));
+        assert!(!room.devices.contains_key("dev_ghost"));
+        assert_eq!(room.items["item1"].holders, vec!["dev_a".to_string()]);
+        // Removing the only unacked ghost device must immediately purge cloud state!
+        assert!(room.global_state.is_none());
     }
 }

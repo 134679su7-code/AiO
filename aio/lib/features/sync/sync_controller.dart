@@ -117,6 +117,8 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
         appState.device.syncEnabled &&
         appState.device.hasCloudConfig) {
       _handleAppResumed();
+    } else if (state == AppLifecycleState.detached && status.running) {
+      rust_sync.syncStop().catchError((_) => false);
     }
   }
 
@@ -224,7 +226,15 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     );
   }
 
+  /// Removes a paired device (e.g., an abandoned portable PC install) from the cloud room.
+  Future<void> removeDevice(String deviceId) async {
+    await rust_sync.syncRemoveDevice(deviceId: deviceId);
+    status = rust_sync.syncGetStatus();
+    notifyListeners();
+  }
+
   /// Cleanly disconnects from the private cloud and returns to 100% pure local mode.
+  /// When [forgetConfig] is true, also deregisters this device from the coordinator room.
   Future<void> disconnect({bool forgetConfig = false}) async {
     _busy = true;
     notifyListeners();
@@ -233,6 +243,13 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       _pollTimer = null;
       _pushDebounce?.cancel();
       _pushDebounce = null;
+      if (forgetConfig &&
+          status.running &&
+          appState.device.deviceId.isNotEmpty) {
+        try {
+          await rust_sync.syncRemoveDevice(deviceId: appState.device.deviceId);
+        } catch (_) {}
+      }
       await rust_sync.syncStop();
       status = rust_sync.syncGetStatus();
       await appState.updateDevice(

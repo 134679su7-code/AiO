@@ -428,7 +428,7 @@ class SyncPanel extends StatelessWidget {
           ),
           OutlinedButton(
             onPressed: () => Navigator.pop(ctx, 'forget'),
-            child: const Text('断开并清除'),
+            child: const Text('断开并注销'),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(ctx, 'pause'),
@@ -448,6 +448,49 @@ class SyncPanel extends StatelessWidget {
     final uri = sync.buildPairingUri();
     if (uri.isEmpty) return;
     await QrCodePairingDialog.show(context, uri);
+  }
+
+  Future<void> _confirmRemoveDevice(
+    BuildContext context,
+    SyncDeviceInfo dev,
+  ) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('注销「${dev.name}」？'),
+        content: const Text('将从云端设备列表中移除该设备记录。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+              foregroundColor: Theme.of(ctx).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('注销'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) {
+      try {
+        await sync.removeDevice(dev.deviceId);
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('已注销 ${dev.name}')),
+          );
+        }
+      } catch (e) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('注销失败：${_friendlyError(e)}')),
+          );
+        }
+      }
+    }
   }
 
   @override
@@ -797,6 +840,24 @@ class SyncPanel extends StatelessWidget {
                       : scheme.onSurfaceVariant,
                 ),
               ),
+              if (!dev.isSelf) ...[
+                const SizedBox(width: 4),
+                IconButton(
+                  tooltip: '注销设备',
+                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints(
+                    minWidth: 28,
+                    minHeight: 28,
+                  ),
+                  padding: EdgeInsets.zero,
+                  icon: Icon(
+                    Icons.close_rounded,
+                    size: 16,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  onPressed: () => _confirmRemoveDevice(context, dev),
+                ),
+              ],
             ],
           ),
         ],

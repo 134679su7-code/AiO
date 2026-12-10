@@ -3,23 +3,27 @@ use anyhow::{anyhow, Result};
 use iroh::{endpoint::presets, Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::fs::{self, File};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::fs::{self, File, OpenOptions};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Notify, RwLock};
 use walkdir::WalkDir;
 
 pub const AIO_SYNC_ALPN: &[u8] = b"aio/sync/1";
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(18);
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PullRequest {
     rel_path: String,
     is_dir: bool,
     sidecars: Vec<String>,
+    /// Optional byte resume offset for single-file transfers (backward compatible).
+    #[serde(default)]
+    start_offset: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -33,6 +37,9 @@ struct PullResponseHeader {
     ok: bool,
     error: Option<String>,
     files: Vec<TransferFileMeta>,
+    /// Actual byte offset the sender resumed from on file 0 (0 = full transfer).
+    #[serde(default)]
+    resumed_offset: u64,
 }
 
 pub fn load_or_create_secret_key(hex_opt: Option<&str>) -> (SecretKey, String) {
@@ -77,6 +84,33 @@ pub async fn bind_iroh_endpoint(secret_key: SecretKey, relay_url_str: &str) -> R
     Ok(endpoint)
 }
 
+/// Cleans up abandoned `.aio_tmp` partial transfer files older than 48 hours.
+pub fn cleanup_stale_tmp(library_root: &Path) {
+    let tmp_dir = library_root.join(".aio_tmp");
+    let Ok(entries) = std::fs::read_dir(&tmp_dir) else {
+        return;
+    };
+    let max_age = Duration::from_secs(48 * 3600);
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let expired = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mt| now.duration_since(mt).ok())
+            .map(|age| age > max_age)
+            .unwrap_or(false);
+        if expired {
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
 fn safe_join_rel(root: &Path, rel_path: &str) -> Result<PathBuf> {
     let mut path = root.to_path_buf();
     for seg in rel_path.replace('\\', "/").split('/') {
@@ -108,7 +142,6 @@ pub fn spawn_accept_loop(
                 let mut is_trusted = peers.read().await.contains(&remote_id);
                 if !is_trusted {
                     // Newly paired device may connect before our WS triggers a snapshot refresh.
-                    // Trigger an immediate refresh and wait briefly before rejecting.
                     if let Some(n) = &notify {
                         n.notify_one();
                     }
@@ -174,6 +207,7 @@ async fn handle_pull_stream(
                 ok: false,
                 error: Some("文件不存在".to_string()),
                 files: vec![],
+                resumed_offset: 0,
             },
         )
         .await;
@@ -206,6 +240,16 @@ async fn handle_pull_stream(
         }
     }
 
+    let resumed_offset = if !req.is_dir
+        && !files_to_send.is_empty()
+        && req.start_offset > 0
+        && req.start_offset < files_to_send[0].2
+    {
+        req.start_offset
+    } else {
+        0
+    };
+
     let header = PullResponseHeader {
         ok: true,
         error: None,
@@ -216,12 +260,16 @@ async fn handle_pull_stream(
                 size: *sz,
             })
             .collect(),
+        resumed_offset,
     };
     write_frame_json(send, &header).await?;
 
     let mut buf = vec![0u8; 64 * 1024];
-    for (abs_p, _, _) in files_to_send {
+    for (idx, (abs_p, _, _)) in files_to_send.into_iter().enumerate() {
         let mut f = File::open(&abs_p).await?;
+        if idx == 0 && resumed_offset > 0 {
+            f.seek(SeekFrom::Start(resumed_offset)).await?;
+        }
         loop {
             let n = f.read(&mut buf).await?;
             if n == 0 {
@@ -256,6 +304,29 @@ fn detect_route_kind(conn: &iroh::endpoint::Connection) -> String {
     }
 }
 
+fn make_stage_key(rel_path: &str, expected_blake3: &str) -> String {
+    if expected_blake3.len() >= 16 {
+        expected_blake3[..16].to_string()
+    } else {
+        let h = blake3::hash(rel_path.as_bytes()).to_hex();
+        h[..16].to_string()
+    }
+}
+
+async fn atomic_place_file(src: &Path, dest: &Path) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).await?;
+    }
+    if dest.exists() {
+        let _ = fs::remove_file(dest).await;
+    }
+    if fs::rename(src, dest).await.is_err() {
+        fs::copy(src, dest).await?;
+        let _ = fs::remove_file(src).await;
+    }
+    Ok(())
+}
+
 pub async fn pull_item_from_peer<F>(
     endpoint: &Endpoint,
     peer_addr_json: &str,
@@ -272,8 +343,23 @@ where
     let peer_addr: EndpointAddr = serde_json::from_str(peer_addr_json)
         .map_err(|e| anyhow!("解析对端 iroh 地址失败: {}", e))?;
 
+    let tmp_root = library_root.join(".aio_tmp");
+    fs::create_dir_all(&tmp_root).await?;
+    let stage_key = make_stage_key(rel_path, expected_blake3);
+    let primary_part = tmp_root.join(format!("{}.part", stage_key));
+
+    // If a single-file partial download exists inside hidden `.aio_tmp/`, request byte-range resume
+    let existing_part_len = if !is_dir && primary_part.is_file() {
+        tokio::fs::metadata(&primary_part)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
     let conn = tokio::time::timeout(
-        Duration::from_secs(18),
+        Duration::from_secs(14),
         endpoint.connect(peer_addr, AIO_SYNC_ALPN),
     )
     .await
@@ -292,6 +378,7 @@ where
                 rel_path: rel_path.to_string(),
                 is_dir,
                 sidecars,
+                start_offset: existing_part_len,
             },
         ),
     )
@@ -311,87 +398,215 @@ where
     }
 
     let total_bytes: u64 = resp.files.iter().map(|f| f.size).sum();
-    let mut transferred_bytes: u64 = 0;
+    let resumed_bytes: u64 = if !is_dir
+        && !resp.files.is_empty()
+        && resp.resumed_offset > 0
+        && resp.resumed_offset <= existing_part_len
+        && resp.resumed_offset < resp.files[0].size
+    {
+        resp.resumed_offset
+    } else {
+        0
+    };
+
+    let mut transferred_bytes: u64 = resumed_bytes;
     let started_at = Instant::now();
     let mut last_emit = Instant::now();
-    let mut last_emit_bytes: u64 = 0;
+    let mut last_emit_bytes: u64 = resumed_bytes;
     let mut route_kind = detect_route_kind(&conn);
-    on_progress(0, total_bytes, 0, &route_kind);
+    on_progress(transferred_bytes, total_bytes, 0, &route_kind);
 
     let mut buf = vec![0u8; 64 * 1024];
-    for (idx, meta) in resp.files.iter().enumerate() {
-        let dest = safe_join_rel(library_root, &meta.rel_path)?;
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).await?;
-        }
-        let tmp = dest.with_extension(format!(
-            "{}.aio_part",
-            dest.extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("tmp")
-        ));
-        let mut out_file = File::create(&tmp).await?;
-        let mut hasher = blake3::Hasher::new();
-        let mut remaining = meta.size;
 
-        while remaining > 0 {
-            let to_read = (remaining as usize).min(buf.len());
-            let read_res = tokio::time::timeout(
-                STREAM_IDLE_TIMEOUT,
-                recv.read(&mut buf[..to_read]),
-            )
-            .await
-            .map_err(|_| anyhow!("接收数据停滞超时（已自动切换）"))?;
-            let n = read_res?
-                .ok_or_else(|| anyhow!("传输意外中断"))?;
-            if n == 0 {
-                return Err(anyhow!("传输提前结束"));
-            }
-            out_file.write_all(&buf[..n]).await?;
-            if !is_dir && idx == 0 {
-                hasher.update(&buf[..n]);
-            }
-            remaining -= n as u64;
-            transferred_bytes += n as u64;
+    if is_dir {
+        // Atomic folder staging inside `.aio_tmp/<stage_key>_dir/` so mid-transfer disconnects
+        // NEVER leave broken half-chapters visible in Comics/ or Music/.
+        let stage_dir = tmp_root.join(format!("{}_dir", stage_key));
+        if stage_dir.exists() {
+            let _ = fs::remove_dir_all(&stage_dir).await;
+        }
+        fs::create_dir_all(&stage_dir).await?;
 
-            let dt = last_emit.elapsed();
-            if dt >= Duration::from_millis(180) {
-                let delta_b = transferred_bytes.saturating_sub(last_emit_bytes);
-                let dt_ms = dt.as_millis().max(1) as u64;
-                let instant_bps = delta_b.saturating_mul(1000) / dt_ms;
-                let avg_ms = started_at.elapsed().as_millis().max(1) as u64;
-                let avg_bps = transferred_bytes.saturating_mul(1000) / avg_ms;
-                let smooth_bps = if instant_bps > 0 {
-                    (instant_bps * 7 + avg_bps * 3) / 10
-                } else {
-                    avg_bps
-                };
-                route_kind = detect_route_kind(&conn);
-                on_progress(transferred_bytes, total_bytes, smooth_bps, &route_kind);
-                last_emit = Instant::now();
-                last_emit_bytes = transferred_bytes;
+        let mut staged_pairs: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(resp.files.len());
+        let dir_res: Result<()> = async {
+            for meta in &resp.files {
+                let final_dest = safe_join_rel(library_root, &meta.rel_path)?;
+                let staged_file = safe_join_rel(&stage_dir, &meta.rel_path)?;
+                if let Some(parent) = staged_file.parent() {
+                    fs::create_dir_all(parent).await?;
+                }
+                let mut out_file = File::create(&staged_file).await?;
+                let mut remaining = meta.size;
+                while remaining > 0 {
+                    let to_read = (remaining as usize).min(buf.len());
+                    let read_res = tokio::time::timeout(
+                        STREAM_IDLE_TIMEOUT,
+                        recv.read(&mut buf[..to_read]),
+                    )
+                    .await
+                    .map_err(|_| anyhow!("发送端断开或响应超时"))?;
+                    let n = read_res?.ok_or_else(|| anyhow!("发送端中断连接"))?;
+                    if n == 0 {
+                        return Err(anyhow!("发送端提前中断"));
+                    }
+                    out_file.write_all(&buf[..n]).await?;
+                    remaining -= n as u64;
+                    transferred_bytes += n as u64;
+
+                    let dt = last_emit.elapsed();
+                    if dt >= Duration::from_millis(180) {
+                        let delta_b = transferred_bytes.saturating_sub(last_emit_bytes);
+                        let dt_ms = dt.as_millis().max(1) as u64;
+                        let instant_bps = delta_b.saturating_mul(1000) / dt_ms;
+                        let avg_ms = started_at.elapsed().as_millis().max(1) as u64;
+                        let avg_bps = transferred_bytes.saturating_mul(1000) / avg_ms;
+                        let smooth_bps = if instant_bps > 0 {
+                            (instant_bps * 7 + avg_bps * 3) / 10
+                        } else {
+                            avg_bps
+                        };
+                        route_kind = detect_route_kind(&conn);
+                        on_progress(transferred_bytes, total_bytes, smooth_bps, &route_kind);
+                        last_emit = Instant::now();
+                        last_emit_bytes = transferred_bytes;
+                    }
+                }
+                out_file.flush().await?;
+                drop(out_file);
+                staged_pairs.push((staged_file, final_dest));
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(e) = dir_res {
+            let _ = fs::remove_dir_all(&stage_dir).await;
+            return Err(e);
+        }
+        for (src, dst) in staged_pairs {
+            atomic_place_file(&src, &dst).await?;
+        }
+        let _ = fs::remove_dir_all(&stage_dir).await;
+    } else {
+        // Single primary file (with byte-range resume in `.aio_tmp/<key>.part`) + optional sidecars
+        let mut staged_sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+        for (idx, meta) in resp.files.iter().enumerate() {
+            let dest = safe_join_rel(library_root, &meta.rel_path)?;
+            let tmp = if idx == 0 {
+                primary_part.clone()
+            } else {
+                tmp_root.join(format!("{}_sc_{}.part", stage_key, idx))
+            };
+
+            let mut hasher = blake3::Hasher::new();
+            let mut out_file;
+            let mut remaining;
+
+            if idx == 0 && resumed_bytes > 0 {
+                // Hash existing prefix into BLAKE3, then resume appending at exact offset
+                let mut existing = File::open(&tmp).await?;
+                let mut left_to_hash = resumed_bytes;
+                while left_to_hash > 0 {
+                    let take = (left_to_hash as usize).min(buf.len());
+                    let n = existing.read(&mut buf[..take]).await?;
+                    if n == 0 {
+                        return Err(anyhow!("断点缓存文件读取异常"));
+                    }
+                    hasher.update(&buf[..n]);
+                    left_to_hash -= n as u64;
+                }
+                drop(existing);
+
+                out_file = OpenOptions::new().write(true).open(&tmp).await?;
+                out_file.set_len(resumed_bytes).await?;
+                out_file.seek(SeekFrom::Start(resumed_bytes)).await?;
+                remaining = meta.size.saturating_sub(resumed_bytes);
+            } else {
+                out_file = File::create(&tmp).await?;
+                remaining = meta.size;
+            }
+
+            let stream_res: Result<()> = async {
+                while remaining > 0 {
+                    let to_read = (remaining as usize).min(buf.len());
+                    let read_res = tokio::time::timeout(
+                        STREAM_IDLE_TIMEOUT,
+                        recv.read(&mut buf[..to_read]),
+                    )
+                    .await
+                    .map_err(|_| anyhow!("发送端断开或响应超时"))?;
+                    let n = read_res?.ok_or_else(|| anyhow!("发送端中断连接"))?;
+                    if n == 0 {
+                        return Err(anyhow!("发送端提前中断"));
+                    }
+                    out_file.write_all(&buf[..n]).await?;
+                    if idx == 0 {
+                        hasher.update(&buf[..n]);
+                    }
+                    remaining -= n as u64;
+                    transferred_bytes += n as u64;
+
+                    let dt = last_emit.elapsed();
+                    if dt >= Duration::from_millis(180) {
+                        let delta_b = transferred_bytes.saturating_sub(last_emit_bytes);
+                        let dt_ms = dt.as_millis().max(1) as u64;
+                        let instant_bps = delta_b.saturating_mul(1000) / dt_ms;
+                        let new_bytes = transferred_bytes.saturating_sub(resumed_bytes);
+                        let avg_ms = started_at.elapsed().as_millis().max(1) as u64;
+                        let avg_bps = new_bytes.saturating_mul(1000) / avg_ms;
+                        let smooth_bps = if instant_bps > 0 {
+                            (instant_bps * 7 + avg_bps * 3) / 10
+                        } else {
+                            avg_bps
+                        };
+                        route_kind = detect_route_kind(&conn);
+                        on_progress(transferred_bytes, total_bytes, smooth_bps, &route_kind);
+                        last_emit = Instant::now();
+                        last_emit_bytes = transferred_bytes;
+                    }
+                }
+                Ok(())
+            }
+            .await;
+
+            let _ = out_file.flush().await;
+            drop(out_file);
+
+            if let Err(e) = stream_res {
+                // Keep primary `.part` inside hidden `.aio_tmp/` for seamless byte-range resume!
+                // Remove incomplete sidecar temp files cleanly.
+                if idx > 0 {
+                    let _ = fs::remove_file(&tmp).await;
+                }
+                for (sc_tmp, _) in staged_sidecars {
+                    let _ = fs::remove_file(&sc_tmp).await;
+                }
+                return Err(e);
+            }
+
+            if idx == 0 {
+                if !expected_blake3.is_empty() {
+                    let actual = hasher.finalize().to_hex().to_string();
+                    if actual != expected_blake3 {
+                        let _ = fs::remove_file(&tmp).await;
+                        return Err(anyhow!("BLAKE3 完整性校验不匹配，已丢弃损坏缓存"));
+                    }
+                }
+                atomic_place_file(&tmp, &dest).await?;
+            } else {
+                staged_sidecars.push((tmp, dest));
             }
         }
-        out_file.flush().await?;
-        drop(out_file);
 
-        // Verify BLAKE3 integrity for primary file before atomic rename
-        if !is_dir && idx == 0 && !expected_blake3.is_empty() {
-            let actual = hasher.finalize().to_hex().to_string();
-            if actual != expected_blake3 {
-                let _ = fs::remove_file(&tmp).await;
-                return Err(anyhow!("BLAKE3 完整性校验不匹配，已丢弃损坏文件"));
-            }
+        for (src, dst) in staged_sidecars {
+            atomic_place_file(&src, &dst).await?;
         }
-
-        if dest.exists() {
-            let _ = fs::remove_file(&dest).await;
-        }
-        fs::rename(&tmp, &dest).await?;
     }
 
     let elapsed_ms = started_at.elapsed().as_millis().max(1) as u64;
-    let final_bps = total_bytes.saturating_mul(1000) / elapsed_ms;
+    let new_bytes = transferred_bytes.saturating_sub(resumed_bytes);
+    let final_bps = new_bytes.saturating_mul(1000) / elapsed_ms;
     route_kind = detect_route_kind(&conn);
     on_progress(total_bytes, total_bytes, final_bps, &route_kind);
 
