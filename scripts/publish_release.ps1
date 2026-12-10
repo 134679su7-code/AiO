@@ -1,5 +1,6 @@
 param(
     [string]$Notes = "AiO release update",
+    [string]$NotesFile = "",
     [string]$WinSourceDir = "",
     [switch]$UploadToGitHub
 )
@@ -13,6 +14,10 @@ $winDir = Join-Path $distDir "AiO-Windows"
 $apkPath = Join-Path $distDir "AiO-Android-arm64.apk"
 $winZipPath = Join-Path $distDir "AiO-Windows-portable.zip"
 $manifestPath = Join-Path $distDir "latest.json"
+
+if ($NotesFile -and (Test-Path $NotesFile)) {
+    $Notes = [System.IO.File]::ReadAllText($NotesFile, [System.Text.Encoding]::UTF8).Trim()
+}
 
 $verLine = (Get-Content $pubspecPath | Select-String -Pattern '^version:\s*(.+)$' | Select-Object -First 1).Matches.Groups[1].Value.Trim()
 $parts = $verLine -split '\+'
@@ -74,12 +79,94 @@ $jsonText = $manifest | ConvertTo-Json -Depth 4
 Write-Host "Generated manifest: $manifestPath" -ForegroundColor Green
 
 if ($UploadToGitHub) {
-    $gh = Get-Command gh -ErrorAction SilentlyContinue
-    if (-not $gh) {
-        throw "GitHub CLI (gh) not found. Install gh or upload dist/latest.json, AiO-Android-arm64.apk, AiO-Windows-portable.zip manually to GitHub Release $tagName."
+    $remoteUrl = (git -C $repoRoot remote get-url origin).Trim()
+    if ($remoteUrl -notmatch 'github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$') {
+        throw "Unable to parse GitHub owner/repo from origin remote: $remoteUrl"
     }
-    $assets = @($manifestPath)
-    if (Test-Path $apkPath) { $assets += $apkPath }
-    if (Test-Path $winZipPath) { $assets += $winZipPath }
-    & gh release create $tagName @assets --title "AiO $tagName" --notes $Notes
+    $repoSlug = $Matches[1]
+
+    $gh = Get-Command gh -ErrorAction SilentlyContinue
+    if ($gh) {
+        $assets = @($manifestPath)
+        if (Test-Path $apkPath) { $assets += $apkPath }
+        if (Test-Path $winZipPath) { $assets += $winZipPath }
+        & gh release create $tagName @assets --title "AiO $tagName" --notes $Notes
+        return
+    }
+
+    # Zero-dependency fallback: reuse Git Credential Manager token via standard `git credential fill`
+    $pyScript = @'
+import json, os, subprocess, sys, urllib.request, urllib.error, urllib.parse
+
+repo_root, repo, tag, manifest_path, apk_path, zip_path = sys.argv[1:7]
+p = subprocess.run(
+    ['git', 'credential', 'fill'],
+    input='protocol=https\nhost=github.com\n\n',
+    text=True, capture_output=True, cwd=repo_root
+)
+token = None
+for line in p.stdout.splitlines():
+    if line.startswith('password='):
+        token = line.split('=', 1)[1].strip()
+        break
+if not token:
+    raise RuntimeError('No GitHub credential found via git credential fill')
+
+with open(manifest_path, 'r', encoding='utf-8') as f:
+    mf = json.load(f)
+
+headers = {
+    'Authorization': 'Bearer ' + token,
+    'Accept': 'application/vnd.github+json',
+    'User-Agent': 'AiO-Release-Publisher',
+    'X-GitHub-Api-Version': '2022-11-28',
+}
+
+def api_req(method, url, body=None, content_type='application/json'):
+    h = dict(headers)
+    if body is not None:
+        h['Content-Type'] = content_type
+    req = urllib.request.Request(url, data=body, headers=h, method=method)
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+try:
+    release = api_req('GET', f'https://api.github.com/repos/{repo}/releases/tags/{urllib.parse.quote(tag)}')
+except urllib.error.HTTPError as e:
+    if e.code != 404:
+        raise
+    body = json.dumps({
+        'tag_name': tag,
+        'target_commitish': 'main',
+        'name': f'AiO {tag}',
+        'body': mf.get('notes', ''),
+        'draft': False,
+        'prerelease': False,
+    }).encode('utf-8')
+    release = api_req('POST', f'https://api.github.com/repos/{repo}/releases', body=body)
+
+upload_base = release['upload_url'].split('{', 1)[0]
+existing = {a['name']: a['id'] for a in release.get('assets', [])}
+candidates = [
+    (manifest_path, 'latest.json', 'application/json'),
+    (apk_path, 'AiO-Android-arm64.apk', 'application/vnd.android.package-archive'),
+    (zip_path, 'AiO-Windows-portable.zip', 'application/zip'),
+]
+for path, name, ctype in candidates:
+    if not os.path.isfile(path):
+        continue
+    if name in existing:
+        req = urllib.request.Request(
+            f'https://api.github.com/repos/{repo}/releases/assets/{existing[name]}',
+            headers=headers, method='DELETE'
+        )
+        urllib.request.urlopen(req, timeout=60).read()
+    with open(path, 'rb') as f:
+        data = f.read()
+    res = api_req('POST', f'{upload_base}?name={urllib.parse.quote(name)}', body=data, content_type=ctype)
+    print(f'Uploaded {name}: {res["size"]} bytes ({res["state"]})')
+print('Published:', release['html_url'])
+'@
+    $pyScript | & python - $repoRoot $repoSlug $tagName $manifestPath $apkPath $winZipPath
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
