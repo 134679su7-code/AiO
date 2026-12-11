@@ -64,6 +64,65 @@ class _NovelTabState extends State<NovelTab> {
     );
   }
 
+  void _handleNovelTap(NovelItem novel) {
+    final hasProgress = widget.appState.novelProgress.containsKey(novel.id);
+    if (hasProgress) {
+      _openNovelReader(novel);
+    } else {
+      _openNovelDetail(novel);
+    }
+  }
+
+  Future<void> _showMobileActionSheet(NovelItem novel) async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.info_outline_rounded),
+              title: const Text('查看详情'),
+              onTap: () => Navigator.pop(ctx, 'detail'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.auto_stories_rounded),
+              title: const Text('直接阅读'),
+              onTap: () => Navigator.pop(ctx, 'open'),
+            ),
+            if (Platform.isWindows)
+              ListTile(
+                leading: const Icon(Icons.folder_open_rounded),
+                title: const Text('在资源管理器中显示'),
+                onTap: () => Navigator.pop(ctx, 'reveal'),
+              ),
+            ListTile(
+              leading: Icon(
+                Icons.delete_outline_rounded,
+                color: Theme.of(ctx).colorScheme.error,
+              ),
+              title: Text(
+                '删除本地文件',
+                style: TextStyle(color: Theme.of(ctx).colorScheme.error),
+              ),
+              onTap: () => Navigator.pop(ctx, 'delete'),
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (choice == 'detail') {
+      _openNovelDetail(novel);
+    } else if (choice == 'open') {
+      _openNovelReader(novel);
+    } else if (choice == 'reveal') {
+      await widget.appState.revealInExplorer(novel.absPath);
+    } else if (choice == 'delete') {
+      await _confirmDelete(novel);
+    }
+  }
   Future<void> _confirmDelete(NovelItem novel) async {
     final ok = await showDialog<bool>(
       context: context,
@@ -151,8 +210,8 @@ class _NovelTabState extends State<NovelTab> {
 
         return HoverMediaCard(
           borderRadius: BorderRadius.circular(14),
-          onTap: () => _openNovelDetail(novel),
-          onLongPress: () => _confirmDelete(novel),
+          onTap: () => _handleNovelTap(novel),
+          onLongPress: () => _showMobileActionSheet(novel),
           onSecondaryTap: (pos) => _showContextMenu(novel, pos),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -329,7 +388,7 @@ class _NovelTabState extends State<NovelTab> {
                   icon: Icons.menu_book_rounded,
                   categoryLabel: '小说',
                   subdirName: 'Novels',
-                  formatsHint: 'EPUB / TXT',
+                  formatsHint: 'EPUB / TXT / MD',
                 ),
               ),
             ],

@@ -9,16 +9,24 @@ import 'package:aio/features/novel/novel_reader_page.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
 
+typedef NovelJumpResult = ({
+  int chapterIndex,
+  double scrollRatio,
+  String? highlightText,
+});
+
 class NovelDetailPage extends StatefulWidget {
   final NovelItem novel;
   final AioAppState appState;
   final MusicController music;
+  final bool fromReader;
 
   const NovelDetailPage({
     super.key,
     required this.novel,
     required this.appState,
     required this.music,
+    this.fromReader = false,
   });
 
   @override
@@ -68,8 +76,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
     return '${(b / (1024 * 1024)).toStringAsFixed(2)} MB';
   }
 
-  String _fmtChars(BigInt raw) {
-    final c = raw.toInt();
+  String _fmtChars(int c) {
     if (c <= 0) return '';
     if (c >= 10000) return '${(c / 10000).toStringAsFixed(1)} 万字';
     return '$c 字';
@@ -81,7 +88,23 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
     return rust.convertChineseScript(text: text, mode: mode);
   }
 
-  void _openReader({int? chapterIndex, double? scrollRatio}) {
+  void _enterReader({
+    int? chapterIndex,
+    double? scrollRatio,
+    String? highlightText,
+  }) {
+    if (widget.fromReader) {
+      if (chapterIndex != null) {
+        Navigator.of(context).pop<NovelJumpResult>((
+          chapterIndex: chapterIndex,
+          scrollRatio: scrollRatio ?? 0.0,
+          highlightText: highlightText,
+        ));
+      } else {
+        Navigator.of(context).pop();
+      }
+      return;
+    }
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => NovelReaderPage(
@@ -90,6 +113,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
           music: widget.music,
           initialChapterIndex: chapterIndex,
           initialScrollRatio: scrollRatio,
+          initialHighlightText: highlightText,
         ),
       ),
     );
@@ -119,8 +143,193 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
     );
     if (ok == true) {
       await widget.appState.deleteItem(widget.novel.absPath);
-      if (mounted) Navigator.pop(context);
+      if (!mounted) return;
+      if (widget.fromReader) {
+        Navigator.of(context).popUntil((r) => r.isFirst);
+      } else {
+        Navigator.of(context).pop();
+      }
     }
+  }
+
+  Future<void> _renameBookmark(NovelBookmark bm) async {
+    final ctrl = TextEditingController(text: bm.displayName);
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('重命名书签'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          maxLength: 40,
+          decoration: const InputDecoration(
+            hintText: '输入书签名称',
+            border: OutlineInputBorder(),
+            isDense: true,
+          ),
+          onSubmitted: (v) => Navigator.pop(ctx, v),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (result != null && result.trim().isNotEmpty) {
+      await widget.appState.renameNovelBookmark(
+        widget.novel.id,
+        bm.id,
+        result.trim(),
+      );
+    }
+  }
+
+  void _openBookmarksSheet() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) => ListenableBuilder(
+        listenable: widget.appState,
+        builder: (_, _) {
+          final bookmarks =
+              widget.appState.novelBookmarks[widget.novel.id] ?? const [];
+          final scheme = Theme.of(ctx).colorScheme;
+          return SafeArea(
+            child: SizedBox(
+              height: MediaQuery.sizeOf(ctx).height * 0.62,
+              child: Column(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
+                    child: Row(
+                      children: [
+                        Text(
+                          '书签（${bookmarks.length}）',
+                          style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const Divider(height: 1),
+                  Expanded(
+                    child: bookmarks.isEmpty
+                        ? Center(
+                            child: Text(
+                              '阅读时长按选中词句即可添加命名书签',
+                              style: TextStyle(
+                                fontSize: 13,
+                                color: scheme.onSurfaceVariant,
+                              ),
+                            ),
+                          )
+                        : ListView.separated(
+                            itemCount: bookmarks.length,
+                            separatorBuilder: (_, _) =>
+                                const Divider(height: 1, indent: 20),
+                            itemBuilder: (_, i) {
+                              final bm = bookmarks[i];
+                              return ListTile(
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 20,
+                                  vertical: 4,
+                                ),
+                                title: Text(
+                                  _convert(bm.displayName),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                subtitle: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    if (bm.snippet.isNotEmpty)
+                                      Padding(
+                                        padding: const EdgeInsets.only(top: 3),
+                                        child: Text(
+                                          _convert(bm.snippet),
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 12.5,
+                                            color: scheme.onSurfaceVariant,
+                                          ),
+                                        ),
+                                      ),
+                                    Padding(
+                                      padding: const EdgeInsets.only(top: 3),
+                                      child: Text(
+                                        '${_convert(bm.chapterTitle)} · ${(bm.scrollRatio * 100).round()}%',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: scheme.onSurfaceVariant
+                                              .withValues(alpha: 0.78),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                trailing: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    IconButton(
+                                      tooltip: '重命名',
+                                      icon: const Icon(
+                                        Icons.edit_outlined,
+                                        size: 18,
+                                      ),
+                                      onPressed: () => _renameBookmark(bm),
+                                    ),
+                                    IconButton(
+                                      tooltip: '删除书签',
+                                      icon: const Icon(
+                                        Icons.delete_outline_rounded,
+                                        size: 18,
+                                      ),
+                                      onPressed: () => widget.appState
+                                          .removeNovelBookmark(
+                                        widget.novel.id,
+                                        bm.id,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                onTap: () {
+                                  Navigator.pop(ctx);
+                                  _enterReader(
+                                    chapterIndex: bm.chapterIndex,
+                                    scrollRatio: bm.scrollRatio,
+                                    highlightText: bm.snippet.isNotEmpty
+                                        ? bm.snippet
+                                        : null,
+                                  );
+                                },
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
   }
 
   @override
@@ -134,6 +343,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
         final bookmarks = widget.appState.novelBookmarks[novel.id] ?? const [];
         final toc = _toc;
         final chapters = toc?.chapters ?? const <NovelChapterMeta>[];
+        final tags = toc?.tags ?? const <String>[];
         final coverKey = 'nvl_${novel.id}_${novel.modifiedMs}';
         final pct = ((progress?.overallProgress ?? 0) * 100).round();
 
@@ -153,7 +363,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
 
         final width = MediaQuery.sizeOf(context).width;
         final isWide = width >= 640;
-        final coverW = isWide ? 148.0 : 112.0;
+        final coverW = isWide ? 136.0 : 108.0;
         final coverH = coverW / 0.68;
 
         final displayTitle = _convert(
@@ -163,7 +373,8 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
           (toc != null && toc.author.isNotEmpty) ? toc.author : novel.author,
         );
         final displayDesc = _convert(toc?.description ?? '');
-        final charsLabel = toc != null ? _fmtChars(toc.totalChars) : '';
+        final charsLabel =
+            toc != null ? _fmtChars(toc.totalChars.toInt()) : '';
 
         return Scaffold(
           appBar: AppBar(
@@ -171,37 +382,23 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
             elevation: 0,
             scrolledUnderElevation: 0,
             title: Text(
-              displayTitle,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-            ),
-            actions: [
-              if (Platform.isWindows)
-                IconButton(
-                  tooltip: '在资源管理器中显示',
-                  icon: const Icon(Icons.folder_open_rounded, size: 20),
-                  onPressed: () =>
-                      widget.appState.revealInExplorer(novel.absPath),
-                ),
-              IconButton(
-                tooltip: '删除',
-                icon: Icon(Icons.delete_outline_rounded,
-                    size: 20, color: scheme.onSurfaceVariant),
-                onPressed: _confirmDelete,
+              '书籍详情',
+              style: TextStyle(
+                fontSize: 15.5,
+                fontWeight: FontWeight.w600,
+                color: scheme.onSurface,
               ),
-              const SizedBox(width: 4),
-            ],
+            ),
           ),
           body: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 820),
               child: CustomScrollView(
                 slivers: [
-                  // 1. Hero Book Header
+                  // 1. Cover + Title + Author + Metadata
                   SliverToBoxAdapter(
                     child: Padding(
-                      padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
+                      padding: const EdgeInsets.fromLTRB(20, 6, 20, 16),
                       child: Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -255,7 +452,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                                 ),
                                 const SizedBox(height: 10),
                                 Wrap(
-                                  spacing: 8,
+                                  spacing: 7,
                                   runSpacing: 6,
                                   children: [
                                     _MetaPill(
@@ -278,8 +475,22 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                                       ),
                                   ],
                                 ),
-                                const SizedBox(height: 14),
+                                if (tags.isNotEmpty) ...[
+                                  const SizedBox(height: 8),
+                                  Wrap(
+                                    spacing: 6,
+                                    runSpacing: 6,
+                                    children: [
+                                      for (final tag in tags.take(6))
+                                        _MetaPill(
+                                          label: _convert(tag),
+                                          color: scheme.onSurfaceVariant,
+                                        ),
+                                    ],
+                                  ),
+                                ],
                                 if (progress != null) ...[
+                                  const SizedBox(height: 12),
                                   ClipRRect(
                                     borderRadius: BorderRadius.circular(4),
                                     child: LinearProgressIndicator(
@@ -289,7 +500,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                                           scheme.surfaceContainerHighest,
                                     ),
                                   ),
-                                  const SizedBox(height: 6),
+                                  const SizedBox(height: 5),
                                   Text(
                                     '已读 $pct% · 第 ${progress.chapterIndex + 1} 章',
                                     style: TextStyle(
@@ -297,32 +508,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                                       color: scheme.onSurfaceVariant,
                                     ),
                                   ),
-                                  const SizedBox(height: 12),
                                 ],
-                                Wrap(
-                                  spacing: 10,
-                                  runSpacing: 8,
-                                  children: [
-                                    FilledButton.icon(
-                                      onPressed: () => _openReader(),
-                                      icon: const Icon(
-                                        Icons.auto_stories_rounded,
-                                        size: 18,
-                                      ),
-                                      label: Text(
-                                        progress != null ? '继续阅读' : '开始阅读',
-                                      ),
-                                    ),
-                                    if (progress != null)
-                                      OutlinedButton(
-                                        onPressed: () => _openReader(
-                                          chapterIndex: 0,
-                                          scrollRatio: 0.0,
-                                        ),
-                                        child: const Text('从头阅读'),
-                                      ),
-                                  ],
-                                ),
                               ],
                             ),
                           ),
@@ -331,7 +517,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                     ),
                   ),
 
-                  // 2. Synopsis / Excerpt Card
+                  // 2. Synopsis
                   if (displayDesc.isNotEmpty)
                     SliverToBoxAdapter(
                       child: Padding(
@@ -346,23 +532,39 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  Text(
-                                    '简介',
-                                    style: TextStyle(
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w600,
-                                      color: scheme.onSurfaceVariant,
-                                    ),
+                                  Row(
+                                    children: [
+                                      Text(
+                                        '简介',
+                                        style: TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: scheme.onSurfaceVariant,
+                                        ),
+                                      ),
+                                      const Spacer(),
+                                      if (displayDesc.length > 90)
+                                        Text(
+                                          _expandDesc ? '收起' : '展开',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: scheme.primary,
+                                          ),
+                                        ),
+                                    ],
                                   ),
-                                  const SizedBox(height: 6),
+                                  const SizedBox(height: 8),
                                   Text(
                                     displayDesc,
-                                    maxLines: _expandDesc ? 20 : 3,
-                                    overflow: TextOverflow.ellipsis,
+                                    maxLines: _expandDesc ? null : 4,
+                                    overflow: _expandDesc
+                                        ? TextOverflow.visible
+                                        : TextOverflow.ellipsis,
                                     style: TextStyle(
                                       fontSize: 13.5,
-                                      height: 1.6,
-                                      color: scheme.onSurface,
+                                      height: 1.7,
+                                      color: scheme.onSurface
+                                          .withValues(alpha: 0.9),
                                     ),
                                   ),
                                 ],
@@ -373,171 +575,134 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                       ),
                     ),
 
-                  // 3. Bookmarks Strip (if any)
-                  if (bookmarks.isNotEmpty)
-                    SliverToBoxAdapter(
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
-                        child: Card(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Padding(
-                                padding:
-                                    const EdgeInsets.fromLTRB(14, 12, 14, 4),
-                                child: Text(
-                                  '书签 (${bookmarks.length})',
-                                  style: TextStyle(
-                                    fontSize: 12.5,
-                                    fontWeight: FontWeight.w600,
-                                    color: scheme.onSurfaceVariant,
-                                  ),
-                                ),
-                              ),
-                              for (final bm in bookmarks.take(4))
-                                ListTile(
-                                  dense: true,
-                                  leading: Icon(
-                                    Icons.bookmark_rounded,
-                                    size: 18,
-                                    color: scheme.primary,
-                                  ),
-                                  title: Text(
-                                    _convert(bm.chapterTitle),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(fontSize: 13.5),
-                                  ),
-                                  subtitle: Text(
-                                    _convert(bm.snippet),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(fontSize: 12),
-                                  ),
-                                  onTap: () => _openReader(
-                                    chapterIndex: bm.chapterIndex,
-                                    scrollRatio: bm.scrollRatio,
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-
-                  // 4. TOC Header + Reverse + Quick Filter
+                  // 3. TOC Header + Filter + Reverse
                   SliverToBoxAdapter(
                     child: Padding(
-                      padding: const EdgeInsets.fromLTRB(20, 4, 20, 10),
+                      padding: const EdgeInsets.fromLTRB(20, 4, 16, 10),
                       child: Row(
                         children: [
                           Text(
                             '目录',
-                            style: TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.w600,
-                              color: scheme.onSurface,
-                            ),
+                            style: Theme.of(context)
+                                .textTheme
+                                .titleMedium
+                                ?.copyWith(fontWeight: FontWeight.w600),
                           ),
                           if (chapters.isNotEmpty) ...[
                             const SizedBox(width: 8),
                             Text(
-                              '${chapters.length} 章',
+                              '共 ${chapters.length} 章',
                               style: TextStyle(
-                                fontSize: 12.5,
+                                fontSize: 12,
                                 color: scheme.onSurfaceVariant,
                               ),
                             ),
                           ],
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: SizedBox(
-                              height: 34,
-                              child: TextField(
-                                onChanged: (v) =>
-                                    setState(() => _tocQuery = v.trim()),
-                                decoration: InputDecoration(
-                                  hintText: '筛选章节',
-                                  prefixIcon: const Icon(Icons.search_rounded,
-                                      size: 16),
-                                  isDense: true,
-                                  contentPadding:
-                                      const EdgeInsets.symmetric(vertical: 6),
-                                  border: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(18),
-                                    borderSide: BorderSide(
-                                        color: scheme.outlineVariant),
-                                  ),
-                                  enabledBorder: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(18),
-                                    borderSide: BorderSide(
-                                        color: scheme.outlineVariant),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          IconButton(
-                            tooltip: _reverseToc ? '切换为正序' : '切换为倒序',
+                          const Spacer(),
+                          TextButton.icon(
+                            onPressed: () =>
+                                setState(() => _reverseToc = !_reverseToc),
                             icon: Icon(
                               _reverseToc
                                   ? Icons.arrow_upward_rounded
                                   : Icons.arrow_downward_rounded,
-                              size: 19,
+                              size: 16,
                             ),
-                            onPressed: () =>
-                                setState(() => _reverseToc = !_reverseToc),
+                            label: Text(
+                              _reverseToc ? '倒序' : '正序',
+                              style: const TextStyle(fontSize: 12.5),
+                            ),
                           ),
                         ],
                       ),
                     ),
                   ),
 
+                  if (chapters.length > 12)
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
+                        child: SizedBox(
+                          height: 36,
+                          child: TextField(
+                            onChanged: (v) =>
+                                setState(() => _tocQuery = v.trim()),
+                            decoration: InputDecoration(
+                              hintText: '筛选章节',
+                              prefixIcon:
+                                  const Icon(Icons.search_rounded, size: 17),
+                              isDense: true,
+                              filled: true,
+                              fillColor: scheme.surface,
+                              contentPadding:
+                                  const EdgeInsets.symmetric(vertical: 6),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(18),
+                                borderSide:
+                                    BorderSide(color: scheme.outlineVariant),
+                              ),
+                              enabledBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(18),
+                                borderSide:
+                                    BorderSide(color: scheme.outlineVariant),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+
+                  // 4. TOC List
                   if (_loading)
                     const SliverToBoxAdapter(
                       child: Padding(
-                        padding: EdgeInsets.all(36),
-                        child: Center(
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        ),
+                        padding: EdgeInsets.all(40),
+                        child: Center(child: CircularProgressIndicator()),
                       ),
                     )
                   else if (_error != null)
                     SliverToBoxAdapter(
                       child: Padding(
                         padding: const EdgeInsets.all(24),
-                        child: Center(child: Text('读取目录失败：$_error')),
-                      ),
-                    )
-                  else if (visibleChapters.isEmpty)
-                    SliverToBoxAdapter(
-                      child: Padding(
-                        padding: const EdgeInsets.all(32),
                         child: Center(
                           child: Text(
-                            '没有匹配的章节',
-                            style: TextStyle(color: scheme.onSurfaceVariant),
+                            '目录加载失败：$_error',
+                            style: TextStyle(color: scheme.error),
                           ),
                         ),
                       ),
                     )
                   else
                     SliverPadding(
-                      padding: const EdgeInsets.fromLTRB(12, 0, 12, 60),
+                      padding: const EdgeInsets.fromLTRB(20, 0, 20, 28),
                       sliver: SliverList.separated(
                         itemCount: visibleChapters.length,
-                        separatorBuilder: (_, _) =>
-                            const Divider(height: 1, indent: 16, endIndent: 16),
+                        separatorBuilder: (_, _) => Divider(
+                          height: 1,
+                          color: scheme.outlineVariant.withValues(alpha: 0.45),
+                        ),
                         itemBuilder: (_, i) {
                           final ch = visibleChapters[i];
                           final isCurrent =
                               progress != null && progress.chapterIndex == ch.index;
+                          final chChars = _fmtChars(ch.charCount);
+                          final chPct = isCurrent
+                              ? '${(progress.scrollRatio * 100).round()}%'
+                              : '';
                           return ListTile(
                             dense: true,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(10),
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
                             ),
+                            leading: isCurrent
+                                ? Icon(
+                                    Icons.my_location_rounded,
+                                    size: 16,
+                                    color: scheme.primary,
+                                  )
+                                : null,
+                            minLeadingWidth: 18,
                             title: Text(
                               _convert(ch.title),
                               maxLines: 1,
@@ -547,33 +712,137 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                                 fontWeight: isCurrent
                                     ? FontWeight.w600
                                     : FontWeight.w400,
-                                color: isCurrent ? scheme.primary : null,
+                                color: isCurrent
+                                    ? scheme.primary
+                                    : scheme.onSurface,
                               ),
                             ),
-                            trailing: isCurrent
-                                ? _MetaPill(
-                                    label: '读到这里',
-                                    color: scheme.primary,
+                            subtitle: chChars.isNotEmpty
+                                ? Text(
+                                    chChars,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: scheme.onSurfaceVariant
+                                          .withValues(alpha: 0.75),
+                                    ),
                                   )
-                                : (ch.charCount > 0
-                                    ? Text(
-                                        '${ch.charCount} 字',
-                                        style: TextStyle(
-                                          fontSize: 11.5,
-                                          color: scheme.onSurfaceVariant,
-                                        ),
-                                      )
-                                    : null),
-                            onTap: () => _openReader(
+                                : null,
+                            trailing: isCurrent
+                                ? Text(
+                                    '读到 $chPct',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: scheme.primary,
+                                    ),
+                                  )
+                                : null,
+                            onTap: () => _enterReader(
                               chapterIndex: ch.index,
-                              scrollRatio:
-                                  isCurrent ? progress.scrollRatio : 0.0,
+                              scrollRatio: 0.0,
                             ),
                           );
                         },
                       ),
                     ),
                 ],
+              ),
+            ),
+          ),
+
+          // Fixed minimalist bottom action bar: Left [Bookmarks, More], Right [Read / Continue]
+          bottomNavigationBar: Material(
+            color: scheme.surface,
+            elevation: 0,
+            child: Container(
+              decoration: BoxDecoration(
+                border: Border(
+                  top: BorderSide(
+                    color: scheme.outlineVariant.withValues(alpha: 0.55),
+                  ),
+                ),
+              ),
+              child: SafeArea(
+                top: false,
+                child: Center(
+                  heightFactor: 1,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 820),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+                      child: Row(
+                        children: [
+                          // Bookmarks button
+                          TextButton.icon(
+                            onPressed: _openBookmarksSheet,
+                            icon: const Icon(
+                              Icons.bookmarks_outlined,
+                              size: 19,
+                            ),
+                            label: Text(
+                              bookmarks.isEmpty
+                                  ? '书签'
+                                  : '书签 ${bookmarks.length}',
+                              style: const TextStyle(fontSize: 13),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          // More menu (reveal on Windows, delete book)
+                          PopupMenuButton<String>(
+                            tooltip: '更多',
+                            icon: Icon(
+                              Icons.more_horiz_rounded,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                            onSelected: (v) async {
+                              if (v == 'reveal') {
+                                await widget.appState
+                                    .revealInExplorer(novel.absPath);
+                              } else if (v == 'delete') {
+                                await _confirmDelete();
+                              }
+                            },
+                            itemBuilder: (_) => [
+                              if (Platform.isWindows)
+                                const PopupMenuItem(
+                                  value: 'reveal',
+                                  child: Text('在资源管理器中显示'),
+                                ),
+                              const PopupMenuItem(
+                                value: 'delete',
+                                child: Text('删除本书'),
+                              ),
+                            ],
+                          ),
+                          const Spacer(),
+                          FilledButton.icon(
+                            onPressed: () => _enterReader(),
+                            style: FilledButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 22,
+                                vertical: 12,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(14),
+                              ),
+                            ),
+                            icon: const Icon(
+                              Icons.auto_stories_rounded,
+                              size: 18,
+                            ),
+                            label: Text(
+                              progress != null ? '继续阅读' : '阅读',
+                              style: const TextStyle(
+                                fontSize: 14.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
               ),
             ),
           ),
@@ -592,16 +861,16 @@ class _MetaPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(7),
+        color: color.withValues(alpha: 0.11),
+        borderRadius: BorderRadius.circular(8),
       ),
       child: Text(
         label,
         style: TextStyle(
-          fontSize: 11,
-          fontWeight: FontWeight.w600,
+          fontSize: 11.5,
+          fontWeight: FontWeight.w500,
           color: color,
         ),
       ),

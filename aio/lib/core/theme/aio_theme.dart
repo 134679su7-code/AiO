@@ -16,6 +16,9 @@ class NovelReaderPalette {
   final Color text;
   final Color muted;
   final Color surface;
+  final bool isDark;
+  /// Subtle background texture: 'none' | 'parchment' | 'linen' | 'night_grain'
+  final String texture;
 
   const NovelReaderPalette({
     required this.id,
@@ -24,33 +27,60 @@ class NovelReaderPalette {
     required this.text,
     required this.muted,
     required this.surface,
+    required this.isDark,
+    this.texture = 'none',
   });
+
+  static const pure = NovelReaderPalette(
+    id: 'pure',
+    label: '纯白',
+    bg: Color(0xFFFFFFFF),
+    text: Color(0xFF1C1D20),
+    muted: Color(0xFF787C86),
+    surface: Color(0xFFF3F4F6),
+    isDark: false,
+  );
 
   static const paper = NovelReaderPalette(
     id: 'paper',
-    label: '纸感暖白',
+    label: '纸韵暖白',
     bg: Color(0xFFF6F2E9),
     text: Color(0xFF26231F),
     muted: Color(0xFF7A7368),
     surface: Color(0xFFEEE8DC),
-  );
-
-  static const mist = NovelReaderPalette(
-    id: 'mist',
-    label: '静谧浅灰',
-    bg: Color(0xFFF1F2F4),
-    text: Color(0xFF1E2024),
-    muted: Color(0xFF727680),
-    surface: Color(0xFFE4E6EA),
+    isDark: false,
+    texture: 'parchment',
   );
 
   static const sage = NovelReaderPalette(
     id: 'sage',
     label: '护眼松绿',
-    bg: Color(0xFFE7EFE6),
+    bg: Color(0xFFE5EFE3),
     text: Color(0xFF1F2B22),
     muted: Color(0xFF5F7063),
-    surface: Color(0xFFD9E5D8),
+    surface: Color(0xFFD7E5D5),
+    isDark: false,
+    texture: 'linen',
+  );
+
+  static const mist = NovelReaderPalette(
+    id: 'mist',
+    label: '静谧浅灰',
+    bg: Color(0xFFECEFF3),
+    text: Color(0xFF1E2024),
+    muted: Color(0xFF6E7480),
+    surface: Color(0xFFE0E4EA),
+    isDark: false,
+  );
+
+  static const oled = NovelReaderPalette(
+    id: 'oled',
+    label: '纯黑',
+    bg: Color(0xFF000000),
+    text: Color(0xFFCFCBC2),
+    muted: Color(0xFF6E7078),
+    surface: Color(0xFF121316),
+    isDark: true,
   );
 
   static const ink = NovelReaderPalette(
@@ -60,9 +90,29 @@ class NovelReaderPalette {
     text: Color(0xFFDAD7CF),
     muted: Color(0xFF7E8088),
     surface: Color(0xFF1B1D22),
+    isDark: true,
   );
 
-  static const List<NovelReaderPalette> all = [paper, mist, sage, ink];
+  static const slate = NovelReaderPalette(
+    id: 'slate',
+    label: '夜幕板岩',
+    bg: Color(0xFF1A1E27),
+    text: Color(0xFFD7DCE6),
+    muted: Color(0xFF838A9A),
+    surface: Color(0xFF242936),
+    isDark: true,
+    texture: 'night_grain',
+  );
+
+  static const List<NovelReaderPalette> all = [
+    pure,
+    paper,
+    sage,
+    mist,
+    oled,
+    ink,
+    slate,
+  ];
 
   static NovelReaderPalette byId(String id) {
     return all.firstWhere((e) => e.id == id, orElse: () => paper);

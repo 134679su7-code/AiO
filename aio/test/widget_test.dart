@@ -223,4 +223,23 @@ void main() {
     expect(legacy.deviceName, '平板 1');
     expect(legacy.deviceNameCustomized, false);
   });
+
+  test('NovelBookmark custom name & GlobalSettings v16 novel defaults work cleanly', () {
+    final bm = NovelBookmark.fromJson({
+      'id': 'bm_1',
+      'name': '灯塔名句',
+      'chapterIndex': 2,
+      'chapterTitle': '第三章 琥珀色的磁暴',
+      'snippet': '只要光还在，就永远有人能找到回家的路。',
+      'scrollRatio': 0.45,
+      'createdAtMs': 1000,
+    });
+    expect(bm.displayName, '灯塔名句');
+    expect(bm.copyWith(name: '').displayName, '第三章 琥珀色的磁暴');
+
+    final migrated = GlobalSettings.fromJson({'novelPageMode': 'paged'});
+    expect(migrated.novelPageMode, 'slide');
+    expect(migrated.novelEyeCare, false);
+    expect(migrated.novelAutoScrollSpeed, 42.0);
+  });
 }

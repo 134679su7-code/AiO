@@ -4,11 +4,13 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -149,6 +151,40 @@ class MainActivity : AudioServiceActivity() {
                             } else {
                                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                             }
+                        }
+                        result.success(true)
+                    }
+                    "getBatteryInfo" -> {
+                        try {
+                            val bm = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+                            var level = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+                            var charging = false
+                            val statusIntent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                            if (statusIntent != null) {
+                                val rawLevel = statusIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                                val scale = statusIntent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                                if ((level <= 0 || level > 100) && rawLevel >= 0 && scale > 0) {
+                                    level = (rawLevel * 100) / scale
+                                }
+                                val st = statusIntent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                                charging = st == BatteryManager.BATTERY_STATUS_CHARGING ||
+                                    st == BatteryManager.BATTERY_STATUS_FULL
+                            }
+                            result.success(mapOf("level" to level, "charging" to charging))
+                        } catch (_: Exception) {
+                            result.success(mapOf("level" to -1, "charging" to false))
+                        }
+                    }
+                    "setScreenBrightness" -> {
+                        val v = (call.arguments as? Number)?.toFloat() ?: -1.0f
+                        mainHandler.post {
+                            val lp = window.attributes
+                            lp.screenBrightness = if (v < 0f) {
+                                WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                            } else {
+                                v.coerceIn(0.02f, 1.0f)
+                            }
+                            window.attributes = lp
                         }
                         result.success(true)
                     }

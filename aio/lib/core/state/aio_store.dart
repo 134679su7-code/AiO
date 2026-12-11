@@ -21,13 +21,17 @@ String _generateDeviceId() {
 /// Global settings (synced across all devices via VPS in Phase 2).
 class GlobalSettings {
   final String themeMode; // 'system' | 'light' | 'dark'
-  final String novelThemeId; // 'paper' | 'mist' | 'sage' | 'ink'
+  final String novelThemeId; // 'pure' | 'paper' | 'sage' | 'mist' | 'oled' | 'ink' | 'slate'
+  final String novelLastLightThemeId;
+  final String novelLastDarkThemeId;
   final double novelFontSize;
   final double novelLineHeight;
   final double novelHorizontalPadding;
   final double novelParagraphSpacing; // multiplier of fontSize (0.3 .. 1.4)
   final bool novelFirstLineIndent;
-  final String novelPageMode; // 'scroll' | 'paged'
+  final String novelPageMode; // 'scroll' | 'slide' | 'cover' | 'none' (legacy 'paged' -> 'slide')
+  final bool novelEyeCare;
+  final double novelAutoScrollSpeed; // px/sec in scroll mode (15..140)
   final bool novelShowStatusBar;
   final bool novelDualColumnWide;
   final String novelScriptMode; // 'original' | 'simplified' | 'traditional'
@@ -39,12 +43,16 @@ class GlobalSettings {
   const GlobalSettings({
     this.themeMode = 'system',
     this.novelThemeId = 'paper',
+    this.novelLastLightThemeId = 'paper',
+    this.novelLastDarkThemeId = 'ink',
     this.novelFontSize = 18.0,
     this.novelLineHeight = 1.85,
     this.novelHorizontalPadding = 22.0,
     this.novelParagraphSpacing = 0.72,
     this.novelFirstLineIndent = true,
     this.novelPageMode = 'scroll',
+    this.novelEyeCare = false,
+    this.novelAutoScrollSpeed = 42.0,
     this.novelShowStatusBar = true,
     this.novelDualColumnWide = false,
     this.novelScriptMode = 'original',
@@ -57,12 +65,16 @@ class GlobalSettings {
   GlobalSettings copyWith({
     String? themeMode,
     String? novelThemeId,
+    String? novelLastLightThemeId,
+    String? novelLastDarkThemeId,
     double? novelFontSize,
     double? novelLineHeight,
     double? novelHorizontalPadding,
     double? novelParagraphSpacing,
     bool? novelFirstLineIndent,
     String? novelPageMode,
+    bool? novelEyeCare,
+    double? novelAutoScrollSpeed,
     bool? novelShowStatusBar,
     bool? novelDualColumnWide,
     String? novelScriptMode,
@@ -74,12 +86,17 @@ class GlobalSettings {
     return GlobalSettings(
       themeMode: themeMode ?? this.themeMode,
       novelThemeId: novelThemeId ?? this.novelThemeId,
+      novelLastLightThemeId:
+          novelLastLightThemeId ?? this.novelLastLightThemeId,
+      novelLastDarkThemeId: novelLastDarkThemeId ?? this.novelLastDarkThemeId,
       novelFontSize: novelFontSize ?? this.novelFontSize,
       novelLineHeight: novelLineHeight ?? this.novelLineHeight,
       novelHorizontalPadding: novelHorizontalPadding ?? this.novelHorizontalPadding,
       novelParagraphSpacing: novelParagraphSpacing ?? this.novelParagraphSpacing,
       novelFirstLineIndent: novelFirstLineIndent ?? this.novelFirstLineIndent,
       novelPageMode: novelPageMode ?? this.novelPageMode,
+      novelEyeCare: novelEyeCare ?? this.novelEyeCare,
+      novelAutoScrollSpeed: novelAutoScrollSpeed ?? this.novelAutoScrollSpeed,
       novelShowStatusBar: novelShowStatusBar ?? this.novelShowStatusBar,
       novelDualColumnWide: novelDualColumnWide ?? this.novelDualColumnWide,
       novelScriptMode: novelScriptMode ?? this.novelScriptMode,
@@ -93,12 +110,16 @@ class GlobalSettings {
   Map<String, dynamic> toJson() => {
         'themeMode': themeMode,
         'novelThemeId': novelThemeId,
+        'novelLastLightThemeId': novelLastLightThemeId,
+        'novelLastDarkThemeId': novelLastDarkThemeId,
         'novelFontSize': novelFontSize,
         'novelLineHeight': novelLineHeight,
         'novelHorizontalPadding': novelHorizontalPadding,
         'novelParagraphSpacing': novelParagraphSpacing,
         'novelFirstLineIndent': novelFirstLineIndent,
         'novelPageMode': novelPageMode,
+        'novelEyeCare': novelEyeCare,
+        'novelAutoScrollSpeed': novelAutoScrollSpeed,
         'novelShowStatusBar': novelShowStatusBar,
         'novelDualColumnWide': novelDualColumnWide,
         'novelScriptMode': novelScriptMode,
@@ -110,9 +131,14 @@ class GlobalSettings {
 
   factory GlobalSettings.fromJson(Map<String, dynamic>? json) {
     if (json == null) return const GlobalSettings();
+    final rawMode = (json['novelPageMode'] as String?) ?? 'scroll';
+    final normalizedMode = rawMode == 'paged' ? 'slide' : rawMode;
     return GlobalSettings(
       themeMode: (json['themeMode'] as String?) ?? 'system',
       novelThemeId: (json['novelThemeId'] as String?) ?? 'paper',
+      novelLastLightThemeId:
+          (json['novelLastLightThemeId'] as String?) ?? 'paper',
+      novelLastDarkThemeId: (json['novelLastDarkThemeId'] as String?) ?? 'ink',
       novelFontSize: (json['novelFontSize'] as num?)?.toDouble() ?? 18.0,
       novelLineHeight: (json['novelLineHeight'] as num?)?.toDouble() ?? 1.85,
       novelHorizontalPadding:
@@ -120,7 +146,11 @@ class GlobalSettings {
       novelParagraphSpacing:
           (json['novelParagraphSpacing'] as num?)?.toDouble() ?? 0.72,
       novelFirstLineIndent: (json['novelFirstLineIndent'] as bool?) ?? true,
-      novelPageMode: (json['novelPageMode'] as String?) ?? 'scroll',
+      novelPageMode: normalizedMode,
+      novelEyeCare: (json['novelEyeCare'] as bool?) ?? false,
+      novelAutoScrollSpeed:
+          ((json['novelAutoScrollSpeed'] as num?)?.toDouble() ?? 42.0)
+              .clamp(15.0, 140.0),
       novelShowStatusBar: (json['novelShowStatusBar'] as bool?) ?? true,
       novelDualColumnWide: (json['novelDualColumnWide'] as bool?) ?? false,
       novelScriptMode: (json['novelScriptMode'] as String?) ?? 'original',
@@ -154,6 +184,8 @@ class DeviceSettings {
   final String startupTab;
   final int lastTabIndex;
   final bool keepScreenAwakeInReader;
+  // Local reader brightness override: -1.0 = follow system, 0.05..1.0 = custom
+  final double novelBrightness;
   // Windows-only local settings (never synced): 'ask' | 'copy' | 'move'
   final String desktopDropBehavior;
   final bool minimizeToTrayOnClose;
@@ -181,6 +213,7 @@ class DeviceSettings {
     this.startupTab = 'last',
     this.lastTabIndex = 0,
     this.keepScreenAwakeInReader = true,
+    this.novelBrightness = -1.0,
     this.desktopDropBehavior = 'ask',
     this.minimizeToTrayOnClose = true,
     this.customFontFamily = '',
@@ -244,6 +277,7 @@ class DeviceSettings {
     String? startupTab,
     int? lastTabIndex,
     bool? keepScreenAwakeInReader,
+    double? novelBrightness,
     String? desktopDropBehavior,
     bool? minimizeToTrayOnClose,
     String? customFontFamily,
@@ -269,6 +303,7 @@ class DeviceSettings {
       lastTabIndex: lastTabIndex ?? this.lastTabIndex,
       keepScreenAwakeInReader:
           keepScreenAwakeInReader ?? this.keepScreenAwakeInReader,
+      novelBrightness: novelBrightness ?? this.novelBrightness,
       desktopDropBehavior: desktopDropBehavior ?? this.desktopDropBehavior,
       minimizeToTrayOnClose:
           minimizeToTrayOnClose ?? this.minimizeToTrayOnClose,
@@ -297,6 +332,7 @@ class DeviceSettings {
         'startupTab': startupTab,
         'lastTabIndex': lastTabIndex,
         'keepScreenAwakeInReader': keepScreenAwakeInReader,
+        'novelBrightness': novelBrightness,
         'desktopDropBehavior': desktopDropBehavior,
         'minimizeToTrayOnClose': minimizeToTrayOnClose,
         'customFontFamily': customFontFamily,
@@ -350,6 +386,8 @@ class DeviceSettings {
       lastTabIndex: ((json['lastTabIndex'] as num?)?.toInt() ?? 0).clamp(0, 2),
       keepScreenAwakeInReader:
           (json['keepScreenAwakeInReader'] as bool?) ?? true,
+      novelBrightness:
+          (json['novelBrightness'] as num?)?.toDouble() ?? -1.0,
       desktopDropBehavior: (json['desktopDropBehavior'] as String?) ?? 'ask',
       minimizeToTrayOnClose: (json['minimizeToTrayOnClose'] as bool?) ?? true,
       customFontFamily: (json['customFontFamily'] as String?) ?? '',
@@ -406,6 +444,7 @@ class NovelProgress {
 
 class NovelBookmark {
   final String id;
+  final String name;
   final int chapterIndex;
   final String chapterTitle;
   final String snippet;
@@ -414,6 +453,7 @@ class NovelBookmark {
 
   const NovelBookmark({
     required this.id,
+    this.name = '',
     required this.chapterIndex,
     required this.chapterTitle,
     required this.snippet,
@@ -421,8 +461,22 @@ class NovelBookmark {
     required this.createdAtMs,
   });
 
+  String get displayName =>
+      name.trim().isNotEmpty ? name.trim() : chapterTitle;
+
+  NovelBookmark copyWith({String? name}) => NovelBookmark(
+        id: id,
+        name: name ?? this.name,
+        chapterIndex: chapterIndex,
+        chapterTitle: chapterTitle,
+        snippet: snippet,
+        scrollRatio: scrollRatio,
+        createdAtMs: createdAtMs,
+      );
+
   Map<String, dynamic> toJson() => {
         'id': id,
+        'name': name,
         'chapterIndex': chapterIndex,
         'chapterTitle': chapterTitle,
         'snippet': snippet,
@@ -432,6 +486,7 @@ class NovelBookmark {
 
   factory NovelBookmark.fromJson(Map<String, dynamic> j) => NovelBookmark(
         id: (j['id'] as String?) ?? '',
+        name: (j['name'] as String?) ?? '',
         chapterIndex: (j['chapterIndex'] as num?)?.toInt() ?? 0,
         chapterTitle: (j['chapterTitle'] as String?) ?? '',
         snippet: (j['snippet'] as String?) ?? '',
@@ -1355,6 +1410,21 @@ class AioAppState extends ChangeNotifier {
 
   Future<void> removeNovelBookmark(String novelId, String bookmarkId) async {
     novelBookmarks[novelId]?.removeWhere((b) => b.id == bookmarkId);
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  Future<void> renameNovelBookmark(
+    String novelId,
+    String bookmarkId,
+    String newName,
+  ) async {
+    final list = novelBookmarks[novelId];
+    if (list == null) return;
+    final idx = list.indexWhere((b) => b.id == bookmarkId);
+    if (idx < 0) return;
+    list[idx] = list[idx].copyWith(name: newName.trim());
     notifyListeners();
     await _saveToDisk();
     _emitGlobalChanged();

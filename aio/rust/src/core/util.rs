@@ -122,6 +122,7 @@ pub fn is_novel_ext(path: &Path) -> Option<&'static str> {
     match path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("epub") => Some("epub"),
         Some("txt") => Some("txt"),
+        Some("md" | "markdown") => Some("md"),
         _ => None,
     }
 }

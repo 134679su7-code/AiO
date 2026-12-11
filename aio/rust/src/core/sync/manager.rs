@@ -1979,6 +1979,14 @@ fn scan_local_sync_items(
                         if let Some(cov) = util::find_sibling_cover(p) {
                             sidecars.push(util::normalize_rel_path(library_root, Path::new(&cov)));
                         }
+                        if util::is_novel_ext(p) == Some("md") {
+                            for img in crate::core::novel::collect_markdown_local_images(p) {
+                                let img_rel = util::normalize_rel_path(library_root, &img);
+                                if !sidecars.contains(&img_rel) {
+                                    sidecars.push(img_rel);
+                                }
+                            }
+                        }
                         out.push(ScannedItem {
                             item_id: util::make_stable_id("sync_n", &rel),
                             category: "novel".to_string(),

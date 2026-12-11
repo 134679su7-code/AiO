@@ -403,10 +403,10 @@ class NovelChapterMeta {
 }
 
 class NovelContentBlock {
-  /// "text" | "image" | "heading"
+  /// "text" | "image" | "heading" | "divider" | "quote"
   final String kind;
 
-  /// Paragraph text (when kind == "text"/"heading") or resolved EPUB zip image href (when kind == "image")
+  /// Paragraph text, or resolved image ref (EPUB zip href / MD data URI / MD relative path)
   final String value;
 
   /// Optional image alt caption
@@ -525,6 +525,7 @@ class NovelTocResult {
   final String title;
   final String author;
   final String description;
+  final List<String> tags;
   final BigInt totalChars;
   final List<NovelChapterMeta> chapters;
 
@@ -532,6 +533,7 @@ class NovelTocResult {
     required this.title,
     required this.author,
     required this.description,
+    required this.tags,
     required this.totalChars,
     required this.chapters,
   });
@@ -541,6 +543,7 @@ class NovelTocResult {
       title.hashCode ^
       author.hashCode ^
       description.hashCode ^
+      tags.hashCode ^
       totalChars.hashCode ^
       chapters.hashCode;
 
@@ -552,6 +555,7 @@ class NovelTocResult {
           title == other.title &&
           author == other.author &&
           description == other.description &&
+          tags == other.tags &&
           totalChars == other.totalChars &&
           chapters == other.chapters;
 }

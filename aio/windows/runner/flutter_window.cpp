@@ -413,6 +413,21 @@ bool FlutterWindow::OnCreate() {
               enable ? (ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)
                      : ES_CONTINUOUS);
           result->Success();
+        } else if (call.method_name() == "getBatteryInfo") {
+          flutter::EncodableMap info;
+          SYSTEM_POWER_STATUS sps{};
+          int32_t level = -1;
+          bool charging = false;
+          if (::GetSystemPowerStatus(&sps) &&
+              (sps.BatteryFlag & 128) == 0 &&
+              sps.BatteryLifePercent <= 100) {
+            level = static_cast<int32_t>(sps.BatteryLifePercent);
+            charging = (sps.ACLineStatus == 1);
+          }
+          info[flutter::EncodableValue("level")] = flutter::EncodableValue(level);
+          info[flutter::EncodableValue("charging")] =
+              flutter::EncodableValue(charging);
+          result->Success(flutter::EncodableValue(info));
         } else if (call.method_name() == "getAppVersion") {
           flutter::EncodableMap info;
           std::string ver_name = std::to_string(FLUTTER_VERSION_MAJOR) + "." +

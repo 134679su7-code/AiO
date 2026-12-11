@@ -62,12 +62,14 @@ Future<Uint8List?> getNovelCover({
   coverPath: coverPath,
 );
 
-Future<Uint8List?> getNovelEpubImage({
+Future<Uint8List?> getNovelImage({
   required String absPath,
-  required String imageHref,
-}) => RustLib.instance.api.crateApiMediaGetNovelEpubImage(
+  required String format,
+  required String imageRef,
+}) => RustLib.instance.api.crateApiMediaGetNovelImage(
   absPath: absPath,
-  imageHref: imageHref,
+  format: format,
+  imageRef: imageRef,
 );
 
 Future<List<NovelSearchMatch>> searchNovelText({
@@ -78,6 +80,20 @@ Future<List<NovelSearchMatch>> searchNovelText({
 }) => RustLib.instance.api.crateApiMediaSearchNovelText(
   absPath: absPath,
   format: format,
+  query: query,
+  maxResults: maxResults,
+);
+
+Future<List<NovelSearchMatch>> searchNovelChapter({
+  required String absPath,
+  required String format,
+  required int chapterIndex,
+  required String query,
+  required int maxResults,
+}) => RustLib.instance.api.crateApiMediaSearchNovelChapter(
+  absPath: absPath,
+  format: format,
+  chapterIndex: chapterIndex,
   query: query,
   maxResults: maxResults,
 );

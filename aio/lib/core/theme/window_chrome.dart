@@ -97,6 +97,37 @@ class WindowChrome {
     } catch (_) {}
   }
 
+  /// Returns `({int level, bool charging})` when a hardware battery is present
+  /// (Android devices & Windows laptops), or `null` on desktop PCs without battery.
+  static Future<({int level, bool charging})?> getBatteryInfo() async {
+    try {
+      final raw = Platform.isAndroid
+          ? await _androidChannel.invokeMapMethod<String, dynamic>('getBatteryInfo')
+          : (Platform.isWindows
+              ? await _channel.invokeMapMethod<String, dynamic>('getBatteryInfo')
+              : null);
+      if (raw == null) return null;
+      final level = (raw['level'] as num?)?.toInt() ?? -1;
+      if (level < 0 || level > 100) return null;
+      final charging = raw['charging'] == true;
+      return (level: level, charging: charging);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Sets Activity-scoped hardware screen brightness on Android (`0.02..1.0`),
+  /// or restores system automatic brightness when `value == null` / `< 0`.
+  static Future<void> setScreenBrightness(double? value) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _androidChannel.invokeMethod<void>(
+        'setScreenBrightness',
+        value == null ? -1.0 : value.clamp(0.02, 1.0),
+      );
+    } catch (_) {}
+  }
+
   static Future<Map<String, dynamic>?> getAppVersion() async {
     if (!Platform.isWindows) return null;
     try {

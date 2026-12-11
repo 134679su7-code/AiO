@@ -113,11 +113,12 @@ pub fn get_novel_cover(
     novel::get_novel_cover_bytes(&abs_path, &format, cover_path)
 }
 
-pub fn get_novel_epub_image(
+pub fn get_novel_image(
     abs_path: String,
-    image_href: String,
+    format: String,
+    image_ref: String,
 ) -> Result<Option<Vec<u8>>> {
-    novel::get_epub_image_bytes(&abs_path, &image_href)
+    novel::get_novel_image_bytes(&abs_path, &format, &image_ref)
 }
 
 pub fn search_novel_text(
@@ -127,6 +128,16 @@ pub fn search_novel_text(
     max_results: u32,
 ) -> Result<Vec<NovelSearchMatch>> {
     novel::search_novel(&abs_path, &format, &query, max_results)
+}
+
+pub fn search_novel_chapter(
+    abs_path: String,
+    format: String,
+    chapter_index: u32,
+    query: String,
+    max_results: u32,
+) -> Result<Vec<NovelSearchMatch>> {
+    novel::search_novel_chapter(&abs_path, &format, chapter_index, &query, max_results)
 }
 
 #[flutter_rust_bridge::frb(sync)]

@@ -61,15 +61,16 @@ pub struct NovelTocResult {
     pub title: String,
     pub author: String,
     pub description: String,
+    pub tags: Vec<String>,
     pub total_chars: u64,
     pub chapters: Vec<NovelChapterMeta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NovelContentBlock {
-    /// "text" | "image" | "heading"
+    /// "text" | "image" | "heading" | "divider" | "quote"
     pub kind: String,
-    /// Paragraph text (when kind == "text"/"heading") or resolved EPUB zip image href (when kind == "image")
+    /// Paragraph text, or resolved image ref (EPUB zip href / MD data URI / MD relative path)
     pub value: String,
     /// Optional image alt caption
     pub alt: String,
