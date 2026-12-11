@@ -441,4 +441,25 @@ void main() {
 
     StableSystemInsetsCache.instance.resetForTest();
   });
+
+  test('NovelCollection CRUD and cross-device sync bundle preserve custom categories', () async {
+    final pc = AioAppState();
+    final col = await pc.createNovelCollection('科幻精选');
+    await pc.setBooksForNovelCollection(col.id, {'nvl_1', 'nvl_2'});
+    expect(pc.collectionIdsForNovel('nvl_1'), {col.id});
+    await pc.renameNovelCollection(col.id, '硬核科幻');
+    expect(pc.novelCollections.first.name, '硬核科幻');
+
+    final bundle = pc.exportGlobalSyncBundleJson();
+    final phone = AioAppState();
+    await phone.mergeRemoteGlobalSyncBundleJson(bundle, 5);
+    expect(phone.novelCollections.length, 1);
+    expect(phone.novelCollections.first.name, '硬核科幻');
+    expect(phone.collectionIdsForNovel('nvl_2'), {col.id});
+
+    await phone.setNovelCollectionsForBook('nvl_2', {});
+    expect(phone.collectionIdsForNovel('nvl_2'), isEmpty);
+    await phone.deleteNovelCollection(col.id);
+    expect(phone.novelCollections, isEmpty);
+  });
 }

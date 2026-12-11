@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'package:aio/core/services/native_pdf_service.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
 
@@ -35,6 +36,8 @@ class GlobalSettings {
   final bool novelShowStatusBar;
   final bool novelDualColumnWide;
   final String novelScriptMode; // 'original' | 'simplified' | 'traditional'
+  final String pdfViewMode; // 'scroll' | 'single' | 'double'
+  final bool pdfNightInvert;
   final String comicDefaultMode; // 'webtoon' | 'single' | 'double'
   final bool comicRtl;
   final bool syncDeleteEnabled;
@@ -56,6 +59,8 @@ class GlobalSettings {
     this.novelShowStatusBar = true,
     this.novelDualColumnWide = false,
     this.novelScriptMode = 'original',
+    this.pdfViewMode = 'scroll',
+    this.pdfNightInvert = false,
     this.comicDefaultMode = 'webtoon',
     this.comicRtl = false,
     this.syncDeleteEnabled = true,
@@ -78,6 +83,8 @@ class GlobalSettings {
     bool? novelShowStatusBar,
     bool? novelDualColumnWide,
     String? novelScriptMode,
+    String? pdfViewMode,
+    bool? pdfNightInvert,
     String? comicDefaultMode,
     bool? comicRtl,
     bool? syncDeleteEnabled,
@@ -100,6 +107,8 @@ class GlobalSettings {
       novelShowStatusBar: novelShowStatusBar ?? this.novelShowStatusBar,
       novelDualColumnWide: novelDualColumnWide ?? this.novelDualColumnWide,
       novelScriptMode: novelScriptMode ?? this.novelScriptMode,
+      pdfViewMode: pdfViewMode ?? this.pdfViewMode,
+      pdfNightInvert: pdfNightInvert ?? this.pdfNightInvert,
       comicDefaultMode: comicDefaultMode ?? this.comicDefaultMode,
       comicRtl: comicRtl ?? this.comicRtl,
       syncDeleteEnabled: syncDeleteEnabled ?? this.syncDeleteEnabled,
@@ -123,6 +132,8 @@ class GlobalSettings {
         'novelShowStatusBar': novelShowStatusBar,
         'novelDualColumnWide': novelDualColumnWide,
         'novelScriptMode': novelScriptMode,
+        'pdfViewMode': pdfViewMode,
+        'pdfNightInvert': pdfNightInvert,
         'comicDefaultMode': comicDefaultMode,
         'comicRtl': comicRtl,
         'syncDeleteEnabled': syncDeleteEnabled,
@@ -154,6 +165,8 @@ class GlobalSettings {
       novelShowStatusBar: (json['novelShowStatusBar'] as bool?) ?? true,
       novelDualColumnWide: (json['novelDualColumnWide'] as bool?) ?? false,
       novelScriptMode: (json['novelScriptMode'] as String?) ?? 'original',
+      pdfViewMode: (json['pdfViewMode'] as String?) ?? 'scroll',
+      pdfNightInvert: (json['pdfNightInvert'] as bool?) ?? false,
       comicDefaultMode: (json['comicDefaultMode'] as String?) ?? 'webtoon',
       comicRtl: (json['comicRtl'] as bool?) ?? false,
       syncDeleteEnabled: (json['syncDeleteEnabled'] as bool?) ?? true,
@@ -564,6 +577,44 @@ class MusicPlaylist {
       );
 }
 
+class NovelCollection {
+  final String id;
+  final String name;
+  final List<String> novelIds;
+  final int createdAtMs;
+
+  const NovelCollection({
+    required this.id,
+    required this.name,
+    required this.novelIds,
+    required this.createdAtMs,
+  });
+
+  NovelCollection copyWith({String? name, List<String>? novelIds}) =>
+      NovelCollection(
+        id: id,
+        name: name ?? this.name,
+        novelIds: novelIds ?? this.novelIds,
+        createdAtMs: createdAtMs,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'novelIds': novelIds,
+        'createdAtMs': createdAtMs,
+      };
+
+  factory NovelCollection.fromJson(Map<String, dynamic> j) => NovelCollection(
+        id: (j['id'] as String?) ?? '',
+        name: (j['name'] as String?) ?? '未命名分类',
+        novelIds:
+            (j['novelIds'] as List<dynamic>?)?.map((e) => e.toString()).toList() ??
+                [],
+        createdAtMs: (j['createdAtMs'] as num?)?.toInt() ?? 0,
+      );
+}
+
 class AioAppState extends ChangeNotifier {
   GlobalSettings global = const GlobalSettings();
   DeviceSettings device = const DeviceSettings();
@@ -574,6 +625,7 @@ class AioAppState extends ChangeNotifier {
 
   final Map<String, NovelProgress> novelProgress = {};
   final Map<String, List<NovelBookmark>> novelBookmarks = {};
+  final List<NovelCollection> novelCollections = [];
   final Map<String, ComicProgress> comicProgress = {};
   final Map<String, String> comicModeOverrides = {};
   final Set<String> favoriteTrackIds = {};
@@ -595,6 +647,7 @@ class AioAppState extends ChangeNotifier {
   final Set<String> _loadedCustomFonts = {};
 
   int _globalUpdatedAtMs = 0;
+  int _novelCollectionsUpdatedAtMs = 0;
   int _playlistsUpdatedAtMs = 0;
   int _favoritesUpdatedAtMs = 0;
   int _lyricOffsetsUpdatedAtMs = 0;
@@ -780,6 +833,8 @@ class AioAppState extends ChangeNotifier {
       global = GlobalSettings.fromJson(map['global'] as Map<String, dynamic>?);
       device = DeviceSettings.fromJson(map['device'] as Map<String, dynamic>?);
       _globalUpdatedAtMs = (map['globalUpdatedAtMs'] as num?)?.toInt() ?? 0;
+      _novelCollectionsUpdatedAtMs =
+          (map['novelCollectionsUpdatedAtMs'] as num?)?.toInt() ?? 0;
       _playlistsUpdatedAtMs = (map['playlistsUpdatedAtMs'] as num?)?.toInt() ?? 0;
       _favoritesUpdatedAtMs = (map['favoritesUpdatedAtMs'] as num?)?.toInt() ?? 0;
       _lyricOffsetsUpdatedAtMs =
@@ -802,6 +857,27 @@ class AioAppState extends ChangeNotifier {
               .toList();
         }
       }
+      final nc = map['novelCollections'] as List<dynamic>?;
+      if (nc != null) {
+        novelCollections.addAll(
+          nc
+              .whereType<Map<String, dynamic>>()
+              .map(NovelCollection.fromJson),
+        );
+      }
+      final rNcTs = (map['novelCollectionsUpdatedAtMs'] as num?)?.toInt() ?? 0;
+      final rNc = map['novelCollections'] as List<dynamic>?;
+      if (rNc != null && rNcTs >= _novelCollectionsUpdatedAtMs) {
+        novelCollections
+          ..clear()
+          ..addAll(
+            rNc
+                .whereType<Map<String, dynamic>>()
+                .map(NovelCollection.fromJson),
+          );
+        _novelCollectionsUpdatedAtMs = rNcTs;
+      }
+
       final cp = map['comicProgress'] as Map<String, dynamic>?;
       if (cp != null) {
         for (final entry in cp.entries) {
@@ -1004,6 +1080,7 @@ class AioAppState extends ChangeNotifier {
       'schemaVersion': 2,
       'global': global.toJson(),
       'globalUpdatedAtMs': _globalUpdatedAtMs,
+      'novelCollectionsUpdatedAtMs': _novelCollectionsUpdatedAtMs,
       'playlistsUpdatedAtMs': _playlistsUpdatedAtMs,
       'favoritesUpdatedAtMs': _favoritesUpdatedAtMs,
       'lyricOffsetsUpdatedAtMs': _lyricOffsetsUpdatedAtMs,
@@ -1013,6 +1090,7 @@ class AioAppState extends ChangeNotifier {
       'novelBookmarks': novelBookmarks.map(
         (k, v) => MapEntry(k, v.map((b) => b.toJson()).toList()),
       ),
+      'novelCollections': novelCollections.map((c) => c.toJson()).toList(),
       'comicProgress': comicProgress.map((k, v) => MapEntry(k, v.toJson())),
       'comicModeOverrides': comicModeOverrides,
       'favoriteTrackIds': favoriteTrackIds.toList(),
@@ -1038,6 +1116,7 @@ class AioAppState extends ChangeNotifier {
       'schemaVersion': 1,
       'global': global.toJson(),
       'globalUpdatedAtMs': _globalUpdatedAtMs,
+      'novelCollectionsUpdatedAtMs': _novelCollectionsUpdatedAtMs,
       'playlistsUpdatedAtMs': _playlistsUpdatedAtMs,
       'favoritesUpdatedAtMs': _favoritesUpdatedAtMs,
       'lyricOffsetsUpdatedAtMs': _lyricOffsetsUpdatedAtMs,
@@ -1046,6 +1125,7 @@ class AioAppState extends ChangeNotifier {
       'novelBookmarks': novelBookmarks.map(
         (k, v) => MapEntry(k, v.map((b) => b.toJson()).toList()),
       ),
+      'novelCollections': novelCollections.map((c) => c.toJson()).toList(),
       'comicProgress': comicProgress.map((k, v) => MapEntry(k, v.toJson())),
       'comicModeOverrides': comicModeOverrides,
       'favoriteTrackIds': favoriteTrackIds.toList(),
@@ -1099,6 +1179,19 @@ class AioAppState extends ChangeNotifier {
             ..sort((a, b) => b.createdAtMs.compareTo(a.createdAtMs));
           novelBookmarks[entry.key] = merged;
         }
+      }
+
+      final rNcTs = (map['novelCollectionsUpdatedAtMs'] as num?)?.toInt() ?? 0;
+      final rNc = map['novelCollections'] as List<dynamic>?;
+      if (rNc != null && rNcTs >= _novelCollectionsUpdatedAtMs) {
+        novelCollections
+          ..clear()
+          ..addAll(
+            rNc
+                .whereType<Map<String, dynamic>>()
+                .map(NovelCollection.fromJson),
+          );
+        _novelCollectionsUpdatedAtMs = rNcTs;
       }
 
       final cp = map['comicProgress'] as Map<String, dynamic>?;
@@ -1360,11 +1453,18 @@ class AioAppState extends ChangeNotifier {
   Future<Uint8List?> loadNovelCover(NovelItem novel) {
     return _loadCoverCached(
       'nvl_${novel.id}_${novel.modifiedMs}',
-      () => rust.getNovelCover(
-        absPath: novel.absPath,
-        format: novel.format,
-        coverPath: novel.coverPath,
-      ),
+      () async {
+        final rustCover = await rust.getNovelCover(
+          absPath: novel.absPath,
+          format: novel.format,
+          coverPath: novel.coverPath,
+        );
+        if (rustCover != null && rustCover.isNotEmpty) return rustCover;
+        if (novel.format == 'pdf') {
+          return NativePdfService.instance.renderCover(novel.absPath);
+        }
+        return null;
+      },
     );
   }
 
@@ -1425,6 +1525,95 @@ class AioAppState extends ChangeNotifier {
     final idx = list.indexWhere((b) => b.id == bookmarkId);
     if (idx < 0) return;
     list[idx] = list[idx].copyWith(name: newName.trim());
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  // --- Novel Custom Categories / Collections (Cloud-Synced) ---
+
+  Set<String> collectionIdsForNovel(String novelId) {
+    return {
+      for (final c in novelCollections)
+        if (c.novelIds.contains(novelId)) c.id,
+    };
+  }
+
+  Future<NovelCollection> createNovelCollection(String name) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final col = NovelCollection(
+      id: 'nc_$now',
+      name: name.trim(),
+      novelIds: [],
+      createdAtMs: now,
+    );
+    novelCollections.add(col);
+    _novelCollectionsUpdatedAtMs = now;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+    return col;
+  }
+
+  Future<void> renameNovelCollection(String collectionId, String newName) async {
+    final clean = newName.trim();
+    if (clean.isEmpty) return;
+    final idx = novelCollections.indexWhere((c) => c.id == collectionId);
+    if (idx < 0) return;
+    novelCollections[idx] = novelCollections[idx].copyWith(name: clean);
+    _novelCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  Future<void> deleteNovelCollection(String collectionId) async {
+    final before = novelCollections.length;
+    novelCollections.removeWhere((c) => c.id == collectionId);
+    if (novelCollections.length == before) return;
+    _novelCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  Future<void> setNovelCollectionsForBook(
+    String novelId,
+    Set<String> selectedCollectionIds,
+  ) async {
+    var changed = false;
+    for (var i = 0; i < novelCollections.length; i++) {
+      final c = novelCollections[i];
+      final wants = selectedCollectionIds.contains(c.id);
+      final has = c.novelIds.contains(novelId);
+      if (wants != has) {
+        final next = List<String>.from(c.novelIds);
+        if (wants) {
+          next.add(novelId);
+        } else {
+          next.remove(novelId);
+        }
+        novelCollections[i] = c.copyWith(novelIds: next);
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    _novelCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  Future<void> setBooksForNovelCollection(
+    String collectionId,
+    Set<String> selectedNovelIds,
+  ) async {
+    final idx = novelCollections.indexWhere((c) => c.id == collectionId);
+    if (idx < 0) return;
+    novelCollections[idx] = novelCollections[idx].copyWith(
+      novelIds: selectedNovelIds.toList(),
+    );
+    _novelCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
     notifyListeners();
     await _saveToDisk();
     _emitGlobalChanged();

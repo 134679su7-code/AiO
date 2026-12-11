@@ -2,19 +2,22 @@ import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
+import 'package:aio/core/services/native_pdf_service.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/widgets/async_cover.dart';
 import 'package:aio/core/widgets/hover_card.dart';
 import 'package:aio/core/widgets/library_welcome_card.dart';
 import 'package:aio/features/music/music_controller.dart';
+import 'package:aio/features/novel/novel_category_dialogs.dart';
 import 'package:aio/features/novel/novel_detail_page.dart';
 import 'package:aio/features/novel/novel_reader_page.dart';
 import 'package:aio/features/novel/novel_session_cache.dart';
+import 'package:aio/features/novel/pdf_reader_page.dart';
 import 'package:aio/features/sync/pending_offline_section.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/src/rust/api/models.dart';
 
-enum _NovelView { all, recent, folders }
+enum _NovelView { recent, collection, folders }
 
 class NovelTab extends StatefulWidget {
   final AioAppState appState;
@@ -37,29 +40,53 @@ class NovelTab extends StatefulWidget {
 }
 
 class _NovelTabState extends State<NovelTab> {
-  _NovelView _view = _NovelView.all;
+  _NovelView _view = _NovelView.recent;
+  String? _selectedCollectionId;
   String _query = '';
   String? _selectedFolder;
   String? _lastPrewarmedKey;
 
-  void _maybePrewarmTopNovel(List<NovelItem> novels) {
-    if (novels.isEmpty) return;
-    NovelItem? target;
-    int targetCh = 0;
-    int latestMs = -1;
-    for (final n in novels) {
-      final p = widget.appState.novelProgress[n.id];
-      if (p != null && p.updatedAtMs > latestMs) {
-        latestMs = p.updatedAtMs;
-        target = n;
-        targetCh = p.chapterIndex;
+  /// Unified ordering: read books first by most recently read, then unread books
+  /// by most recently imported/modified (newest first).
+  List<NovelItem> _sortByRecent(List<NovelItem> list) {
+    final sorted = List<NovelItem>.from(list);
+    sorted.sort((a, b) {
+      final pa = widget.appState.novelProgress[a.id];
+      final pb = widget.appState.novelProgress[b.id];
+      if (pa != null && pb != null) {
+        final cmp = pb.updatedAtMs.compareTo(pa.updatedAtMs);
+        if (cmp != 0) return cmp;
+      } else if (pa != null) {
+        return -1;
+      } else if (pb != null) {
+        return 1;
       }
-    }
-    target ??= novels.first;
+      final mCmp = b.modifiedMs.compareTo(a.modifiedMs);
+      if (mCmp != 0) return mCmp;
+      return a.title.compareTo(b.title);
+    });
+    return sorted;
+  }
+
+  void _maybePrewarmTopNovel(List<NovelItem> sortedNovels) {
+    if (sortedNovels.isEmpty) return;
+    final target = sortedNovels.first;
+    final p = widget.appState.novelProgress[target.id];
+    final targetCh = p?.chapterIndex ?? 0;
     final key = '${target.absPath}|${target.modifiedMs}|$targetCh';
     if (_lastPrewarmedKey == key) return;
     _lastPrewarmedKey = key;
-    NovelSessionCache.instance.prewarm(target, chapterIndex: targetCh);
+    if (target.format == 'pdf') {
+      NativePdfService.instance.getInfo(target.absPath).catchError(
+            (_) => const PdfDocInfo(
+              pageCount: 0,
+              firstWidth: 595,
+              firstHeight: 842,
+            ),
+          );
+    } else {
+      NovelSessionCache.instance.prewarm(target, chapterIndex: targetCh);
+    }
   }
 
   void _openNovelDetail(NovelItem novel) {
@@ -77,11 +104,17 @@ class _NovelTabState extends State<NovelTab> {
   void _openNovelReader(NovelItem novel) {
     Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => NovelReaderPage(
-          novel: novel,
-          appState: widget.appState,
-          music: widget.music,
-        ),
+        builder: (_) => novel.format == 'pdf'
+            ? PdfReaderPage(
+                novel: novel,
+                appState: widget.appState,
+                music: widget.music,
+              )
+            : NovelReaderPage(
+                novel: novel,
+                appState: widget.appState,
+                music: widget.music,
+              ),
       ),
     );
   }
@@ -103,6 +136,11 @@ class _NovelTabState extends State<NovelTab> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            ListTile(
+              leading: const Icon(Icons.label_outline_rounded),
+              title: const Text('加入分类'),
+              onTap: () => Navigator.pop(ctx, 'category'),
+            ),
             ListTile(
               leading: const Icon(Icons.info_outline_rounded),
               title: const Text('查看详情'),
@@ -135,7 +173,14 @@ class _NovelTabState extends State<NovelTab> {
         ),
       ),
     );
-    if (choice == 'detail') {
+    if (!mounted) return;
+    if (choice == 'category') {
+      await NovelCategoryDialogs.pickCategoriesForBook(
+        context,
+        widget.appState,
+        novel,
+      );
+    } else if (choice == 'detail') {
       _openNovelDetail(novel);
     } else if (choice == 'open') {
       _openNovelReader(novel);
@@ -145,6 +190,7 @@ class _NovelTabState extends State<NovelTab> {
       await _confirmDelete(novel);
     }
   }
+
   Future<void> _confirmDelete(NovelItem novel) async {
     final ok = await showDialog<bool>(
       context: context,
@@ -156,7 +202,10 @@ class _NovelTabState extends State<NovelTab> {
               : '将永久删除本地文件「${novel.relPath}」。',
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
           FilledButton(
             onPressed: () => Navigator.pop(ctx, true),
             child: const Text('删除'),
@@ -174,6 +223,7 @@ class _NovelTabState extends State<NovelTab> {
       context: context,
       position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx + 1, pos.dy + 1),
       items: [
+        const PopupMenuItem(value: 'category', child: Text('加入分类')),
         const PopupMenuItem(value: 'detail', child: Text('查看详情')),
         const PopupMenuItem(value: 'open', child: Text('直接阅读')),
         if (Platform.isWindows)
@@ -181,7 +231,14 @@ class _NovelTabState extends State<NovelTab> {
         const PopupMenuItem(value: 'delete', child: Text('删除本地文件')),
       ],
     );
-    if (choice == 'detail') {
+    if (!mounted) return;
+    if (choice == 'category') {
+      await NovelCategoryDialogs.pickCategoriesForBook(
+        context,
+        widget.appState,
+        novel,
+      );
+    } else if (choice == 'detail') {
       _openNovelDetail(novel);
     } else if (choice == 'open') {
       _openNovelReader(novel);
@@ -189,6 +246,102 @@ class _NovelTabState extends State<NovelTab> {
       await widget.appState.revealInExplorer(novel.absPath);
     } else if (choice == 'delete') {
       await _confirmDelete(novel);
+    }
+  }
+
+  Future<void> _showCollectionMenu(
+    NovelCollection col, {
+    Offset? globalPos,
+  }) async {
+    String? choice;
+    if (globalPos != null) {
+      choice = await showMenu<String>(
+        context: context,
+        position: RelativeRect.fromLTRB(
+          globalPos.dx,
+          globalPos.dy,
+          globalPos.dx + 1,
+          globalPos.dy + 1,
+        ),
+        items: const [
+          PopupMenuItem(value: 'books', child: Text('管理书目')),
+          PopupMenuItem(value: 'rename', child: Text('重命名分类')),
+          PopupMenuItem(value: 'delete', child: Text('删除分类')),
+        ],
+      );
+    } else {
+      choice = await showModalBottomSheet<String>(
+        context: context,
+        showDragHandle: true,
+        builder: (ctx) => SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                title: Text(
+                  col.name,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                subtitle: Text('${col.novelIds.length} 本书'),
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.playlist_add_check_rounded),
+                title: const Text('管理书目'),
+                onTap: () => Navigator.pop(ctx, 'books'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.edit_outlined),
+                title: const Text('重命名分类'),
+                onTap: () => Navigator.pop(ctx, 'rename'),
+              ),
+              ListTile(
+                leading: Icon(
+                  Icons.delete_outline_rounded,
+                  color: Theme.of(ctx).colorScheme.error,
+                ),
+                title: Text(
+                  '删除分类',
+                  style: TextStyle(color: Theme.of(ctx).colorScheme.error),
+                ),
+                onTap: () => Navigator.pop(ctx, 'delete'),
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        ),
+      );
+    }
+    if (!mounted || choice == null) return;
+    if (choice == 'books') {
+      await NovelCategoryDialogs.manageBooksInCategory(
+        context,
+        widget.appState,
+        col,
+      );
+    } else if (choice == 'rename') {
+      await NovelCategoryDialogs.showRename(context, widget.appState, col);
+    } else if (choice == 'delete') {
+      final deleted =
+          await NovelCategoryDialogs.confirmDelete(context, widget.appState, col);
+      if (deleted && mounted && _selectedCollectionId == col.id) {
+        setState(() {
+          _view = _NovelView.recent;
+          _selectedCollectionId = null;
+        });
+      }
+    }
+  }
+
+  Future<void> _handleCreateCategory() async {
+    final created =
+        await NovelCategoryDialogs.showCreate(context, widget.appState);
+    if (created != null && mounted) {
+      setState(() {
+        _view = _NovelView.collection;
+        _selectedCollectionId = created.id;
+        _selectedFolder = null;
+      });
     }
   }
 
@@ -212,7 +365,8 @@ class _NovelTabState extends State<NovelTab> {
     }
 
     final width = MediaQuery.sizeOf(context).width;
-    final cols = width >= 1150 ? 6 : (width >= 820 ? 4 : (width >= 560 ? 3 : 2));
+    final cols =
+        width >= 1150 ? 6 : (width >= 820 ? 4 : (width >= 560 ? 3 : 2));
 
     return GridView.builder(
       padding: const EdgeInsets.fromLTRB(20, 8, 20, 110),
@@ -247,7 +401,9 @@ class _NovelTabState extends State<NovelTab> {
                         initialBytes: widget.appState.peekCover(coverKey),
                         loader: () => widget.appState.loadNovelCover(novel),
                         fallbackLabel: novel.title,
-                        fallbackIcon: Icons.menu_book_rounded,
+                        fallbackIcon: novel.format == 'pdf'
+                            ? Icons.picture_as_pdf_rounded
+                            : Icons.menu_book_rounded,
                         borderRadius: BorderRadius.circular(14),
                       ),
                     ),
@@ -298,7 +454,8 @@ class _NovelTabState extends State<NovelTab> {
                 novel.title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5),
+                style:
+                    const TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5),
               ),
               const SizedBox(height: 2),
               Text(
@@ -311,6 +468,94 @@ class _NovelTabState extends State<NovelTab> {
           ),
         );
       },
+    );
+  }
+
+  Widget _buildCollectionView(
+    NovelCollection col,
+    List<NovelItem> allSortedNovels,
+  ) {
+    final scheme = Theme.of(context).colorScheme;
+    final idSet = col.novelIds.toSet();
+    final books = allSortedNovels.where((n) => idSet.contains(n.id)).toList();
+
+    if (books.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.bookmarks_outlined,
+                size: 38,
+                color: scheme.onSurfaceVariant.withValues(alpha: 0.55),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                '「${col.name}」里还没有书',
+                style: TextStyle(
+                  fontSize: 14,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 14),
+              FilledButton.icon(
+                onPressed: () => NovelCategoryDialogs.manageBooksInCategory(
+                  context,
+                  widget.appState,
+                  col,
+                ),
+                icon: const Icon(Icons.playlist_add_rounded, size: 18),
+                label: const Text('选择书目加入'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 2, 16, 2),
+          child: Row(
+            children: [
+              Text(
+                '${books.length} 本',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+              const Spacer(),
+              TextButton.icon(
+                onPressed: () => NovelCategoryDialogs.manageBooksInCategory(
+                  context,
+                  widget.appState,
+                  col,
+                ),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                ),
+                icon: const Icon(Icons.playlist_add_check_rounded, size: 17),
+                label: const Text('管理书目', style: TextStyle(fontSize: 12.5)),
+              ),
+              IconButton(
+                tooltip: '分类选项',
+                visualDensity: VisualDensity.compact,
+                icon: Icon(
+                  Icons.more_horiz_rounded,
+                  size: 19,
+                  color: scheme.onSurfaceVariant,
+                ),
+                onPressed: () => _showCollectionMenu(col),
+              ),
+            ],
+          ),
+        ),
+        Expanded(child: _buildGrid(books)),
+      ],
     );
   }
 
@@ -334,12 +579,15 @@ class _NovelTabState extends State<NovelTab> {
                 ),
                 Text(
                   _selectedFolder!,
-                  style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ],
             ),
           ),
-          Expanded(child: _buildGrid(byFolder[_selectedFolder]!)),
+          Expanded(child: _buildGrid(_sortByRecent(byFolder[_selectedFolder]!))),
         ],
       );
     }
@@ -373,9 +621,25 @@ class _NovelTabState extends State<NovelTab> {
       listenable: Listenable.merge([widget.appState, widget.sync]),
       builder: (context, _) {
         final novels = widget.appState.novels;
-        _maybePrewarmTopNovel(novels);
+        final sortedNovels = _sortByRecent(novels);
+        _maybePrewarmTopNovel(sortedNovels);
         final pendingOffline = widget.sync.pendingForCategory('novel');
         final scheme = Theme.of(context).colorScheme;
+        final collections = widget.appState.novelCollections;
+
+        NovelCollection? activeCollection;
+        if (_view == _NovelView.collection && _selectedCollectionId != null) {
+          for (final c in collections) {
+            if (c.id == _selectedCollectionId) {
+              activeCollection = c;
+              break;
+            }
+          }
+          if (activeCollection == null) {
+            _view = _NovelView.recent;
+            _selectedCollectionId = null;
+          }
+        }
 
         if (novels.isEmpty) {
           return Column(
@@ -411,21 +675,12 @@ class _NovelTabState extends State<NovelTab> {
                   icon: Icons.menu_book_rounded,
                   categoryLabel: '小说',
                   subdirName: 'Novels',
-                  formatsHint: 'EPUB / TXT / MD',
+                  formatsHint: 'EPUB / PDF / TXT',
                 ),
               ),
             ],
           );
         }
-
-        final recentNovels = novels
-            .where((n) => widget.appState.novelProgress.containsKey(n.id))
-            .toList()
-          ..sort((a, b) {
-            final ta = widget.appState.novelProgress[a.id]?.updatedAtMs ?? 0;
-            final tb = widget.appState.novelProgress[b.id]?.updatedAtMs ?? 0;
-            return tb.compareTo(ta);
-          });
 
         return Column(
           children: [
@@ -477,22 +732,68 @@ class _NovelTabState extends State<NovelTab> {
                 scrollDirection: Axis.horizontal,
                 padding: const EdgeInsets.symmetric(horizontal: 20),
                 children: [
-                  for (final entry in const [
-                    (_NovelView.all, '全部小说'),
-                    (_NovelView.recent, '最近阅读'),
-                    (_NovelView.folders, '文件夹'),
-                  ])
+                  // Default merged view: Recent (read first by recency, unread by import order)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                      label: const Text('最近'),
+                      selected: _view == _NovelView.recent,
+                      onSelected: (_) => setState(() {
+                        _view = _NovelView.recent;
+                        _selectedCollectionId = null;
+                        _selectedFolder = null;
+                      }),
+                    ),
+                  ),
+                  // User custom categories (flat pill tabs, long-press or right-click to manage)
+                  for (final col in collections)
                     Padding(
                       padding: const EdgeInsets.only(right: 8),
-                      child: ChoiceChip(
-                        label: Text(entry.$2),
-                        selected: _view == entry.$1,
-                        onSelected: (_) => setState(() {
-                          _view = entry.$1;
-                          _selectedFolder = null;
-                        }),
+                      child: GestureDetector(
+                        onLongPress: () => _showCollectionMenu(col),
+                        onSecondaryTapDown: (d) => _showCollectionMenu(
+                          col,
+                          globalPos: d.globalPosition,
+                        ),
+                        child: ChoiceChip(
+                          label: Text(col.name),
+                          selected: _view == _NovelView.collection &&
+                              _selectedCollectionId == col.id,
+                          onSelected: (_) => setState(() {
+                            _view = _NovelView.collection;
+                            _selectedCollectionId = col.id;
+                            _selectedFolder = null;
+                          }),
+                        ),
                       ),
                     ),
+                  // Disk folders view
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                      label: const Text('文件夹'),
+                      selected: _view == _NovelView.folders,
+                      onSelected: (_) => setState(() {
+                        _view = _NovelView.folders;
+                        _selectedCollectionId = null;
+                        _selectedFolder = null;
+                      }),
+                    ),
+                  ),
+                  // Compact "+" chip to create a new custom category
+                  ActionChip(
+                    tooltip: '新建分类',
+                    avatar: Icon(
+                      Icons.add_rounded,
+                      size: 16,
+                      color: scheme.primary,
+                    ),
+                    label: Text(
+                      '分类',
+                      style: TextStyle(color: scheme.primary, fontSize: 13),
+                    ),
+                    onPressed: _handleCreateCategory,
+                  ),
                 ],
               ),
             ),
@@ -504,16 +805,11 @@ class _NovelTabState extends State<NovelTab> {
             ),
             Expanded(
               child: switch (_view) {
-                _NovelView.all => _buildGrid(novels),
-                _NovelView.recent => recentNovels.isEmpty
-                    ? Center(
-                        child: Text(
-                          '还没有阅读记录',
-                          style: TextStyle(color: scheme.onSurfaceVariant),
-                        ),
-                      )
-                    : _buildGrid(recentNovels),
-                _NovelView.folders => _buildFoldersView(novels),
+                _NovelView.recent => _buildGrid(sortedNovels),
+                _NovelView.collection => activeCollection != null
+                    ? _buildCollectionView(activeCollection, sortedNovels)
+                    : _buildGrid(sortedNovels),
+                _NovelView.folders => _buildFoldersView(sortedNovels),
               },
             ),
           ],

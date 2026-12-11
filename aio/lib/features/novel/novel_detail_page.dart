@@ -2,12 +2,15 @@ import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
+import 'package:aio/core/services/native_pdf_service.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/widgets/async_cover.dart';
 import 'package:aio/core/widgets/stable_safe_area.dart';
 import 'package:aio/features/music/music_controller.dart';
+import 'package:aio/features/novel/novel_category_dialogs.dart';
 import 'package:aio/features/novel/novel_reader_page.dart';
 import 'package:aio/features/novel/novel_session_cache.dart';
+import 'package:aio/features/novel/pdf_reader_page.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
 
@@ -37,15 +40,28 @@ class NovelDetailPage extends StatefulWidget {
 
 class _NovelDetailPageState extends State<NovelDetailPage> {
   NovelTocResult? _toc;
+  PdfDocInfo? _pdfInfo;
   bool _loading = true;
   String? _error;
   bool _reverseToc = false;
   String _tocQuery = '';
   bool _expandDesc = false;
 
+  bool get _isPdf => widget.novel.format == 'pdf';
+
   @override
   void initState() {
     super.initState();
+    if (_isPdf) {
+      final cachedPdf = NativePdfService.instance.peekInfo(widget.novel.absPath);
+      if (cachedPdf != null) {
+        _pdfInfo = cachedPdf;
+        _loading = false;
+      } else {
+        _loadPdfInfo();
+      }
+      return;
+    }
     final cached = NovelSessionCache.instance.peekToc(widget.novel);
     if (cached != null) {
       _toc = cached;
@@ -55,6 +71,25 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
       NovelSessionCache.instance.prewarm(widget.novel, chapterIndex: savedCh);
     } else {
       _loadToc();
+    }
+  }
+
+  Future<void> _loadPdfInfo() async {
+    try {
+      final info = await NativePdfService.instance.getInfo(widget.novel.absPath);
+      if (mounted) {
+        setState(() {
+          _pdfInfo = info;
+          _loading = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = e.toString();
+          _loading = false;
+        });
+      }
     }
   }
 
@@ -118,14 +153,21 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
     }
     Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => NovelReaderPage(
-          novel: widget.novel,
-          appState: widget.appState,
-          music: widget.music,
-          initialChapterIndex: chapterIndex,
-          initialScrollRatio: scrollRatio,
-          initialHighlightText: highlightText,
-        ),
+        builder: (_) => _isPdf
+            ? PdfReaderPage(
+                novel: widget.novel,
+                appState: widget.appState,
+                music: widget.music,
+                initialPageIndex: chapterIndex,
+              )
+            : NovelReaderPage(
+                novel: widget.novel,
+                appState: widget.appState,
+                music: widget.music,
+                initialChapterIndex: chapterIndex,
+                initialScrollRatio: scrollRatio,
+                initialHighlightText: highlightText,
+              ),
       ),
     );
   }
@@ -475,7 +517,12 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                                       label: _fmtSize(novel.sizeBytes),
                                       color: scheme.onSurfaceVariant,
                                     ),
-                                    if (chapters.isNotEmpty)
+                                    if (_isPdf && (_pdfInfo?.pageCount ?? 0) > 0)
+                                      _MetaPill(
+                                        label: '${_pdfInfo!.pageCount} 页',
+                                        color: scheme.onSurfaceVariant,
+                                      ),
+                                    if (!_isPdf && chapters.isNotEmpty)
                                       _MetaPill(
                                         label: '${chapters.length} 章',
                                         color: scheme.onSurfaceVariant,
@@ -514,7 +561,9 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                                   ),
                                   const SizedBox(height: 5),
                                   Text(
-                                    '已读 $pct% · 第 ${progress.chapterIndex + 1} 章',
+                                    _isPdf
+                                        ? '已读 $pct% · 第 ${progress.chapterIndex + 1} 页'
+                                        : '已读 $pct% · 第 ${progress.chapterIndex + 1} 章',
                                     style: TextStyle(
                                       fontSize: 12,
                                       color: scheme.onSurfaceVariant,
@@ -587,7 +636,56 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                       ),
                     ),
 
-                  // 3. TOC Header + Filter + Reverse
+                  // 3. TOC Header + Filter + Reverse (EPUB/TXT) or PDF Page Overview
+                  if (_isPdf)
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+                        child: Card(
+                          child: Padding(
+                            padding: const EdgeInsets.all(16),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  Icons.picture_as_pdf_rounded,
+                                  color: scheme.primary,
+                                  size: 24,
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        _loading
+                                            ? '正在读取 PDF 信息…'
+                                            : (_error != null
+                                                ? '读取失败：$_error'
+                                                : '共 ${_pdfInfo?.pageCount ?? 0} 页 · 原生高清渲染'),
+                                        style: const TextStyle(
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 3),
+                                      Text(
+                                        '支持连续滚读、单页/双页切换、无级缩放与夜间护眼反色',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: scheme.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    )
+                  else ...[
                   SliverToBoxAdapter(
                     child: Padding(
                       padding: const EdgeInsets.fromLTRB(20, 4, 16, 10),
@@ -757,6 +855,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                         },
                       ),
                     ),
+                  ],
                 ],
               ),
             ),
@@ -784,17 +883,38 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                       padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
                       child: Row(
                         children: [
-                          // Bookmarks button
+                          if (!_isPdf)
+                            TextButton.icon(
+                              onPressed: _openBookmarksSheet,
+                              icon: const Icon(
+                                Icons.bookmarks_outlined,
+                                size: 19,
+                              ),
+                              label: Text(
+                                bookmarks.isEmpty
+                                    ? '书签'
+                                    : '书签 ${bookmarks.length}',
+                                style: const TextStyle(fontSize: 13),
+                              ),
+                            ),
                           TextButton.icon(
-                            onPressed: _openBookmarksSheet,
+                            onPressed: () =>
+                                NovelCategoryDialogs.pickCategoriesForBook(
+                              context,
+                              widget.appState,
+                              novel,
+                            ),
                             icon: const Icon(
-                              Icons.bookmarks_outlined,
+                              Icons.label_outline_rounded,
                               size: 19,
                             ),
                             label: Text(
-                              bookmarks.isEmpty
-                                  ? '书签'
-                                  : '书签 ${bookmarks.length}',
+                              () {
+                                final cnt = widget.appState
+                                    .collectionIdsForNovel(novel.id)
+                                    .length;
+                                return cnt == 0 ? '分类' : '分类 $cnt';
+                              }(),
                               style: const TextStyle(fontSize: 13),
                             ),
                           ),

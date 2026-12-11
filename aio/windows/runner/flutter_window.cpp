@@ -6,6 +6,7 @@
 #include <iphlpapi.h>
 
 #include "flutter_window.h"
+#include "pdf_bridge.h"
 
 #include <commctrl.h>
 #include <flutter/standard_method_codec.h>
@@ -110,6 +111,7 @@ namespace {
 
 constexpr UINT_PTR kAioKeySubclassId = 0xA105;
 constexpr UINT kWmNetworkChanged = WM_APP + 109;
+constexpr UINT kWmPdfResult = WM_APP + 110;
 
 void WINAPI OnIpInterfaceChanged(PVOID caller_context,
                                  PMIB_IPINTERFACE_ROW row,
@@ -473,6 +475,24 @@ bool FlutterWindow::OnCreate() {
         }
       });
 
+  // Native Windows WinRT PDF renderer channel (0 external DLL overhead).
+  pdf_bridge_ = std::make_unique<WindowsPdfBridge>(GetHandle(), kWmPdfResult);
+  pdf_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "com.aio.media.aio/pdf_renderer",
+          &flutter::StandardMethodCodec::GetInstance());
+  pdf_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (pdf_bridge_) {
+          pdf_bridge_->HandleMethodCall(call, std::move(result));
+        } else {
+          result->Error("UNAVAILABLE", "PDF bridge destroyed");
+        }
+      });
+
   // Install Win+V clipboard history paste fix subclass on Flutter view HWND.
   key_patch_state_ = std::make_unique<AioKeyPatchState>();
   key_patch_state_->chrome_channel = chrome_channel_.get();
@@ -531,6 +551,11 @@ void FlutterWindow::OnDestroy() {
   }
   drop_channel_.reset();
   chrome_channel_.reset();
+  pdf_channel_.reset();
+  if (pdf_bridge_) {
+    pdf_bridge_->Shutdown();
+    pdf_bridge_.reset();
+  }
 
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -563,6 +588,12 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         if (chrome_channel_) {
           chrome_channel_->InvokeMethod("networkChanged", nullptr);
         }
+      }
+      return 0;
+    }
+    case kWmPdfResult: {
+      if (pdf_bridge_) {
+        pdf_bridge_->DrainUiCallbacks();
       }
       return 0;
     }

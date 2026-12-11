@@ -6,7 +6,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -15,6 +18,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.core.app.ActivityCompat
@@ -27,7 +31,9 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.Executors
 
 class MainActivity : AudioServiceActivity() {
     companion object {
@@ -43,6 +49,11 @@ class MainActivity : AudioServiceActivity() {
     private var lastNetSignature: String? = null
     private var interceptVolumeKeys: Boolean = false
     private var pendingQrResult: MethodChannel.Result? = null
+    private val pdfExecutor = Executors.newSingleThreadExecutor()
+    private var cachedPdfPath: String? = null
+    private var cachedPdfMtime: Long = 0L
+    private var cachedPdfPfd: ParcelFileDescriptor? = null
+    private var cachedPdfRenderer: PdfRenderer? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -330,6 +341,144 @@ class MainActivity : AudioServiceActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.aio.media.aio/pdf_renderer"
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getInfo" -> {
+                    val path = call.argument<String>("path")?.trim() ?: ""
+                    if (path.isEmpty()) {
+                        result.error("BAD_ARG", "PDF path is empty", null)
+                        return@setMethodCallHandler
+                    }
+                    pdfExecutor.execute {
+                        try {
+                            val renderer = openPdfRendererCached(path)
+                            val count = renderer.pageCount
+                            var firstW = 595.0
+                            var firstH = 842.0
+                            if (count > 0) {
+                                renderer.openPage(0).use { p0 ->
+                                    if (p0.width > 0 && p0.height > 0) {
+                                        firstW = p0.width.toDouble()
+                                        firstH = p0.height.toDouble()
+                                    }
+                                }
+                            }
+                            mainHandler.post {
+                                result.success(
+                                    mapOf(
+                                        "pageCount" to count,
+                                        "firstWidth" to firstW,
+                                        "firstHeight" to firstH
+                                    )
+                                )
+                            }
+                        } catch (e: Exception) {
+                            mainHandler.post {
+                                result.error("PDF_ERR", e.message ?: "Failed to open PDF", null)
+                            }
+                        }
+                    }
+                }
+                "renderPage" -> {
+                    val path = call.argument<String>("path")?.trim() ?: ""
+                    val pageIdx = call.argument<Int>("pageIndex") ?: 0
+                    val targetW = (call.argument<Int>("width") ?: 1080).coerceIn(180, 2600)
+                    if (path.isEmpty() || pageIdx < 0) {
+                        result.error("BAD_ARG", "Invalid PDF render arguments", null)
+                        return@setMethodCallHandler
+                    }
+                    pdfExecutor.execute {
+                        try {
+                            val renderer = openPdfRendererCached(path)
+                            if (pageIdx >= renderer.pageCount) {
+                                mainHandler.post {
+                                    result.error("OUT_OF_RANGE", "PDF page out of range", null)
+                                }
+                                return@execute
+                            }
+                            var bytes: ByteArray
+                            var outW: Int
+                            var outH: Int
+                            renderer.openPage(pageIdx).use { page ->
+                                val aspect = if (page.width > 0 && page.height > 0) {
+                                    page.height.toDouble() / page.width.toDouble()
+                                } else {
+                                    1.414
+                                }
+                                outW = targetW
+                                outH = (outW * aspect + 0.5).toInt().coerceIn(180, 4200)
+                                val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                                try {
+                                    Canvas(bmp).drawColor(Color.WHITE)
+                                    page.render(
+                                        bmp,
+                                        null,
+                                        null,
+                                        PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY
+                                    )
+                                    val baos = ByteArrayOutputStream()
+                                    bmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
+                                    bytes = baos.toByteArray()
+                                } finally {
+                                    bmp.recycle()
+                                }
+                            }
+                            mainHandler.post {
+                                result.success(
+                                    mapOf(
+                                        "bytes" to bytes,
+                                        "width" to outW,
+                                        "height" to outH
+                                    )
+                                )
+                            }
+                        } catch (e: Exception) {
+                            mainHandler.post {
+                                result.error("PDF_ERR", e.message ?: "Failed to render PDF page", null)
+                            }
+                        }
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    private fun openPdfRendererCached(path: String): PdfRenderer {
+        val file = File(path)
+        if (!file.isFile) {
+            throw IllegalStateException("PDF file not found: $path")
+        }
+        val mtime = file.lastModified()
+        val existing = cachedPdfRenderer
+        if (existing != null && cachedPdfPath == path && cachedPdfMtime == mtime) {
+            return existing
+        }
+        closePdfRendererCached()
+        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        val renderer = PdfRenderer(pfd)
+        cachedPdfPath = path
+        cachedPdfMtime = mtime
+        cachedPdfPfd = pfd
+        cachedPdfRenderer = renderer
+        return renderer
+    }
+
+    private fun closePdfRendererCached() {
+        try {
+            cachedPdfRenderer?.close()
+        } catch (_: Exception) {}
+        try {
+            cachedPdfPfd?.close()
+        } catch (_: Exception) {}
+        cachedPdfRenderer = null
+        cachedPdfPfd = null
+        cachedPdfPath = null
+        cachedPdfMtime = 0L
     }
 
     private fun registerNetworkWatcher() {
@@ -384,6 +533,8 @@ class MainActivity : AudioServiceActivity() {
             } catch (_: Exception) {}
         }
         networkCallback = null
+        pdfExecutor.execute { closePdfRendererCached() }
+        pdfExecutor.shutdown()
         super.onDestroy()
     }
 

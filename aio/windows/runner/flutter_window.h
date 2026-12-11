@@ -13,6 +13,7 @@
 
 class AioDropTarget;
 struct AioKeyPatchState;
+class WindowsPdfBridge;
 
 // A window that hosts the Flutter view and native Windows OLE Drag & Drop.
 class FlutterWindow : public Win32Window {
@@ -32,6 +33,8 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> drop_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> chrome_channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> pdf_channel_;
+  std::unique_ptr<WindowsPdfBridge> pdf_bridge_;
   HWND drop_target_hwnd_ = nullptr;
   AioDropTarget* drop_target_ = nullptr;
   std::unique_ptr<AioKeyPatchState> key_patch_state_;

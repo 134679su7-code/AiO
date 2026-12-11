@@ -13,8 +13,8 @@ use quick_xml::Reader;
 use regex::Regex;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use walkdir::WalkDir;
 use zip::ZipArchive;
@@ -81,20 +81,9 @@ fn parse_novel_item(library_root: &Path, novels_root: &Path, path: &Path, fmt: &
             }
             has_embedded_cover = epub_meta.cover_href.is_some();
         }
-    } else if fmt == "md" {
-        if let Ok(fm) = read_md_front_matter_quick(path) {
-            if !fm.title.trim().is_empty() {
-                title = fm.title.clone();
-            }
-            if !fm.author.trim().is_empty() {
-                author = fm.author.clone();
-            }
-            if let Some(ref cov) = fm.cover {
-                if cov.starts_with("data:") || resolve_local_md_image_path(path, cov).is_some() {
-                    has_embedded_cover = true;
-                }
-            }
-        }
+    } else if fmt == "pdf" {
+        // PDF books render Page 1 natively on Android (PdfRenderer) / Windows (WinRT PdfDocument)
+        has_embedded_cover = true;
     }
 
     // Optional sidecar .meta.json (from future AI ingest tool)
@@ -869,432 +858,11 @@ fn make_excerpt_from_paragraphs(paras: &[String], max_chars: usize) -> String {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// AiO Novel Markdown (novel-md/1) Parser + Cache
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Default)]
-struct MdFrontMatter {
-    title: String,
-    author: String,
-    description: String,
-    cover: Option<String>,
-    tags: Vec<String>,
-}
-
-#[derive(Clone)]
-struct MdChapter {
-    title: String,
-    blocks: Vec<NovelContentBlock>,
-    paragraphs: Vec<String>,
-    char_count: u32,
-}
-
-struct MdBook {
-    meta: MdFrontMatter,
-    chapters: Vec<MdChapter>,
-    total_chars: u64,
-}
-
-struct CachedMdBook {
-    path: String,
-    size_bytes: u64,
-    modified_ms: i64,
-    book: Arc<MdBook>,
-}
-
-static MD_BOOK_CACHE: OnceLock<Mutex<Vec<CachedMdBook>>> = OnceLock::new();
-
-fn unquote_yaml_scalar(s: &str) -> String {
-    let t = s.trim();
-    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
-        t[1..t.len() - 1].to_string()
-    } else {
-        t.to_string()
-    }
-}
-
-fn parse_yaml_tags(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
-    trimmed
-        .split(|c| c == ',' || c == '，' || c == ';')
-        .map(|s| unquote_yaml_scalar(s))
-        .filter(|s| !s.is_empty())
-        .take(10)
-        .collect()
-}
-
-fn parse_front_matter_lines(fm_lines: &[String]) -> MdFrontMatter {
-    let mut meta = MdFrontMatter::default();
-    let mut i = 0usize;
-    while i < fm_lines.len() {
-        let raw = &fm_lines[i];
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            i += 1;
-            continue;
-        }
-        let Some((k_raw, v_raw)) = raw.split_once(':') else {
-            i += 1;
-            continue;
-        };
-        let key = k_raw.trim().to_ascii_lowercase();
-        let val = v_raw.trim();
-
-        if matches!(val, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
-            let mut block_lines = Vec::new();
-            i += 1;
-            while i < fm_lines.len() {
-                let nxt = &fm_lines[i];
-                if nxt.starts_with(' ') || nxt.starts_with('\t') || nxt.trim().is_empty() {
-                    block_lines.push(nxt.trim().to_string());
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            let joined = block_lines.join("\n").trim().to_string();
-            if key == "description" || key == "summary" || key == "intro" {
-                meta.description = joined;
-            }
-            continue;
-        }
-
-        // YAML block sequence for tags:
-        if key == "tags" && val.is_empty() {
-            i += 1;
-            while i < fm_lines.len() {
-                let nxt = fm_lines[i].trim();
-                if let Some(item) = nxt.strip_prefix("- ") {
-                    let clean = unquote_yaml_scalar(item);
-                    if !clean.is_empty() && meta.tags.len() < 10 {
-                        meta.tags.push(clean);
-                    }
-                    i += 1;
-                } else if nxt.is_empty() {
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            continue;
-        }
-
-        let clean_val = unquote_yaml_scalar(val);
-        match key.as_str() {
-            "title" => meta.title = clean_val,
-            "author" | "creator" => meta.author = clean_val,
-            "description" | "summary" | "intro" => meta.description = clean_val,
-            "cover" => {
-                if !clean_val.is_empty() {
-                    meta.cover = Some(clean_val);
-                }
-            }
-            "tags" => meta.tags = parse_yaml_tags(val),
-            _ => {}
-        }
-        i += 1;
-    }
-    meta
-}
-
-fn read_md_front_matter_quick(path: &Path) -> Result<MdFrontMatter> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
-    let mut first = String::new();
-    if reader.read_line(&mut first)? == 0 {
-        return Ok(MdFrontMatter::default());
-    }
-    let first_clean = first.trim_start_matches('\u{feff}').trim();
-    if first_clean != "---" {
-        return Ok(MdFrontMatter::default());
-    }
-    let mut fm_lines = Vec::new();
-    let mut total_bytes = first.len();
-    for _ in 0..160 {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            return Ok(MdFrontMatter::default());
-        }
-        total_bytes += n;
-        if line.trim() == "---" {
-            return Ok(parse_front_matter_lines(&fm_lines));
-        }
-        fm_lines.push(line.trim_end_matches(&['\r', '\n'][..]).to_string());
-        if total_bytes > 4 * 1024 * 1024 {
-            break;
-        }
-    }
-    Ok(MdFrontMatter::default())
-}
-
-fn clean_inline_markdown(s: &str) -> String {
-    static RE_LINK: OnceLock<Regex> = OnceLock::new();
-    static RE_BOLD: OnceLock<Regex> = OnceLock::new();
-    static RE_ITALIC: OnceLock<Regex> = OnceLock::new();
-    static RE_CODE: OnceLock<Regex> = OnceLock::new();
-
-    let re_link = RE_LINK.get_or_init(|| Regex::new(r"\[([^\]]+)\]\([^)]+\)").unwrap());
-    let re_bold = RE_BOLD.get_or_init(|| Regex::new(r"\*\*([^*]+)\*\*|__([^_]+)__").unwrap());
-    let re_italic = RE_ITALIC.get_or_init(|| Regex::new(r"\*([^*\s][^*]*?)\*").unwrap());
-    let re_code = RE_CODE.get_or_init(|| Regex::new(r"`([^`]+)`").unwrap());
-
-    let t = re_link.replace_all(s, "$1");
-    let t = re_bold.replace_all(&t, "$1$2");
-    let t = re_italic.replace_all(&t, "$1");
-    let t = re_code.replace_all(&t, "$1");
-    t.trim().to_string()
-}
-
-fn parse_md_image_line(line: &str) -> Option<(String, String)> {
-    let s = line.trim();
-    if !s.starts_with("![") || !s.ends_with(')') {
-        return None;
-    }
-    let mid = s.find("](")?;
-    let alt = s[2..mid].trim().to_string();
-    let mut src = s[mid + 2..s.len() - 1].trim().to_string();
-    if src.is_empty() {
-        return None;
-    }
-    if src.starts_with('<') && src.ends_with('>') && src.len() > 2 {
-        src = src[1..src.len() - 1].trim().to_string();
-    } else if !src.starts_with("data:") {
-        if let Some((head, _)) = src.split_once(" \"") {
-            src = head.trim().to_string();
-        }
-    }
-    if src.starts_with("http://") || src.starts_with("https://") {
-        return None;
-    }
-    Some((alt, src))
-}
-
-fn parse_markdown_book(text: &str) -> MdBook {
-    let clean_text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let all_lines: Vec<&str> = clean_text.lines().collect();
-
-    let mut body_start = 0usize;
-    let mut meta = MdFrontMatter::default();
-    if all_lines.first().map(|l| l.trim()) == Some("---") {
-        if let Some(end_rel) = all_lines[1..].iter().position(|l| l.trim() == "---") {
-            let fm_lines: Vec<String> = all_lines[1..=end_rel].iter().map(|s| s.to_string()).collect();
-            meta = parse_front_matter_lines(&fm_lines);
-            body_start = end_rel + 2;
-        }
-    }
-
-    let body_lines = &all_lines[body_start..];
-    let has_h1 = body_lines.iter().any(|l| {
-        let t = l.trim();
-        t.starts_with("# ") && !t.starts_with("## ")
-    });
-    let split_prefix = if has_h1 { "# " } else { "## " };
-
-    let mut chapters: Vec<MdChapter> = Vec::new();
-    let mut cur_title = String::from("前言");
-    let mut cur_blocks: Vec<NovelContentBlock> = Vec::new();
-    let mut in_code_fence = false;
-
-    let finalize_chapter = |title: String, mut blocks: Vec<NovelContentBlock>| -> MdChapter {
-        dedup_leading_heading(&mut blocks, &title);
-        let paragraphs: Vec<String> = blocks
-            .iter()
-            .filter(|b| b.kind != "image" && b.kind != "divider")
-            .map(|b| b.value.clone())
-            .collect();
-        let char_count: u32 = paragraphs
-            .iter()
-            .map(|p| p.chars().filter(|c| !c.is_whitespace()).count() as u32)
-            .sum();
-        MdChapter {
-            title,
-            blocks,
-            paragraphs,
-            char_count,
-        }
-    };
-
-    for raw in body_lines {
-        let trimmed = raw.trim();
-        if trimmed.starts_with("```") {
-            in_code_fence = !in_code_fence;
-            continue;
-        }
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !in_code_fence {
-            // Chapter heading
-            if let Some(rest) = trimmed.strip_prefix(split_prefix) {
-                let is_deeper = rest.starts_with('#');
-                if !is_deeper {
-                    let next_title = clean_inline_markdown(rest.trim_end_matches('#').trim());
-                    if !cur_blocks.is_empty() {
-                        chapters.push(finalize_chapter(cur_title, std::mem::take(&mut cur_blocks)));
-                    }
-                    cur_title = if next_title.is_empty() {
-                        format!("第 {} 章", chapters.len() + 1)
-                    } else {
-                        next_title
-                    };
-                    continue;
-                }
-            }
-            // Subheading inside chapter
-            if trimmed.starts_with("## ") || trimmed.starts_with("### ") || trimmed.starts_with("#### ") {
-                let sub = clean_inline_markdown(trimmed.trim_start_matches('#').trim());
-                if !sub.is_empty() {
-                    cur_blocks.push(NovelContentBlock {
-                        kind: "heading".to_string(),
-                        value: sub,
-                        alt: String::new(),
-                    });
-                }
-                continue;
-            }
-            // Scene divider
-            if matches!(trimmed, "---" | "***" | "___" | "* * *" | "- - -") {
-                cur_blocks.push(NovelContentBlock {
-                    kind: "divider".to_string(),
-                    value: "·  ·  ·".to_string(),
-                    alt: String::new(),
-                });
-                continue;
-            }
-            // Inline illustration
-            if let Some((alt, src)) = parse_md_image_line(trimmed) {
-                cur_blocks.push(NovelContentBlock {
-                    kind: "image".to_string(),
-                    value: src,
-                    alt,
-                });
-                continue;
-            }
-            // Blockquote
-            if let Some(q) = trimmed.strip_prefix('>') {
-                let cleaned = clean_inline_markdown(q.trim());
-                if !cleaned.is_empty() {
-                    cur_blocks.push(NovelContentBlock {
-                        kind: "quote".to_string(),
-                        value: cleaned,
-                        alt: String::new(),
-                    });
-                }
-                continue;
-            }
-        }
-        let cleaned = clean_inline_markdown(trimmed);
-        if !cleaned.is_empty() {
-            cur_blocks.push(NovelContentBlock {
-                kind: "text".to_string(),
-                value: cleaned,
-                alt: String::new(),
-            });
-        }
-    }
-
-    if !cur_blocks.is_empty() || chapters.is_empty() {
-        chapters.push(finalize_chapter(cur_title, cur_blocks));
-    }
-
-    let total_chars: u64 = chapters.iter().map(|c| c.char_count as u64).sum();
-    MdBook {
-        meta,
-        chapters,
-        total_chars,
-    }
-}
-
-fn load_md_book_cached(path: &Path) -> Result<Arc<MdBook>> {
-    let meta = fs::metadata(path)?;
-    let size_bytes = meta.len();
-    let mod_ms = modified_ms(&meta);
-    let key = path.to_string_lossy().to_string();
-
-    let cache = MD_BOOK_CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard
-            .iter()
-            .find(|b| b.path == key && b.size_bytes == size_bytes && b.modified_ms == mod_ms)
-        {
-            return Ok(hit.book.clone());
-        }
-    }
-
-    let bytes = fs::read(path)?;
-    let text = decode_text_bytes(&bytes);
-    let book = Arc::new(parse_markdown_book(&text));
-
-    if let Ok(mut guard) = cache.lock() {
-        guard.retain(|b| b.path != key);
-        guard.push(CachedMdBook {
-            path: key,
-            size_bytes,
-            modified_ms: mod_ms,
-            book: book.clone(),
-        });
-        while guard.len() > 4 {
-            guard.remove(0);
-        }
-    }
-    Ok(book)
-}
-
 fn decode_data_uri_bytes(uri: &str) -> Option<Vec<u8>> {
     let rest = uri.strip_prefix("data:")?;
     let (_, b64_raw) = rest.split_once(";base64,")?;
     let compact: String = b64_raw.chars().filter(|c| !c.is_whitespace()).collect();
     base64::engine::general_purpose::STANDARD.decode(compact).ok()
-}
-
-fn resolve_local_md_image_path(md_path: &Path, rel_ref: &str) -> Option<PathBuf> {
-    let trimmed = rel_ref.trim();
-    if trimmed.is_empty() || trimmed.starts_with("data:") || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return None;
-    }
-    let decoded = urlencoding::decode(trimmed)
-        .map(|c| c.into_owned())
-        .unwrap_or_else(|_| trimmed.to_string());
-    let parent = md_path.parent()?;
-    let candidate = parent.join(&decoded);
-    if !candidate.is_file() {
-        return None;
-    }
-    let c_parent = parent.canonicalize().ok()?;
-    let c_target = candidate.canonicalize().ok()?;
-    if c_target.starts_with(&c_parent) {
-        Some(c_target)
-    } else {
-        None
-    }
-}
-
-/// Collects local relative image paths referenced by a `.md` novel (front matter cover + inline images)
-/// so the P2P/Relay sync engine can bundle them as sidecars alongside the `.md` file.
-pub fn collect_markdown_local_images(md_path: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let Ok(book) = load_md_book_cached(md_path) else {
-        return out;
-    };
-    if let Some(ref cov) = book.meta.cover {
-        if let Some(p) = resolve_local_md_image_path(md_path, cov) {
-            out.push(p);
-        }
-    }
-    for ch in &book.chapters {
-        for b in &ch.blocks {
-            if b.kind == "image" {
-                if let Some(p) = resolve_local_md_image_path(md_path, &b.value) {
-                    if !out.contains(&p) {
-                        out.push(p);
-                    }
-                }
-            }
-        }
-    }
-    out
 }
 
 pub fn get_toc(abs_path: &str, format: &str) -> Result<NovelTocResult> {
@@ -1304,38 +872,14 @@ pub fn get_toc(abs_path: &str, format: &str) -> Result<NovelTocResult> {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "未命名小说".to_string());
 
-    if format == "md" {
-        let book = load_md_book_cached(path)?;
-        let description = if !book.meta.description.trim().is_empty() {
-            book.meta.description.trim().to_string()
-        } else {
-            book.chapters
-                .iter()
-                .find(|c| !c.paragraphs.is_empty())
-                .map(|c| make_excerpt_from_paragraphs(&c.paragraphs, 150))
-                .unwrap_or_default()
-        };
-        let chapters = book
-            .chapters
-            .iter()
-            .enumerate()
-            .map(|(i, c)| NovelChapterMeta {
-                index: i as u32,
-                title: c.title.clone(),
-                char_count: c.char_count,
-            })
-            .collect();
+    if format == "pdf" {
         return Ok(NovelTocResult {
-            title: if book.meta.title.trim().is_empty() {
-                fallback_title
-            } else {
-                book.meta.title.trim().to_string()
-            },
-            author: book.meta.author.trim().to_string(),
-            description,
-            tags: book.meta.tags.clone(),
-            total_chars: book.total_chars,
-            chapters,
+            title: fallback_title,
+            author: String::new(),
+            description: String::new(),
+            tags: Vec::new(),
+            total_chars: 0,
+            chapters: Vec::new(),
         });
     }
 
@@ -1425,18 +969,8 @@ pub fn get_toc(abs_path: &str, format: &str) -> Result<NovelTocResult> {
 
 pub fn get_chapter(abs_path: &str, format: &str, chapter_index: u32) -> Result<NovelChapterContent> {
     let path = Path::new(abs_path);
-    if format == "md" {
-        let book = load_md_book_cached(path)?;
-        let ch = book
-            .chapters
-            .get(chapter_index as usize)
-            .ok_or_else(|| anyhow!("Markdown chapter {} out of range", chapter_index))?;
-        return Ok(NovelChapterContent {
-            index: chapter_index,
-            title: ch.title.clone(),
-            paragraphs: ch.paragraphs.clone(),
-            blocks: ch.blocks.clone(),
-        });
+    if format == "pdf" {
+        return Err(anyhow!("PDF books are rendered via native PDF page renderer"));
     }
 
     if format == "txt" {
@@ -1495,19 +1029,13 @@ pub fn get_chapter(abs_path: &str, format: &str, chapter_index: u32) -> Result<N
 
 pub fn get_novel_image_bytes(
     abs_path: &str,
-    format: &str,
+    _format: &str,
     image_ref: &str,
 ) -> Result<Option<Vec<u8>>> {
     if image_ref.starts_with("data:") {
         return Ok(decode_data_uri_bytes(image_ref));
     }
     let path = Path::new(abs_path);
-    if format == "md" {
-        if let Some(img_path) = resolve_local_md_image_path(path, image_ref) {
-            return Ok(Some(fs::read(img_path)?));
-        }
-        return Ok(None);
-    }
     let file = File::open(path)?;
     let mut archive = ZipArchive::new(file)?;
     Ok(read_zip_bytes(&mut archive, image_ref))
@@ -1519,28 +1047,14 @@ pub fn get_novel_cover_bytes(
     cover_path: Option<String>,
 ) -> Result<Option<Vec<u8>>> {
     let path = Path::new(abs_path);
-    // 1. Markdown front matter cover has highest priority (inline data URI or explicit relative path)
-    if format == "md" {
-        if let Ok(fm) = read_md_front_matter_quick(path) {
-            if let Some(ref cov) = fm.cover {
-                if cov.starts_with("data:") {
-                    if let Some(bytes) = decode_data_uri_bytes(cov) {
-                        return Ok(Some(bytes));
-                    }
-                } else if let Some(img_path) = resolve_local_md_image_path(path, cov) {
-                    return Ok(Some(fs::read(img_path)?));
-                }
-            }
-        }
-    }
-    // 2. Sibling cover file
+    // 1. Sibling cover file
     if let Some(cp) = cover_path {
         let p = Path::new(&cp);
         if p.is_file() {
             return Ok(Some(fs::read(p)?));
         }
     }
-    // 3. EPUB embedded cover
+    // 2. EPUB embedded cover
     if format == "epub" {
         if let Ok(epub) = load_epub_structure_cached(path) {
             if let Some(href) = &epub.cover_href {
@@ -1620,28 +1134,7 @@ pub fn search_novel(
     let path = Path::new(abs_path);
     let mut results = Vec::new();
 
-    if format == "md" {
-        let book = load_md_book_cached(path)?;
-        for (idx, ch) in book.chapters.iter().enumerate() {
-            let mut per_ch = 0usize;
-            for (b_idx, block) in ch.blocks.iter().enumerate() {
-                if block.kind != "image" && block.kind != "divider" && block.value.to_lowercase().contains(&needle) {
-                    results.push(NovelSearchMatch {
-                        chapter_index: idx as u32,
-                        chapter_title: ch.title.clone(),
-                        paragraph_index: b_idx as u32,
-                        snippet: build_snippet(&block.value, &needle),
-                    });
-                    per_ch += 1;
-                    if results.len() >= limit {
-                        return Ok(results);
-                    }
-                    if per_ch >= 2 {
-                        break;
-                    }
-                }
-            }
-        }
+    if format == "pdf" {
         return Ok(results);
     }
 
@@ -1762,43 +1255,84 @@ mod tests {
     }
 
     #[test]
-    fn parses_aio_markdown_novel_front_matter_images_and_chapter_search() {
-        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
-        let md = format!(
-            "---\naio_format: novel-md/1\ntitle: 云端灯塔测试\nauthor: 林澈\ncover: data:image/png;base64,{png}\ntags: [科幻, 短篇]\ndescription: |\n  平流层之上的第七号灯塔。\n  磁暴夜里不灭的航标。\n---\n\n# 第一章 雾海信标\n\n![黎明插画](data:image/png;base64,{png})\n\n## 观测台\n\n陈屿端着**黑咖啡**望向云海。\n\n> 灯塔为远行者而亮。\n\n---\n\n第二段里再次提到灯塔与咖啡。\n\n# 第二章 归航\n\n晨光洒在甲板上。\n",
-            png = png_b64
-        );
-        let tmp = std::env::temp_dir().join("aio_test_novel_md.md");
-        fs::write(&tmp, md).unwrap();
-        let path_str = tmp.to_str().unwrap();
+    fn parses_standard_epub3_metadata_tags_images_and_chapter_search() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::CompressionMethod;
 
-        let toc = get_toc(path_str, "md").unwrap();
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=")
+            .unwrap();
+        let tmp = std::env::temp_dir().join("aio_test_standard_epub3.epub");
+        {
+            let f = File::create(&tmp).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+            z.start_file("mimetype", stored).unwrap();
+            z.write_all(b"application/epub+zip").unwrap();
+            z.start_file("META-INF/container.xml", deflated).unwrap();
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+            z.start_file("OEBPS/content.opf", deflated).unwrap();
+            z.write_all(r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:aio-test-1</dc:identifier>
+    <dc:title>云端灯塔测试</dc:title>
+    <dc:creator>林澈</dc:creator>
+    <dc:language>zh-CN</dc:language>
+    <dc:description>平流层之上的第七号灯塔。</dc:description>
+    <dc:subject>科幻</dc:subject>
+    <dc:subject>短篇</dc:subject>
+    <meta name="cover" content="cover-img"/>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="cover-img" href="images/cover.png" media-type="image/png" properties="cover-image"/>
+    <item id="ill-1" href="images/ill1.png" media-type="image/png"/>
+    <item id="ch1" href="text/ch01.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="text/ch02.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+    <itemref idref="ch2"/>
+  </spine>
+</package>"#.as_bytes()).unwrap();
+            z.start_file("OEBPS/nav.xhtml", deflated).unwrap();
+            z.write_all(r#"<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="text/ch01.xhtml">第一章 雾海信标</a></li><li><a href="text/ch02.xhtml">第二章 归航</a></li></ol></nav></body></html>"#.as_bytes()).unwrap();
+            z.start_file("OEBPS/images/cover.png", stored).unwrap();
+            z.write_all(&png_bytes).unwrap();
+            z.start_file("OEBPS/images/ill1.png", stored).unwrap();
+            z.write_all(&png_bytes).unwrap();
+            z.start_file("OEBPS/text/ch01.xhtml", deflated).unwrap();
+            z.write_all(r#"<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><h1>第一章 雾海信标</h1><p><img src="../images/ill1.png" alt="黎明插画"/></p><p>陈屿端着黑咖啡望向云海。</p><p>第二段再次提到灯塔与咖啡。</p></body></html>"#.as_bytes()).unwrap();
+            z.start_file("OEBPS/text/ch02.xhtml", deflated).unwrap();
+            z.write_all(r#"<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><h1>第二章 归航</h1><p>晨光洒在甲板上。</p></body></html>"#.as_bytes()).unwrap();
+            z.finish().unwrap();
+        }
+
+        let path_str = tmp.to_str().unwrap();
+        let toc = get_toc(path_str, "epub").unwrap();
         assert_eq!(toc.title, "云端灯塔测试");
         assert_eq!(toc.author, "林澈");
         assert!(toc.description.contains("第七号灯塔"));
         assert_eq!(toc.tags, vec!["科幻", "短篇"]);
         assert_eq!(toc.chapters.len(), 2);
-        assert!(toc.total_chars > 20);
+        assert!(toc.total_chars > 15);
 
-        let cover = get_novel_cover_bytes(path_str, "md", None).unwrap().unwrap();
+        let cover = get_novel_cover_bytes(path_str, "epub", None).unwrap().unwrap();
         assert!(cover.starts_with(b"\x89PNG"));
 
-        let ch0 = get_chapter(path_str, "md", 0).unwrap();
+        let ch0 = get_chapter(path_str, "epub", 0).unwrap();
         assert_eq!(ch0.blocks[0].kind, "image");
         assert_eq!(ch0.blocks[0].alt, "黎明插画");
-        assert_eq!(ch0.blocks[1].kind, "heading");
-        assert_eq!(ch0.blocks[1].value, "观测台");
-        assert_eq!(ch0.blocks[2].kind, "text");
-        assert_eq!(ch0.blocks[2].value, "陈屿端着黑咖啡望向云海。");
-        assert_eq!(ch0.blocks[3].kind, "quote");
-        assert_eq!(ch0.blocks[4].kind, "divider");
-
-        let img_bytes = get_novel_image_bytes(path_str, "md", &ch0.blocks[0].value).unwrap().unwrap();
+        let img_bytes = get_novel_image_bytes(path_str, "epub", &ch0.blocks[0].value).unwrap().unwrap();
         assert!(img_bytes.starts_with(b"\x89PNG"));
 
-        let ch_hits = search_novel_chapter(path_str, "md", 0, "灯塔", 20).unwrap();
+        let ch_hits = search_novel_chapter(path_str, "epub", 0, "咖啡", 20).unwrap();
         assert_eq!(ch_hits.len(), 2);
-        let book_hits = search_novel(path_str, "md", "甲板", 20).unwrap();
+        let book_hits = search_novel(path_str, "epub", "甲板", 20).unwrap();
         assert_eq!(book_hits.len(), 1);
         assert_eq!(book_hits[0].chapter_index, 1);
 

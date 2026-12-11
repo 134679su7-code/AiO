@@ -1890,7 +1890,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
   }
 
   // ─────────────────────────────────────────────────────────────────────────
-  // Inline Images (EPUB + Markdown Base64 / Relative Local Images)
+  // Inline Images (EPUB Embedded / Data URI Images)
   // ─────────────────────────────────────────────────────────────────────────
 
   void _ensureImageLoaded(String imageRef) {
