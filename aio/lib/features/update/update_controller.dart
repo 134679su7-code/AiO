@@ -12,7 +12,7 @@ import 'package:aio/src/rust/api/sync.dart' as rust_sync;
 
 class AioAppVersion {
   static const String fallbackVersionName = '1.0.0';
-  static const int fallbackVersionCode = 16;
+  static const int fallbackVersionCode = 17;
 }
 
 class AvailableUpdateInfo {

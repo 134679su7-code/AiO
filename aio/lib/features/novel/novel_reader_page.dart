@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
-import 'package:flutter/rendering.dart' show SelectedContent;
+import 'package:flutter/rendering.dart' show RenderSliver, SelectedContent;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -145,8 +145,18 @@ class _NovelReaderPageState extends State<NovelReaderPage>
   Duration _lastAutoTick = Duration.zero;
   Timer? _autoPageTimer;
 
-  // Scroll mode chapter jump keys
-  final Map<int, GlobalKey> _blockKeys = {};
+  // Scroll mode seamless infinite bidirectional chapter stream
+  int _streamGeneration = 0;
+  int _anchorChapterIdx = 0;
+  GlobalKey _centerSliverKey = GlobalKey();
+  final List<NovelChapterContent> _beforeChapters = []; // [anchor-1, anchor-2, ...]
+  final List<NovelChapterContent> _fromAnchorChapters = []; // [anchor, anchor+1, ...]
+  final Map<int, GlobalKey> _chapterSliverKeys = {};
+  final Map<int, double> _chapterMeasuredHeights = {};
+  final Map<String, GlobalKey> _streamBlockKeys = {};
+  bool _appendingNext = false;
+  bool _prependingPrev = false;
+  double _activeChapterProgress = 0.0;
 
   // Toast overlay
   String? _toastMsg;
@@ -281,14 +291,10 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     final remoteIdx = p.chapterIndex.clamp(0, maxIdx);
     if (remoteIdx != _chapterIndex) {
       _loadChapter(remoteIdx, scrollRatio: p.scrollRatio);
-    } else if (_scrollCtrl.hasClients && _scrollCtrl.position.maxScrollExtent > 0) {
-      final target =
-          (p.scrollRatio * _scrollCtrl.position.maxScrollExtent).clamp(
-        0.0,
-        _scrollCtrl.position.maxScrollExtent,
-      );
-      if ((_scrollCtrl.offset - target).abs() > 48) {
-        _scrollCtrl.jumpTo(target);
+    } else if (_scrollCtrl.hasClients) {
+      final curRatio = _activeChapterProgress;
+      if ((curRatio - p.scrollRatio).abs() > 0.06) {
+        _jumpToChapterRatioInScroll(remoteIdx, p.scrollRatio);
       }
     }
   }
@@ -339,11 +345,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
       if (total <= 1) return 1.0;
       return (_currentSpreadIdx / (total - 1)).clamp(0.0, 1.0);
     }
-    if (_scrollCtrl.hasClients && _scrollCtrl.position.maxScrollExtent > 0) {
-      return (_scrollCtrl.offset / _scrollCtrl.position.maxScrollExtent)
-          .clamp(0.0, 1.0);
-    }
-    return 0.0;
+    return _activeChapterProgress.clamp(0.0, 1.0);
   }
 
   int _totalSpreads(bool dual) {
@@ -404,32 +406,34 @@ class _NovelReaderPageState extends State<NovelReaderPage>
       _loading = true;
       _error = null;
       _chapterIndex = index;
+      _anchorChapterIdx = index;
+      _streamGeneration++;
+      _centerSliverKey = GlobalKey();
+      _beforeChapters.clear();
+      _fromAnchorChapters.clear();
+      _chapterSliverKeys.clear();
+      _chapterMeasuredHeights.clear();
+      _streamBlockKeys.clear();
+      _appendingNext = false;
+      _prependingPrev = false;
+      _activeChapterProgress = scrollRatio.clamp(0.0, 1.0);
       _layoutKey = '';
       _pages = const [];
       _currentSpreadIdx = 0;
-      _blockKeys.clear();
       _selectedText = '';
     });
 
     try {
-      final cached = _chapterCache[index];
-      final content = cached ??
-          await rust.getNovelChapter(
-            absPath: widget.novel.absPath,
-            format: widget.novel.format,
-            chapterIndex: index,
-          );
-      _chapterCache[index] = content;
-      if (_chapterCache.length > 6) {
-        final oldestKey =
-            _chapterCache.keys.firstWhere((k) => k != index, orElse: () => index);
-        if (oldestKey != index) _chapterCache.remove(oldestKey);
-      }
+      final content = await _fetchChapterCached(index);
       if (!mounted) return;
       _pendingScrollRatio = scrollRatio.clamp(0.0, 1.0);
       _pendingBlockIndex = targetBlockIndex;
+      _chapterSliverKeys[index] = _centerSliverKey;
       setState(() {
         _chapter = content;
+        _fromAnchorChapters
+          ..clear()
+          ..add(content);
         _loading = false;
       });
       _applyPendingPosition();
@@ -447,19 +451,202 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     }
   }
 
+  Future<NovelChapterContent> _fetchChapterCached(int index) async {
+    final cached = _chapterCache[index];
+    if (cached != null) return cached;
+    final content = await rust.getNovelChapter(
+      absPath: widget.novel.absPath,
+      format: widget.novel.format,
+      chapterIndex: index,
+    );
+    _chapterCache[index] = content;
+    if (_chapterCache.length > 24) {
+      final farKey = _chapterCache.keys.reduce(
+        (a, b) => (a - _chapterIndex).abs() >= (b - _chapterIndex).abs() ? a : b,
+      );
+      if (farKey != index) _chapterCache.remove(farKey);
+    }
+    return content;
+  }
+
   void _prefetchNextChapter(int nextIdx) {
     final toc = _toc;
     if (toc == null || nextIdx < 0 || nextIdx >= toc.chapters.length) return;
     if (_chapterCache.containsKey(nextIdx)) return;
-    rust
-        .getNovelChapter(
-          absPath: widget.novel.absPath,
-          format: widget.novel.format,
-          chapterIndex: nextIdx,
-        )
-        .then((ch) {
-      if (mounted) _chapterCache[nextIdx] = ch;
-    }).catchError((_) {});
+    _fetchChapterCached(nextIdx).catchError((_) => _chapter!);
+  }
+
+  double _measureSliverExtent(int chIdx) {
+    final ro = _chapterSliverKeys[chIdx]?.currentContext?.findRenderObject();
+    if (ro is RenderSliver && ro.geometry != null && ro.geometry!.scrollExtent > 0) {
+      final ext = ro.geometry!.scrollExtent;
+      _chapterMeasuredHeights[chIdx] = ext;
+      return ext;
+    }
+    return _chapterMeasuredHeights[chIdx] ?? 1200.0;
+  }
+
+  ({double topY, double bottomY, double height})? _chapterViewportBounds(
+    int chIdx,
+  ) {
+    if (!_scrollCtrl.hasClients) return null;
+    final centerY = -_scrollCtrl.offset;
+
+    var y = centerY;
+    for (final ch in _fromAnchorChapters) {
+      final h = _measureSliverExtent(ch.index);
+      if (ch.index == chIdx) {
+        return (topY: y, bottomY: y + h, height: h);
+      }
+      y += h;
+    }
+
+    y = centerY;
+    for (final ch in _beforeChapters) {
+      final h = _measureSliverExtent(ch.index);
+      final topY = y - h;
+      if (ch.index == chIdx) {
+        return (topY: topY, bottomY: y, height: h);
+      }
+      y = topY;
+    }
+    return null;
+  }
+
+  void _jumpToChapterRatioInScroll(int chIdx, double ratio) {
+    if (!_scrollCtrl.hasClients) return;
+    final bounds = _chapterViewportBounds(chIdx);
+    if (bounds == null) return;
+    final pos = _scrollCtrl.position;
+    final scrollable = math.max(0.0, bounds.height - pos.viewportDimension * 0.35);
+    final targetTopY = -(ratio.clamp(0.0, 1.0) * scrollable);
+    final targetOffset = (_scrollCtrl.offset + (bounds.topY - targetTopY))
+        .clamp(pos.minScrollExtent, pos.maxScrollExtent);
+    _scrollCtrl.jumpTo(targetOffset);
+    _activeChapterProgress = ratio.clamp(0.0, 1.0);
+  }
+
+  void _updateActiveChapterFromScroll() {
+    if (!_scrollCtrl.hasClients || _fromAnchorChapters.isEmpty) return;
+    final pos = _scrollCtrl.position;
+    final centerY = -pos.pixels;
+    const probeY = 56.0;
+
+    final entries = <({NovelChapterContent ch, double topY, double bottomY})>[];
+    var y = centerY;
+    for (final ch in _beforeChapters) {
+      final h = _measureSliverExtent(ch.index);
+      final topY = y - h;
+      entries.add((ch: ch, topY: topY, bottomY: y));
+      y = topY;
+    }
+    // Sort backward chapters into ascending chapter order
+    entries.sort((a, b) => a.ch.index.compareTo(b.ch.index));
+
+    y = centerY;
+    for (final ch in _fromAnchorChapters) {
+      final h = _measureSliverExtent(ch.index);
+      entries.add((ch: ch, topY: y, bottomY: y + h));
+      y += h;
+    }
+    if (entries.isEmpty) return;
+
+    var active = entries.first;
+    for (final e in entries) {
+      if (e.topY <= probeY && e.bottomY > probeY) {
+        active = e;
+        break;
+      }
+      if (e.topY <= probeY) {
+        active = e;
+      }
+    }
+
+    final height = math.max(1.0, active.bottomY - active.topY);
+    final scrollable = math.max(1.0, height - pos.viewportDimension * 0.35);
+    final pct = ((-active.topY) / scrollable).clamp(0.0, 1.0);
+
+    _chapterIndex = active.ch.index;
+    _chapter = active.ch;
+    _activeChapterProgress = pct;
+  }
+
+  Future<void> _maybeExtendScrollStream() async {
+    final toc = _toc;
+    if (toc == null || _loading || !mounted) return;
+    final g = widget.appState.global;
+    if (_usePagedMode(g, MediaQuery.sizeOf(context).width)) return;
+    if (_fromAnchorChapters.isEmpty) return;
+
+    final gen = _streamGeneration;
+    final hasScroll = _scrollCtrl.hasClients;
+    final vp = hasScroll ? _scrollCtrl.position.viewportDimension : 800.0;
+
+    // 1. Seamlessly append next chapter whenever near bottom (or right after anchor load)
+    final lastLoadedIdx = _fromAnchorChapters.last.index;
+    final needMoreBelow = lastLoadedIdx < toc.chapters.length - 1 &&
+        (!hasScroll ||
+            _fromAnchorChapters.length == 1 ||
+            (_scrollCtrl.position.maxScrollExtent - _scrollCtrl.offset) <
+                vp * 2.2);
+    if (needMoreBelow && !_appendingNext) {
+      _appendingNext = true;
+      var appended = false;
+      try {
+        final nextCh = await _fetchChapterCached(lastLoadedIdx + 1);
+        if (mounted && gen == _streamGeneration) {
+          if (!_fromAnchorChapters.any((c) => c.index == nextCh.index)) {
+            _chapterSliverKeys.putIfAbsent(nextCh.index, () => GlobalKey());
+            setState(() => _fromAnchorChapters.add(nextCh));
+            appended = true;
+          }
+          _prefetchNextChapter(nextCh.index + 1);
+        }
+      } catch (_) {
+      } finally {
+        _appendingNext = false;
+      }
+      if (appended && mounted && gen == _streamGeneration) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && gen == _streamGeneration) {
+            _maybeExtendScrollStream();
+          }
+        });
+      }
+    }
+
+    // 2. Seamlessly prepend previous chapter above center (ZERO scroll jump!)
+    final firstLoadedIdx = _beforeChapters.isEmpty
+        ? _anchorChapterIdx
+        : _beforeChapters.last.index;
+    final needMoreAbove = firstLoadedIdx > 0 &&
+        (!hasScroll ||
+            (_scrollCtrl.offset - _scrollCtrl.position.minScrollExtent) <
+                vp * 1.8);
+    if (needMoreAbove && !_prependingPrev) {
+      _prependingPrev = true;
+      var prepended = false;
+      try {
+        final prevCh = await _fetchChapterCached(firstLoadedIdx - 1);
+        if (mounted && gen == _streamGeneration) {
+          if (!_beforeChapters.any((c) => c.index == prevCh.index)) {
+            _chapterSliverKeys.putIfAbsent(prevCh.index, () => GlobalKey());
+            setState(() => _beforeChapters.add(prevCh));
+            prepended = true;
+          }
+        }
+      } catch (_) {
+      } finally {
+        _prependingPrev = false;
+      }
+      if (prepended && mounted && gen == _streamGeneration) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && gen == _streamGeneration) {
+            _maybeExtendScrollStream();
+          }
+        });
+      }
+    }
   }
 
   void _applyPendingPosition() {
@@ -473,7 +660,8 @@ class _NovelReaderPageState extends State<NovelReaderPage>
       if (blockIdx != null) {
         _pendingBlockIndex = null;
         _pendingScrollRatio = null;
-        final ctx = _blockKeys[blockIdx]?.currentContext;
+        final keyStr = '${_anchorChapterIdx}_$blockIdx';
+        final ctx = _streamBlockKeys[keyStr]?.currentContext;
         if (ctx != null) {
           Scrollable.ensureVisible(
             ctx,
@@ -481,22 +669,26 @@ class _NovelReaderPageState extends State<NovelReaderPage>
             duration: const Duration(milliseconds: 240),
             curve: Curves.easeOutCubic,
           );
-          return;
+        } else {
+          final totalBlocks = math.max(1, _chapter?.blocks.length ?? 1);
+          final estRatio = (blockIdx / totalBlocks).clamp(0.0, 1.0);
+          _jumpToChapterRatioInScroll(_anchorChapterIdx, estRatio);
         }
-        final totalBlocks = math.max(1, _chapter?.blocks.length ?? 1);
-        final estRatio = (blockIdx / totalBlocks).clamp(0.0, 1.0);
-        if (_scrollCtrl.hasClients && _scrollCtrl.position.maxScrollExtent > 0) {
-          _scrollCtrl.jumpTo(estRatio * _scrollCtrl.position.maxScrollExtent);
-        }
+        _maybeExtendScrollStream();
         return;
       }
 
       final ratio = _pendingScrollRatio;
       if (ratio != null && _scrollCtrl.hasClients) {
         _pendingScrollRatio = null;
-        final max = _scrollCtrl.position.maxScrollExtent;
-        _scrollCtrl.jumpTo((ratio * max).clamp(0.0, max));
+        if (ratio > 0.001) {
+          _jumpToChapterRatioInScroll(_anchorChapterIdx, ratio);
+        } else {
+          _scrollCtrl.jumpTo(0.0);
+          _activeChapterProgress = 0.0;
+        }
       }
+      _maybeExtendScrollStream();
     });
   }
 
@@ -741,6 +933,8 @@ class _NovelReaderPageState extends State<NovelReaderPage>
   // ─────────────────────────────────────────────────────────────────────────
 
   void _onScroll() {
+    _updateActiveChapterFromScroll();
+    _maybeExtendScrollStream();
     if (_inSearchPreview) {
       if (mounted) setState(() {});
       return;
@@ -806,17 +1000,25 @@ class _NovelReaderPageState extends State<NovelReaderPage>
 
     if (!_scrollCtrl.hasClients) return;
     final pos = _scrollCtrl.position;
-    if (pos.pixels >= pos.maxScrollExtent - 16) {
-      _goNextChapter();
+    final toc = _toc;
+    final lastLoadedIdx =
+        _fromAnchorChapters.isNotEmpty ? _fromAnchorChapters.last.index : _chapterIndex;
+    final atTrueBookEnd = toc != null &&
+        lastLoadedIdx >= toc.chapters.length - 1 &&
+        pos.pixels >= pos.maxScrollExtent - 8;
+    if (atTrueBookEnd) {
+      _showToast('已是最后一章');
       return;
     }
     final step = pos.viewportDimension * 0.67;
-    final target = (pos.pixels + step).clamp(0.0, pos.maxScrollExtent);
+    final target =
+        (pos.pixels + step).clamp(pos.minScrollExtent, pos.maxScrollExtent);
     _scrollCtrl.animateTo(
       target,
       duration: const Duration(milliseconds: 280),
       curve: Curves.easeOutCubic,
     );
+    _maybeExtendScrollStream();
   }
 
   void _turnPageBackward() {
@@ -844,17 +1046,24 @@ class _NovelReaderPageState extends State<NovelReaderPage>
 
     if (!_scrollCtrl.hasClients) return;
     final pos = _scrollCtrl.position;
-    if (pos.pixels <= 16) {
-      _goPrevChapter(jumpToEnd: true);
+    final firstLoadedIdx = _beforeChapters.isNotEmpty
+        ? _beforeChapters.last.index
+        : _anchorChapterIdx;
+    final atTrueBookStart =
+        firstLoadedIdx <= 0 && pos.pixels <= pos.minScrollExtent + 8;
+    if (atTrueBookStart) {
+      _showToast('已是第一章');
       return;
     }
     final step = pos.viewportDimension * 0.67;
-    final target = (pos.pixels - step).clamp(0.0, pos.maxScrollExtent);
+    final target =
+        (pos.pixels - step).clamp(pos.minScrollExtent, pos.maxScrollExtent);
     _scrollCtrl.animateTo(
       target,
       duration: const Duration(milliseconds: 280),
       curve: Curves.easeOutCubic,
     );
+    _maybeExtendScrollStream();
   }
 
   void _animateCoverStep(int delta, double screenW) {
@@ -997,7 +1206,16 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     final speed = widget.appState.global.novelAutoScrollSpeed;
     final next = pos.pixels + speed * dt;
     if (next >= pos.maxScrollExtent - 1.0) {
-      _goNextChapter();
+      final toc = _toc;
+      final lastLoadedIdx = _fromAnchorChapters.isNotEmpty
+          ? _fromAnchorChapters.last.index
+          : _chapterIndex;
+      if (toc != null && lastLoadedIdx < toc.chapters.length - 1) {
+        _maybeExtendScrollStream();
+      } else {
+        _stopAutoRead();
+        _showToast('已是最后一章');
+      }
     } else {
       _scrollCtrl.jumpTo(next);
     }
@@ -1184,13 +1402,21 @@ class _NovelReaderPageState extends State<NovelReaderPage>
         final dual = _isDualSpread(g, screenW);
         _jumpToSpread(dual ? (pIdx ~/ 2) : pIdx);
       } else {
-        final ctx = _blockKeys[hit.paragraphIndex]?.currentContext;
+        final ctx =
+            _streamBlockKeys['${hit.chapterIndex}_${hit.paragraphIndex}']
+                ?.currentContext;
         if (ctx != null) {
           Scrollable.ensureVisible(
             ctx,
             alignment: 0.25,
             duration: const Duration(milliseconds: 240),
             curve: Curves.easeOutCubic,
+          );
+        } else {
+          await _loadChapter(
+            hit.chapterIndex,
+            targetBlockIndex: hit.paragraphIndex,
+            preservePreview: true,
           );
         }
       }
@@ -1219,8 +1445,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
         if (_usePagedMode(g, screenW)) {
           _jumpToSpread(origin.spreadIdx);
         } else if (_scrollCtrl.hasClients) {
-          final max = _scrollCtrl.position.maxScrollExtent;
-          _scrollCtrl.jumpTo((origin.scrollRatio * max).clamp(0.0, max));
+          _jumpToChapterRatioInScroll(origin.chapterIndex, origin.scrollRatio);
         }
       } else {
         await _loadChapter(
@@ -1563,184 +1788,291 @@ class _NovelReaderPageState extends State<NovelReaderPage>
   // Renderers: Scroll View & Paged Spread View (Slide / Cover / None)
   // ─────────────────────────────────────────────────────────────────────────
 
-  Widget _buildScrollView(
-    NovelChapterContent ch,
-    GlobalSettings g,
-    NovelReaderPalette pal,
-    TextStyle textStyle,
-  ) {
+  Widget _buildChapterBlockWidget({
+    required NovelChapterContent ch,
+    required List<NovelContentBlock> blocks,
+    required int itemIdx,
+    required GlobalSettings g,
+    required NovelReaderPalette pal,
+    required TextStyle textStyle,
+    required double paraGap,
+    required bool isFirstChapterOfBook,
+    required bool isLastChapterOfBook,
+  }) {
+    // item 0: chapter title (with subtle top editorial divider when continuing from previous chapter)
+    if (itemIdx == 0) {
+      return Padding(
+        padding: EdgeInsets.only(
+          top: isFirstChapterOfBook ? 0 : 12,
+          bottom: 22,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (!isFirstChapterOfBook)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 24),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Container(
+                        height: 0.6,
+                        color: pal.muted.withValues(alpha: 0.22),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      child: Text(
+                        '·',
+                        style: TextStyle(
+                          fontSize: 16,
+                          color: pal.muted.withValues(alpha: 0.5),
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: Container(
+                        height: 0.6,
+                        color: pal.muted.withValues(alpha: 0.22),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            Text(
+              _convertText(ch.title),
+              style: textStyle.copyWith(
+                fontSize: g.novelFontSize + 5,
+                fontWeight: FontWeight.w700,
+                height: 1.4,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    // last item: breathing gap before next chapter, or "全文完" at true book end
+    if (itemIdx == blocks.length + 1) {
+      if (isLastChapterOfBook) {
+        return Padding(
+          padding: const EdgeInsets.only(top: 32, bottom: 72),
+          child: Center(
+            child: Text(
+              '— 全文完 —',
+              style: TextStyle(fontSize: 13, color: pal.muted),
+            ),
+          ),
+        );
+      }
+      return const SizedBox(height: 36);
+    }
+
+    final bIdx = itemIdx - 1;
+    final b = blocks[bIdx];
+    final bKey =
+        _streamBlockKeys.putIfAbsent('${ch.index}_$bIdx', () => GlobalKey());
+
+    if (b.kind == 'image') {
+      return KeyedSubtree(
+        key: bKey,
+        child: Padding(
+          padding: EdgeInsets.only(bottom: paraGap + 4),
+          child: Center(
+            child: _buildInlineImage(b.value, _convertText(b.alt), pal),
+          ),
+        ),
+      );
+    }
+
+    if (b.kind == 'divider') {
+      return KeyedSubtree(
+        key: bKey,
+        child: Padding(
+          padding: EdgeInsets.symmetric(vertical: paraGap + 6),
+          child: Center(
+            child: Text(
+              '·   ·   ·',
+              style: TextStyle(
+                fontSize: 14,
+                letterSpacing: 4,
+                color: pal.muted.withValues(alpha: 0.7),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (b.kind == 'heading') {
+      return KeyedSubtree(
+        key: bKey,
+        child: Padding(
+          padding: EdgeInsets.only(top: 10, bottom: paraGap),
+          child: _buildHighlightedText(
+            _convertText(b.value),
+            textStyle.copyWith(
+              fontSize: g.novelFontSize + 2,
+              fontWeight: FontWeight.w600,
+              height: 1.45,
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (b.kind == 'quote') {
+      return KeyedSubtree(
+        key: bKey,
+        child: Container(
+          margin: EdgeInsets.only(bottom: paraGap),
+          padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
+          decoration: BoxDecoration(
+            border: Border(
+              left: BorderSide(
+                color: pal.muted.withValues(alpha: 0.45),
+                width: 2.5,
+              ),
+            ),
+          ),
+          child: _buildHighlightedText(
+            _convertText(b.value),
+            textStyle.copyWith(
+              fontSize: math.max(13.0, g.novelFontSize - 1),
+              color: pal.muted,
+            ),
+          ),
+        ),
+      );
+    }
+
+    final display =
+        '${g.novelFirstLineIndent ? "　　" : ""}${_convertText(b.value)}';
+    return KeyedSubtree(
+      key: bKey,
+      child: Padding(
+        padding: EdgeInsets.only(bottom: paraGap),
+        child: _buildHighlightedText(display, textStyle),
+      ),
+    );
+  }
+
+  Widget _buildChapterSliver({
+    required NovelChapterContent ch,
+    required GlobalSettings g,
+    required NovelReaderPalette pal,
+    required TextStyle textStyle,
+    required double topPad,
+    required bool reversedGrowth,
+    Key? sliverKey,
+  }) {
     final blocks = ch.blocks.isNotEmpty
         ? ch.blocks
         : ch.paragraphs
             .map((p) => NovelContentBlock(kind: 'text', value: p, alt: ''))
             .toList();
     final paraGap = g.novelFontSize * g.novelParagraphSpacing;
-    final toc = _toc;
-    final hasNext = toc != null && _chapterIndex < toc.chapters.length - 1;
-    final hasPrev = _chapterIndex > 0;
+    final totalChapters = _toc?.chapters.length ?? 1;
+    final isFirst = ch.index == 0;
+    final isLast = ch.index >= totalChapters - 1;
+    final itemCount = blocks.length + 2;
+
+    return SliverPadding(
+      key: sliverKey,
+      padding: EdgeInsets.fromLTRB(
+        g.novelHorizontalPadding,
+        isFirst ? topPad : 0,
+        g.novelHorizontalPadding,
+        0,
+      ),
+      sliver: SliverList.builder(
+        itemCount: itemCount,
+        itemBuilder: (_, rawIdx) {
+          // For slivers placed before `center`, Flutter lays out upward from bottom to top,
+          // so reversing the index keeps reading order natural (title at top, last para at bottom).
+          final itemIdx = reversedGrowth ? (itemCount - 1 - rawIdx) : rawIdx;
+          return _buildChapterBlockWidget(
+            ch: ch,
+            blocks: blocks,
+            itemIdx: itemIdx,
+            g: g,
+            pal: pal,
+            textStyle: textStyle,
+            paraGap: paraGap,
+            isFirstChapterOfBook: isFirst,
+            isLastChapterOfBook: isLast,
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildScrollView(
+    NovelChapterContent ch,
+    GlobalSettings g,
+    NovelReaderPalette pal,
+    TextStyle textStyle,
+  ) {
     final topPad = g.novelShowStatusBar ? 38.0 : 18.0;
+    final forwardList =
+        _fromAnchorChapters.isNotEmpty ? _fromAnchorChapters : [ch];
 
-    return NotificationListener<ScrollNotification>(
-      onNotification: (n) {
-        if (n is OverscrollNotification && !_turningChapter && !_autoReading) {
-          if (n.overscroll > 44 && hasNext) {
-            _goNextChapter();
-          } else if (n.overscroll < -44 && hasPrev) {
-            _goPrevChapter(jumpToEnd: true);
-          }
-        }
-        return false;
-      },
-      child: _wrapWithSelection(
-        Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 780),
-            child: ListView.builder(
-              controller: _scrollCtrl,
-              physics: const AlwaysScrollableScrollPhysics(
-                parent: BouncingScrollPhysics(),
-              ),
-              padding: EdgeInsets.fromLTRB(
-                g.novelHorizontalPadding,
-                topPad,
-                g.novelHorizontalPadding,
-                64,
-              ),
-              itemCount: blocks.length + 2,
-              itemBuilder: (_, idx) {
-                if (idx == 0) {
-                  return Padding(
-                    padding: const EdgeInsets.only(bottom: 22),
-                    child: Text(
-                      _convertText(ch.title),
-                      style: textStyle.copyWith(
-                        fontSize: g.novelFontSize + 5,
-                        fontWeight: FontWeight.w700,
-                        height: 1.4,
-                      ),
-                    ),
-                  );
-                }
-                if (idx == blocks.length + 1) {
-                  return Padding(
-                    padding: const EdgeInsets.only(top: 28, bottom: 24),
-                    child: Center(
-                      child: hasNext
-                          ? TextButton.icon(
-                              onPressed: _goNextChapter,
-                              style: TextButton.styleFrom(
-                                foregroundColor: pal.muted,
-                              ),
-                              icon: const Icon(
-                                Icons.arrow_downward_rounded,
-                                size: 16,
-                              ),
-                              label: const Text('继续下一章'),
-                            )
-                          : Text(
-                              '— 全文完 —',
-                              style: TextStyle(fontSize: 13, color: pal.muted),
-                            ),
-                    ),
-                  );
-                }
+    // Ensure every loaded chapter has a stable GlobalKey for RenderSliver geometry measurement
+    for (var i = 0; i < forwardList.length; i++) {
+      final c = forwardList[i];
+      if (i == 0) {
+        _chapterSliverKeys[c.index] = _centerSliverKey;
+      } else {
+        _chapterSliverKeys.putIfAbsent(c.index, () => GlobalKey());
+      }
+    }
+    for (final c in _beforeChapters) {
+      _chapterSliverKeys.putIfAbsent(c.index, () => GlobalKey());
+    }
 
-                final bIdx = idx - 1;
-                final b = blocks[bIdx];
-                final bKey = _blockKeys.putIfAbsent(bIdx, () => GlobalKey());
-
-                if (b.kind == 'image') {
-                  return KeyedSubtree(
-                    key: bKey,
-                    child: Padding(
-                      padding: EdgeInsets.only(bottom: paraGap + 4),
-                      child: Center(
-                        child: _buildInlineImage(
-                          b.value,
-                          _convertText(b.alt),
-                          pal,
-                        ),
-                      ),
-                    ),
-                  );
-                }
-
-                if (b.kind == 'divider') {
-                  return KeyedSubtree(
-                    key: bKey,
-                    child: Padding(
-                      padding: EdgeInsets.symmetric(vertical: paraGap + 6),
-                      child: Center(
-                        child: Text(
-                          '·   ·   ·',
-                          style: TextStyle(
-                            fontSize: 14,
-                            letterSpacing: 4,
-                            color: pal.muted.withValues(alpha: 0.7),
-                          ),
-                        ),
-                      ),
-                    ),
-                  );
-                }
-
-                if (b.kind == 'heading') {
-                  return KeyedSubtree(
-                    key: bKey,
-                    child: Padding(
-                      padding: EdgeInsets.only(top: 10, bottom: paraGap),
-                      child: _buildHighlightedText(
-                        _convertText(b.value),
-                        textStyle.copyWith(
-                          fontSize: g.novelFontSize + 2,
-                          fontWeight: FontWeight.w600,
-                          height: 1.45,
-                        ),
-                      ),
-                    ),
-                  );
-                }
-
-                if (b.kind == 'quote') {
-                  return KeyedSubtree(
-                    key: bKey,
-                    child: Container(
-                      margin: EdgeInsets.only(bottom: paraGap),
-                      padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
-                      decoration: BoxDecoration(
-                        border: Border(
-                          left: BorderSide(
-                            color: pal.muted.withValues(alpha: 0.45),
-                            width: 2.5,
-                          ),
-                        ),
-                      ),
-                      child: _buildHighlightedText(
-                        _convertText(b.value),
-                        textStyle.copyWith(
-                          fontSize: math.max(13.0, g.novelFontSize - 1),
-                          color: pal.muted,
-                        ),
-                      ),
-                    ),
-                  );
-                }
-
-                final display =
-                    '${g.novelFirstLineIndent ? "　　" : ""}${_convertText(b.value)}';
-                return KeyedSubtree(
-                  key: bKey,
-                  child: Padding(
-                    padding: EdgeInsets.only(bottom: paraGap),
-                    child: _buildHighlightedText(display, textStyle),
-                  ),
-                );
-              },
+    return _wrapWithSelection(
+      Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 780),
+          child: CustomScrollView(
+            key: ValueKey('stream_$_streamGeneration'),
+            controller: _scrollCtrl,
+            center: _centerSliverKey,
+            scrollCacheExtent: const ScrollCacheExtent.pixels(1200),
+            physics: const AlwaysScrollableScrollPhysics(
+              parent: BouncingScrollPhysics(),
             ),
+            slivers: [
+              // Chapters BEFORE anchor (growing upward from center -> ZERO scroll jump!)
+              for (final prev in _beforeChapters)
+                _buildChapterSliver(
+                  ch: prev,
+                  g: g,
+                  pal: pal,
+                  textStyle: textStyle,
+                  topPad: topPad,
+                  reversedGrowth: true,
+                  sliverKey: _chapterSliverKeys[prev.index],
+                ),
+
+              // Anchor chapter (`center`) + seamlessly appended subsequent chapters
+              for (var i = 0; i < forwardList.length; i++)
+                _buildChapterSliver(
+                  ch: forwardList[i],
+                  g: g,
+                  pal: pal,
+                  textStyle: textStyle,
+                  topPad: topPad,
+                  reversedGrowth: false,
+                  sliverKey: i == 0
+                      ? _centerSliverKey
+                      : _chapterSliverKeys[forwardList[i].index],
+                ),
+            ],
           ),
         ),
-        pal,
       ),
+      pal,
     );
   }
 
@@ -2363,14 +2695,8 @@ class _NovelReaderPageState extends State<NovelReaderPage>
                         if (target != _currentSpreadIdx) {
                           _jumpToSpread(target);
                         }
-                      } else if (_scrollCtrl.hasClients &&
-                          _scrollCtrl.position.maxScrollExtent > 0) {
-                        _scrollCtrl.jumpTo(
-                          (v * _scrollCtrl.position.maxScrollExtent).clamp(
-                            0.0,
-                            _scrollCtrl.position.maxScrollExtent,
-                          ),
-                        );
+                      } else if (_scrollCtrl.hasClients) {
+                        _jumpToChapterRatioInScroll(_chapterIndex, v);
                       }
                     },
                     onChangeEnd: (_) {
@@ -2721,9 +3047,22 @@ class _NovelReaderPageState extends State<NovelReaderPage>
                         Expanded(
                           child: GestureDetector(
                             onTap: () {
+                              final prevRatio = _currentChapterProgressValue();
+                              final prevCh = _chapterIndex;
+                              final switchingToScroll =
+                                  entry.$1 == 'scroll' && curMode != 'scroll';
+                              final switchingFromScroll =
+                                  entry.$1 != 'scroll' && curMode == 'scroll';
+                              if (switchingFromScroll) {
+                                _pendingScrollRatio = prevRatio;
+                                _layoutKey = '';
+                              }
                               widget.appState.updateGlobal(
                                 g.copyWith(novelPageMode: entry.$1),
                               );
+                              if (switchingToScroll) {
+                                _loadChapter(prevCh, scrollRatio: prevRatio);
+                              }
                             },
                             child: AnimatedContainer(
                               duration: AioMotion.fast,
