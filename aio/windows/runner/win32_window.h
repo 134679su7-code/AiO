@@ -1,6 +1,7 @@
 #ifndef RUNNER_WIN32_WINDOW_H_
 #define RUNNER_WIN32_WINDOW_H_
 
+#include <winsock2.h>
 #include <windows.h>
 #include <shellapi.h>
 
@@ -68,6 +69,12 @@ class Win32Window {
   // Registers the custom broadcast message used by a second launch to restore this window.
   void SetSingleInstanceWakeMessage(UINT msg);
 
+  // If true, starts hidden in the system tray (e.g. Windows login auto-start with --minimized).
+  void SetStartMinimized(bool minimized);
+
+  // Starts a native fallback timer so tray exit always completes even if Dart is busy.
+  void ArmTrayExitFallbackTimer();
+
   // Applies custom Windows 11 DWM title bar colors.
   void ApplyTitleBarColors(bool is_dark, COLORREF caption_bg,
                            COLORREF caption_text, COLORREF border_color);
@@ -90,6 +97,9 @@ class Win32Window {
 
   // Called when Destroy is called.
   virtual void OnDestroy();
+
+  // Called when the user selects "退出 AiO" from the system tray menu.
+  virtual void OnTrayExitRequested();
 
  private:
   friend class WindowClassRegistrar;
@@ -121,6 +131,7 @@ class Win32Window {
   bool force_quit_ = false;
   bool tray_icon_added_ = false;
   bool start_maximized_ = false;
+  bool start_minimized_ = false;
   HICON tray_hicon_ = nullptr;
   UINT taskbar_created_msg_ = 0;
   UINT single_instance_wake_msg_ = 0;

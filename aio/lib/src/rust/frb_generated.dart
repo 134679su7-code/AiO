@@ -71,7 +71,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -2016538264;
+  int get rustContentHash => 439556449;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -200,6 +200,8 @@ abstract class RustLibApi extends BaseApi {
 
   SyncStatusSnapshot crateApiSyncSyncGetStatus();
 
+  bool crateApiSyncSyncNetworkChanged();
+
   PairingBundle crateApiSyncSyncParsePairingUri({required String uri});
 
   Future<BigInt> crateApiSyncSyncPushGlobalState({
@@ -223,6 +225,8 @@ abstract class RustLibApi extends BaseApi {
   });
 
   bool crateApiSyncSyncTriggerNow();
+
+  Future<bool> crateApiSyncSyncUpdateDeviceName({required String name});
 }
 
 class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
@@ -1158,13 +1162,35 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "sync_get_status", argNames: []);
 
   @override
+  bool crateApiSyncSyncNetworkChanged() {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 30)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiSyncSyncNetworkChangedConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSyncSyncNetworkChangedConstMeta =>
+      const TaskConstMeta(debugName: "sync_network_changed", argNames: []);
+
+  @override
   PairingBundle crateApiSyncSyncParsePairingUri({required String uri}) {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(uri, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 30)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 31)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_pairing_bundle,
@@ -1197,7 +1223,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 31,
+            funcId: 32,
             port: port_,
           );
         },
@@ -1228,7 +1254,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 32,
+            funcId: 33,
             port: port_,
           );
         },
@@ -1261,7 +1287,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 33,
+            funcId: 34,
             port: port_,
           );
         },
@@ -1288,7 +1314,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 34,
+            funcId: 35,
             port: port_,
           );
         },
@@ -1318,7 +1344,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 35,
+            funcId: 36,
             port: port_,
           );
         },
@@ -1350,7 +1376,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 36,
+            funcId: 37,
             port: port_,
           );
         },
@@ -1376,7 +1402,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 37)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 38)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -1391,6 +1417,37 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiSyncSyncTriggerNowConstMeta =>
       const TaskConstMeta(debugName: "sync_trigger_now", argNames: []);
+
+  @override
+  Future<bool> crateApiSyncSyncUpdateDeviceName({required String name}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(name, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 39,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiSyncSyncUpdateDeviceNameConstMeta,
+        argValues: [name],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSyncSyncUpdateDeviceNameConstMeta =>
+      const TaskConstMeta(
+        debugName: "sync_update_device_name",
+        argNames: ["name"],
+      );
 
   @protected
   AnyhowException dco_decode_AnyhowException(dynamic raw) {
@@ -1800,16 +1857,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   SyncDeviceInfo dco_decode_sync_device_info(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 7)
-      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
+    if (arr.length != 8)
+      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
     return SyncDeviceInfo(
       deviceId: dco_decode_String(arr[0]),
       name: dco_decode_String(arr[1]),
-      online: dco_decode_bool(arr[2]),
-      lastSeenMs: dco_decode_i_64(arr[3]),
-      registeredAtMs: dco_decode_i_64(arr[4]),
-      subscribedCategories: dco_decode_list_String(arr[5]),
-      isSelf: dco_decode_bool(arr[6]),
+      deviceType: dco_decode_String(arr[2]),
+      online: dco_decode_bool(arr[3]),
+      lastSeenMs: dco_decode_i_64(arr[4]),
+      registeredAtMs: dco_decode_i_64(arr[5]),
+      subscribedCategories: dco_decode_list_String(arr[6]),
+      isSelf: dco_decode_bool(arr[7]),
     );
   }
 
@@ -1817,23 +1875,24 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   SyncStartConfig dco_decode_sync_start_config(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 14)
-      throw Exception('unexpected arr length: expect 14 but see ${arr.length}');
+    if (arr.length != 15)
+      throw Exception('unexpected arr length: expect 15 but see ${arr.length}');
     return SyncStartConfig(
       deviceId: dco_decode_String(arr[0]),
       deviceName: dco_decode_String(arr[1]),
-      irohSecretKeyHex: dco_decode_String(arr[2]),
-      serverUrl: dco_decode_String(arr[3]),
-      relayUrl: dco_decode_String(arr[4]),
-      familyKey: dco_decode_String(arr[5]),
-      libraryRoot: dco_decode_String(arr[6]),
-      configDir: dco_decode_String(arr[7]),
-      subscribedCategories: dco_decode_list_String(arr[8]),
-      syncDeleteEnabled: dco_decode_bool(arr[9]),
-      useLocalTrash: dco_decode_bool(arr[10]),
-      lastAppliedStateRevision: dco_decode_u_64(arr[11]),
-      maxAutoPullBytes: dco_decode_u_64(arr[12]),
-      forceRejoin: dco_decode_bool(arr[13]),
+      deviceType: dco_decode_String(arr[2]),
+      irohSecretKeyHex: dco_decode_String(arr[3]),
+      serverUrl: dco_decode_String(arr[4]),
+      relayUrl: dco_decode_String(arr[5]),
+      familyKey: dco_decode_String(arr[6]),
+      libraryRoot: dco_decode_String(arr[7]),
+      configDir: dco_decode_String(arr[8]),
+      subscribedCategories: dco_decode_list_String(arr[9]),
+      syncDeleteEnabled: dco_decode_bool(arr[10]),
+      useLocalTrash: dco_decode_bool(arr[11]),
+      lastAppliedStateRevision: dco_decode_u_64(arr[12]),
+      maxAutoPullBytes: dco_decode_u_64(arr[13]),
+      forceRejoin: dco_decode_bool(arr[14]),
     );
   }
 
@@ -2505,6 +2564,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_deviceId = sse_decode_String(deserializer);
     var var_name = sse_decode_String(deserializer);
+    var var_deviceType = sse_decode_String(deserializer);
     var var_online = sse_decode_bool(deserializer);
     var var_lastSeenMs = sse_decode_i_64(deserializer);
     var var_registeredAtMs = sse_decode_i_64(deserializer);
@@ -2513,6 +2573,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     return SyncDeviceInfo(
       deviceId: var_deviceId,
       name: var_name,
+      deviceType: var_deviceType,
       online: var_online,
       lastSeenMs: var_lastSeenMs,
       registeredAtMs: var_registeredAtMs,
@@ -2526,6 +2587,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_deviceId = sse_decode_String(deserializer);
     var var_deviceName = sse_decode_String(deserializer);
+    var var_deviceType = sse_decode_String(deserializer);
     var var_irohSecretKeyHex = sse_decode_String(deserializer);
     var var_serverUrl = sse_decode_String(deserializer);
     var var_relayUrl = sse_decode_String(deserializer);
@@ -2541,6 +2603,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     return SyncStartConfig(
       deviceId: var_deviceId,
       deviceName: var_deviceName,
+      deviceType: var_deviceType,
       irohSecretKeyHex: var_irohSecretKeyHex,
       serverUrl: var_serverUrl,
       relayUrl: var_relayUrl,
@@ -3157,6 +3220,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.deviceId, serializer);
     sse_encode_String(self.name, serializer);
+    sse_encode_String(self.deviceType, serializer);
     sse_encode_bool(self.online, serializer);
     sse_encode_i_64(self.lastSeenMs, serializer);
     sse_encode_i_64(self.registeredAtMs, serializer);
@@ -3172,6 +3236,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.deviceId, serializer);
     sse_encode_String(self.deviceName, serializer);
+    sse_encode_String(self.deviceType, serializer);
     sse_encode_String(self.irohSecretKeyHex, serializer);
     sse_encode_String(self.serverUrl, serializer);
     sse_encode_String(self.relayUrl, serializer);

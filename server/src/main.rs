@@ -44,6 +44,9 @@ pub struct DeviceRecord {
     /// First registration timestamp (ms) preserved across reconnects for stable left-to-right ordering.
     #[serde(default)]
     pub registered_at_ms: i64,
+    /// Form factor reported by client: "pc" | "phone" | "tablet" (empty for legacy clients).
+    #[serde(default)]
+    pub device_type: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -361,7 +364,7 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
         "service": "aio-coordinator",
-        "version": "0.3.3",
+        "version": "0.3.4",
         "update_proxy_enabled": state.github_repo.is_some(),
         "time_ms": now_ms(),
     }))
@@ -748,6 +751,8 @@ struct RegisterDeviceReq {
     subscribed_categories: Vec<String>,
     #[serde(default)]
     force_rejoin: bool,
+    #[serde(default)]
+    device_type: String,
 }
 
 async fn register_device(
@@ -773,6 +778,13 @@ async fn register_device(
             .map(|d| d.registered_at_ms)
             .filter(|&ts| ts > 0)
             .unwrap_or(now);
+        let device_type = if !req.device_type.trim().is_empty() {
+            req.device_type.trim().to_string()
+        } else {
+            existing
+                .map(|d| d.device_type.clone())
+                .unwrap_or_default()
+        };
         room.devices.insert(
             req.device_id.clone(),
             DeviceRecord {
@@ -784,6 +796,7 @@ async fn register_device(
                 online: was_online,
                 last_seen_ms: now,
                 registered_at_ms,
+                device_type,
             },
         );
         build_snapshot_for(room, &req.device_id)
@@ -1234,11 +1247,27 @@ async fn handle_ws(
 
     let mut rx = state.room_tx(&room_key).await.subscribe();
     let (mut sender, mut receiver) = socket.split();
+    let (direct_tx, mut direct_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
 
     let send_task = tokio::spawn(async move {
-        while let Ok(msg) = rx.recv().await {
-            if sender.send(Message::Text(msg.into())).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                Some(direct_msg) = direct_rx.recv() => {
+                    if sender.send(direct_msg).await.is_err() {
+                        break;
+                    }
+                }
+                res = rx.recv() => {
+                    match res {
+                        Ok(msg) => {
+                            if sender.send(Message::Text(msg.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
             }
         }
     });
@@ -1246,6 +1275,9 @@ async fn handle_ws(
     while let Some(Ok(msg)) = receiver.next().await {
         match msg {
             Message::Close(_) => break,
+            Message::Ping(payload) => {
+                let _ = direct_tx.send(Message::Pong(payload));
+            }
             Message::Text(txt) if txt.as_str() == "ping" => {
                 let mut guard = state.store.write().await;
                 if let Some(room) = guard.rooms.get_mut(&room_key) {
@@ -1253,6 +1285,7 @@ async fn handle_ws(
                         dev.last_seen_ms = now_ms();
                     }
                 }
+                let _ = direct_tx.send(Message::Text("pong".into()));
             }
             _ => {}
         }
@@ -1371,6 +1404,7 @@ mod tests {
             online: true,
             last_seen_ms: 0,
             registered_at_ms: 1000,
+            device_type: "phone".to_string(),
         }
     }
 

@@ -46,6 +46,59 @@ class SyncPanel extends StatelessWidget {
     return names.isEmpty ? '未订阅' : names.join(' · ');
   }
 
+  static IconData _deviceIcon(SyncDeviceInfo dev) {
+    final t = dev.deviceType.isNotEmpty
+        ? dev.deviceType
+        : (dev.deviceId.startsWith('win_') ? 'pc' : 'phone');
+    switch (t) {
+      case 'pc':
+        return Icons.computer_rounded;
+      case 'tablet':
+        return Icons.tablet_android_rounded;
+      default:
+        return Icons.smartphone_rounded;
+    }
+  }
+
+  static Color _routeColor(String kind) {
+    if (kind == 'direct') return const Color(0xFF34C759);
+    if (kind == 'relay') return const Color(0xFF0A84FF);
+    return const Color(0xFF32ADE6);
+  }
+
+  Future<void> _renameSelfDialog(BuildContext context) async {
+    final ctrl = TextEditingController(text: appState.device.deviceName);
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Text('重命名本机', style: TextStyle(fontSize: 18)),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(
+            hintText: '留空恢复自动命名（如 电脑 1 / 平板 1）',
+            border: OutlineInputBorder(),
+          ),
+          onSubmitted: (v) => Navigator.pop(ctx, v),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    if (result != null) {
+      await sync.renameSelfDevice(result);
+    }
+  }
+
   String _formatLastSeen(int lastSeenMs) {
     if (lastSeenMs <= 0) return '未知';
     final dt = DateTime.fromMillisecondsSinceEpoch(lastSeenMs);
@@ -637,21 +690,44 @@ class SyncPanel extends StatelessWidget {
           );
         }
 
-        // Connected view
+        // Connected view — strictly aligned with Duo Interconnect Ring semantics
+        final isUploading = sync.isUploading;
+        final isDownloading = sync.isDownloading;
+        final isTransferring = isUploading || isDownloading;
+        final orderedDevices = List<SyncDeviceInfo>.from(st.devices)
+          ..sort((a, b) {
+            final c = a.registeredAtMs.compareTo(b.registeredAtMs);
+            if (c != 0) return c;
+            return a.deviceId.compareTo(b.deviceId);
+          });
+
         final Color dotColor;
         final String phaseLabel;
-        if (st.phase == 'syncing') {
+        final String? routeTag;
+        if (isUploading && isDownloading) {
           dotColor = const Color(0xFF0A84FF);
-          phaseLabel = st.activeTransfer ?? '同步中…';
+          phaseLabel = '↑↓ 双向传输中';
+          routeTag = null;
+        } else if (isUploading) {
+          dotColor = _routeColor(st.uploadRouteKind);
+          phaseLabel = '↑ 上传中';
+          routeTag = st.uploadRouteKind == 'direct'
+              ? 'P2P'
+              : (st.uploadRouteKind == 'relay' ? '中继' : null);
+        } else if (isDownloading) {
+          dotColor = _routeColor(st.downloadRouteKind);
+          phaseLabel = '↓ 下载中';
+          routeTag = st.downloadRouteKind == 'direct'
+              ? 'P2P'
+              : (st.downloadRouteKind == 'relay' ? '中继' : null);
         } else if (st.wsConnected) {
           dotColor = const Color(0xFF34C759);
           phaseLabel = '在线';
-        } else if (st.phase == 'error') {
-          dotColor = scheme.error;
-          phaseLabel = '连接异常';
+          routeTag = null;
         } else {
-          dotColor = const Color(0xFFFF9F0A);
-          phaseLabel = '重连中…';
+          dotColor = const Color(0xFFFF453A);
+          phaseLabel = st.phase == 'error' ? '未连接' : '重连中…';
+          routeTag = null;
         }
 
         return Card(
@@ -662,14 +738,15 @@ class SyncPanel extends StatelessWidget {
               children: [
                 Row(
                   children: [
-                    if (st.phase == 'syncing')
-                      const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Color(0xFF0A84FF),
-                        ),
+                    if (isTransferring)
+                      Icon(
+                        isUploading && isDownloading
+                            ? Icons.swap_vert_rounded
+                            : (isUploading
+                                ? Icons.arrow_upward_rounded
+                                : Icons.arrow_downward_rounded),
+                        size: 16,
+                        color: dotColor,
                       )
                     else
                       Container(
@@ -682,14 +759,41 @@ class SyncPanel extends StatelessWidget {
                       ),
                     const SizedBox(width: 10),
                     Expanded(
-                      child: Text(
-                        phaseLabel,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w600,
-                          fontSize: 14.5,
-                        ),
+                      child: Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              phaseLabel,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w600,
+                                fontSize: 14.5,
+                              ),
+                            ),
+                          ),
+                          if (routeTag != null) ...[
+                            const SizedBox(width: 8),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: dotColor.withValues(alpha: 0.14),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                routeTag,
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: dotColor,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
                     ),
                     Text(
@@ -758,12 +862,12 @@ class SyncPanel extends StatelessWidget {
                     ),
                   ],
                 ),
-                if (st.devices.isNotEmpty) ...[
+                if (orderedDevices.isNotEmpty) ...[
                   const SizedBox(height: 14),
                   const Divider(),
                   const SizedBox(height: 8),
                   Text(
-                    '设备 (${st.devices.where((x) => x.online).length}/${st.devices.length})',
+                    '设备 (${orderedDevices.where((x) => x.online).length}/${orderedDevices.length})',
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
@@ -771,7 +875,7 @@ class SyncPanel extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(height: 6),
-                  for (final dev in st.devices) _buildDeviceRow(context, dev),
+                  for (final dev in orderedDevices) _buildDeviceRow(context, dev),
                 ],
                 if (st.pendingOfflineItems.isNotEmpty) ...[
                   const SizedBox(height: 10),
@@ -804,13 +908,12 @@ class SyncPanel extends StatelessWidget {
 
   Widget _buildDeviceRow(BuildContext context, SyncDeviceInfo dev) {
     final scheme = Theme.of(context).colorScheme;
-    final isDesktop = dev.deviceId.startsWith('win_');
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 5),
       child: Row(
         children: [
           Icon(
-            isDesktop ? Icons.computer_rounded : Icons.smartphone_rounded,
+            _deviceIcon(dev),
             size: 18,
             color: dev.online ? const Color(0xFF0A84FF) : scheme.outline,
           ),
@@ -849,6 +952,19 @@ class SyncPanel extends StatelessWidget {
                             fontSize: 10.5,
                             color: scheme.primary,
                             fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 2),
+                      InkWell(
+                        borderRadius: BorderRadius.circular(6),
+                        onTap: () => _renameSelfDialog(context),
+                        child: Padding(
+                          padding: const EdgeInsets.all(3),
+                          child: Icon(
+                            Icons.edit_outlined,
+                            size: 13.5,
+                            color: scheme.onSurfaceVariant,
                           ),
                         ),
                       ),

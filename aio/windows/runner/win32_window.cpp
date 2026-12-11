@@ -32,6 +32,7 @@ constexpr UINT kWmTrayIcon = WM_APP + 101;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kTrayCmdShow = 1001;
 constexpr UINT kTrayCmdExit = 1002;
+constexpr UINT_PTR kTrayExitFallbackTimerId = 0xA10E;
 
 /// Registry key for app theme preference.
 ///
@@ -213,6 +214,11 @@ bool Win32Window::Create(const std::wstring& title,
 }
 
 bool Win32Window::Show() {
+  if (start_minimized_) {
+    start_minimized_ = false;
+    EnsureTrayIcon();
+    return true;
+  }
   return ShowWindow(window_handle_,
                     start_maximized_ ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
 }
@@ -261,6 +267,14 @@ Win32Window::MessageHandler(HWND hwnd,
       if (minimize_to_tray_on_close_ && !force_quit_) {
         EnsureTrayIcon();
         ::ShowWindow(hwnd, SW_HIDE);
+        return 0;
+      }
+      break;
+
+    case WM_TIMER:
+      if (wparam == kTrayExitFallbackTimerId) {
+        ::KillTimer(hwnd, kTrayExitFallbackTimerId);
+        ExitApplication();
         return 0;
       }
       break;
@@ -454,6 +468,16 @@ void Win32Window::SetSingleInstanceWakeMessage(UINT msg) {
   single_instance_wake_msg_ = msg;
 }
 
+void Win32Window::SetStartMinimized(bool minimized) {
+  start_minimized_ = minimized;
+}
+
+void Win32Window::ArmTrayExitFallbackTimer() {
+  if (window_handle_) {
+    ::SetTimer(window_handle_, kTrayExitFallbackTimerId, 450, nullptr);
+  }
+}
+
 std::wstring Win32Window::GetBoundsFilePath() const {
   wchar_t exe_path[MAX_PATH]{};
   DWORD len = ::GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
@@ -518,10 +542,15 @@ void Win32Window::ExitApplication() {
   force_quit_ = true;
   RemoveTrayIcon();
   if (window_handle_) {
+    ::KillTimer(window_handle_, kTrayExitFallbackTimerId);
     ::DestroyWindow(window_handle_);
   } else {
     ::PostQuitMessage(0);
   }
+}
+
+void Win32Window::OnTrayExitRequested() {
+  ExitApplication();
 }
 
 void Win32Window::ShowTrayContextMenu() {
@@ -544,7 +573,7 @@ void Win32Window::ShowTrayContextMenu() {
   if (cmd == kTrayCmdShow) {
     RestoreFromTray();
   } else if (cmd == kTrayCmdExit) {
-    ExitApplication();
+    OnTrayExitRequested();
   }
 }
 

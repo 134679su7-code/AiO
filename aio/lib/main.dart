@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:just_audio_media_kit/just_audio_media_kit.dart';
 
@@ -20,6 +21,8 @@ Future<void> main() async {
   if (Platform.isWindows) {
     JustAudioMediaKit.title = 'AiO';
     JustAudioMediaKit.ensureInitialized(windows: true, android: false);
+  } else if (Platform.isAndroid) {
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   }
 
   final appState = AioAppState();

@@ -34,6 +34,7 @@ class SettingsTab extends StatefulWidget {
 
 class _SettingsTabState extends State<SettingsTab> {
   bool? _hasAndroidStoragePerm;
+  bool _windowsAutoStart = false;
   List<TrashItemInfo> _trashItems = const [];
 
   @override
@@ -41,8 +42,17 @@ class _SettingsTabState extends State<SettingsTab> {
     super.initState();
     if (Platform.isAndroid) {
       _checkAndroidPerm();
+    } else if (Platform.isWindows) {
+      _loadWindowsAutoStart();
     }
     _refreshTrash();
+  }
+
+  Future<void> _loadWindowsAutoStart() async {
+    final enabled = await WindowChrome.getAutoStart();
+    if (mounted) {
+      setState(() => _windowsAutoStart = enabled);
+    }
   }
 
   String _fmtBytes(int bytes) {
@@ -279,22 +289,23 @@ class _SettingsTabState extends State<SettingsTab> {
         content: TextField(
           controller: ctrl,
           autofocus: true,
-          decoration: const InputDecoration(border: OutlineInputBorder()),
+          decoration: const InputDecoration(
+            hintText: '留空恢复自动命名（如 电脑 1 / 平板 1）',
+            border: OutlineInputBorder(),
+          ),
+          onSubmitted: (v) => Navigator.pop(ctx, v),
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
           FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            onPressed: () => Navigator.pop(ctx, ctrl.text),
             child: const Text('保存'),
           ),
         ],
       ),
     );
-    if (val != null && val.isNotEmpty) {
-      await widget.appState.updateDevice(
-        widget.appState.device.copyWith(deviceName: val),
-      );
-      await widget.sync.reloadIfRunning();
+    if (val != null) {
+      await widget.sync.renameSelfDevice(val);
     }
   }
 
@@ -578,6 +589,18 @@ class _SettingsTabState extends State<SettingsTab> {
                               d.copyWith(minimizeToTrayOnClose: v),
                             );
                             await WindowChrome.syncMinimizeToTray(v);
+                          },
+                        ),
+                        const Divider(),
+                        SwitchListTile(
+                          secondary: const Icon(Icons.power_settings_new_rounded),
+                          title: const Text('开机静默启动到托盘'),
+                          value: _windowsAutoStart,
+                          onChanged: (v) async {
+                            final ok = await WindowChrome.setAutoStart(v);
+                            if (mounted) {
+                              setState(() => _windowsAutoStart = ok ? v : _windowsAutoStart);
+                            }
                           },
                         ),
                         const Divider(),

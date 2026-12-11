@@ -8,9 +8,22 @@ import 'package:material_ui/material_ui.dart';
 /// synthetic paste forwarding. Zero-cost no-op on Android.
 class WindowChrome {
   static const _channel = MethodChannel('com.aio.media.aio/window_chrome');
+  static const _androidChannel = MethodChannel('com.aio.media.aio/device_network');
   static String? _lastSignature;
   static bool? _lastMinimizeToTray;
   static bool _initialized = false;
+  static Future<void> Function()? _onTrayExit;
+  static VoidCallback? _onNetworkChanged;
+
+  static void setTrayExitHandler(Future<void> Function()? handler) {
+    _onTrayExit = handler;
+    ensureInitialized();
+  }
+
+  static void setNetworkChangedHandler(VoidCallback? handler) {
+    _onNetworkChanged = handler;
+    ensureInitialized();
+  }
 
   static void ensureInitialized() {
     if (!Platform.isWindows || _initialized) return;
@@ -24,6 +37,15 @@ class WindowChrome {
             const PasteTextIntent(SelectionChangedCause.keyboard),
           );
         }
+      } else if (call.method == 'trayExit') {
+        try {
+          await _onTrayExit?.call();
+        } catch (_) {}
+        try {
+          await _channel.invokeMethod<void>('finishExit');
+        } catch (_) {}
+      } else if (call.method == 'networkChanged') {
+        _onNetworkChanged?.call();
       }
     });
   }
@@ -43,6 +65,26 @@ class WindowChrome {
     try {
       await _channel.invokeMethod<void>('prepareExit');
     } catch (_) {}
+  }
+
+  static Future<bool> getAutoStart() async {
+    if (!Platform.isWindows) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>('getAutoStart');
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> setAutoStart(bool enabled) async {
+    if (!Platform.isWindows) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>('setAutoStart', enabled);
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
   }
 
   static Future<Map<String, dynamic>?> getAppVersion() async {
@@ -72,19 +114,45 @@ class WindowChrome {
     }
   }
 
+  static SystemUiOverlayStyle androidOverlayStyle({required bool isDark}) {
+    return SystemUiOverlayStyle(
+      statusBarColor: Colors.transparent,
+      statusBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
+      statusBarBrightness: isDark ? Brightness.dark : Brightness.light,
+      systemNavigationBarColor: Colors.transparent,
+      systemNavigationBarDividerColor: Colors.transparent,
+      systemNavigationBarIconBrightness:
+          isDark ? Brightness.light : Brightness.dark,
+      systemStatusBarContrastEnforced: false,
+      systemNavigationBarContrastEnforced: false,
+    );
+  }
+
   static Future<void> sync({
     required bool isDark,
     required Color bg,
     required Color text,
     Color? border,
   }) async {
-    if (!Platform.isWindows) return;
-    ensureInitialized();
     final b = border ??
         (isDark ? const Color(0xFF272B34) : const Color(0xFFE5E0D6));
     final sig = '$isDark:${bg.toARGB32()}:${text.toARGB32()}:${b.toARGB32()}';
     if (sig == _lastSignature) return;
     _lastSignature = sig;
+
+    if (Platform.isAndroid) {
+      SystemChrome.setSystemUIOverlayStyle(androidOverlayStyle(isDark: isDark));
+      try {
+        await _androidChannel.invokeMethod<void>('setSystemBars', {
+          'isDark': isDark,
+          'bg': bg.toARGB32(),
+        });
+      } catch (_) {}
+      return;
+    }
+
+    if (!Platform.isWindows) return;
+    ensureInitialized();
     try {
       await _channel.invokeMethod<void>('setTitleBar', {
         'isDark': isDark,

@@ -35,6 +35,8 @@ struct DeviceRecordWire {
     last_seen_ms: i64,
     #[serde(default)]
     registered_at_ms: i64,
+    #[serde(default)]
+    device_type: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +78,7 @@ struct RegisterDeviceReq {
     iroh_addr_json: String,
     subscribed_categories: Vec<String>,
     force_rejoin: bool,
+    device_type: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -196,15 +199,41 @@ fn runtime() -> &'static Runtime {
     })
 }
 
+fn build_http_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .pool_idle_timeout(Duration::from_secs(12))
+        .build()?)
+}
+
 struct ActiveSession {
     config: SyncStartConfig,
     auth_token: String,
-    http: reqwest::Client,
+    http: std::sync::RwLock<reqwest::Client>,
     shutdown_tx: watch::Sender<bool>,
     trigger_notify: Arc<Notify>,
+    reconnect_notify: Arc<Notify>,
+    device_name_lock: Arc<Mutex<String>>,
     manifest_lock: Arc<Mutex<LocalManifestFile>>,
     endpoint: Endpoint,
     allow_rejoin_once: AtomicBool,
+}
+
+impl ActiveSession {
+    fn http_client(&self) -> reqwest::Client {
+        self.http
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| reqwest::Client::new())
+    }
+
+    fn reset_http_client(&self) {
+        if let Ok(fresh) = build_http_client() {
+            if let Ok(mut g) = self.http.write() {
+                *g = fresh;
+            }
+        }
+    }
 }
 
 static ACTIVE_SESSION: OnceLock<Mutex<Option<Arc<ActiveSession>>>> = OnceLock::new();
@@ -569,6 +598,65 @@ pub fn clear_completed_transfers() -> bool {
     true
 }
 
+pub fn notify_network_changed() -> bool {
+    let session = session_slot().lock().ok().and_then(|s| s.clone());
+    if let Some(session) = session {
+        // Immediately rebuild HTTP client (clears stale VPN/proxy pools), notify iroh
+        // to re-bind UDP/relay sockets, and force clean WS reconnect with fresh addr.
+        session.reset_http_client();
+        let sess_bg = session.clone();
+        runtime().spawn(async move {
+            sess_bg.endpoint.network_change().await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), sess_bg.endpoint.online()).await;
+            sess_bg.reconnect_notify.notify_one();
+            sess_bg.trigger_notify.notify_one();
+        });
+        return true;
+    }
+    false
+}
+
+pub fn update_device_name(name: String) -> Result<bool> {
+    let trimmed = name.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let session = {
+        let slot = session_slot()
+            .lock()
+            .map_err(|_| anyhow!("同步锁状态异常"))?;
+        slot.clone()
+    };
+    let Some(session) = session else {
+        return Ok(false);
+    };
+
+    if let Ok(mut guard) = session.device_name_lock.lock() {
+        *guard = trimmed.clone();
+    }
+    update_status(|s| {
+        for d in &mut s.devices {
+            if d.is_self {
+                d.name = trimmed.clone();
+            }
+        }
+    });
+
+    runtime().block_on(async move {
+        match register_self_on_server(&session).await {
+            Ok(_) => {
+                session.trigger_notify.notify_one();
+                Ok(true)
+            }
+            Err(RegisterError::Revoked) => {
+                revoke_self_session(&session);
+                Ok(false)
+            }
+            Err(RegisterError::Other(e)) => Err(e),
+        }
+    })
+}
+
 pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
     // Cleanly stop any existing sync session before starting a new one
     let _ = stop_sync();
@@ -599,12 +687,12 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
         let endpoint = p2p::bind_iroh_endpoint(secret_key, &relay_url_clone).await?;
         let node_id = endpoint.id().to_string();
 
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()?;
+        let http = std::sync::RwLock::new(build_http_client()?);
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let trigger_notify = Arc::new(Notify::new());
+        let reconnect_notify = Arc::new(Notify::new());
+        let device_name_lock = Arc::new(Mutex::new(config_for_rt.device_name.clone()));
         let trusted_peers = Arc::new(RwLock::new(HashSet::<String>::new()));
         let peer_names = Arc::new(std::sync::RwLock::new(HashMap::<String, String>::new()));
         let upload_tracker = Arc::new(Mutex::new(UploadTracker::default()));
@@ -640,6 +728,8 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
             http,
             shutdown_tx,
             trigger_notify: trigger_notify.clone(),
+            reconnect_notify,
+            device_name_lock,
             manifest_lock,
             endpoint: endpoint.clone(),
             allow_rejoin_once: AtomicBool::new(config_for_rt.force_rejoin),
@@ -705,7 +795,7 @@ pub fn push_global_state(json_payload: String, known_revision: u64) -> Result<u6
 
     let blob: GlobalStateBlobWire = runtime().block_on(async move {
         let resp = session
-            .http
+            .http_client()
             .post(&url)
             .header("Authorization", bearer)
             .json(&req_body)
@@ -798,7 +888,7 @@ pub fn remove_device(device_id: String) -> Result<bool> {
 
     runtime().block_on(async move {
         let resp = session
-            .http
+            .http_client()
             .post(&url)
             .header("Authorization", bearer)
             .json(&body)
@@ -864,7 +954,12 @@ enum RegisterError {
 async fn register_self_on_server(
     session: &ActiveSession,
 ) -> std::result::Result<SnapshotResponseWire, RegisterError> {
-    let enc_name = crypto::encrypt_str(&session.config.family_key, &session.config.device_name)
+    let current_name = session
+        .device_name_lock
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| session.config.device_name.clone());
+    let enc_name = crypto::encrypt_str(&session.config.family_key, &current_name)
         .map_err(RegisterError::Other)?;
     let raw_addr_json =
         serde_json::to_string(&session.endpoint.addr()).map_err(|e| RegisterError::Other(e.into()))?;
@@ -879,10 +974,11 @@ async fn register_self_on_server(
         iroh_addr_json: enc_addr_json,
         subscribed_categories: session.config.subscribed_categories.clone(),
         force_rejoin,
+        device_type: session.config.device_type.clone(),
     };
 
     let resp = session
-        .http
+        .http_client()
         .post(format!("{}/api/v1/device/register", session.config.server_url))
         .header("Authorization", format!("Bearer {}", session.auth_token))
         .json(&body)
@@ -943,6 +1039,10 @@ async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Recei
                 });
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    _ = session.reconnect_notify.notified() => {
+                        backoff_secs = 2;
+                        continue;
+                    }
                     _ = shutdown_rx.changed() => { break; }
                 }
                 backoff_secs = (backoff_secs * 2).min(30);
@@ -970,8 +1070,9 @@ async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Recei
                 session.trigger_notify.notify_one();
 
                 let (mut writer, mut reader) = ws_stream.split();
-                let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
+                let mut ping_interval = tokio::time::interval(Duration::from_secs(15));
                 ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut last_pong_at = Instant::now();
 
                 loop {
                     tokio::select! {
@@ -980,13 +1081,28 @@ async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Recei
                             return;
                         }
                         _ = ping_interval.tick() => {
+                            if last_pong_at.elapsed() > Duration::from_secs(38) {
+                                // Half-open zombie socket (common after silent VPN/NAT route drops)
+                                let _ = writer.close().await;
+                                break;
+                            }
                             if writer.send(WsMessage::Text("ping".into())).await.is_err() {
                                 break;
                             }
                         }
+                        _ = session.reconnect_notify.notified() => {
+                            // OS network or VPN hot-toggle detected: cleanly reset socket immediately
+                            let _ = writer.close().await;
+                            backoff_secs = 1;
+                            break;
+                        }
                         incoming = reader.next() => {
                             match incoming {
                                 Some(Ok(WsMessage::Text(txt))) => {
+                                    last_pong_at = Instant::now();
+                                    if txt.as_str() == "pong" {
+                                        continue;
+                                    }
                                     if let Ok(ev) = serde_json::from_str::<WsPushEventWire>(&txt) {
                                         let is_self_ev = ev.device_id.as_deref() == Some(&session.config.device_id);
                                         if ev.event == "device_removed" && is_self_ev {
@@ -999,6 +1115,9 @@ async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Recei
                                         }
                                     }
                                 }
+                                Some(Ok(WsMessage::Pong(_))) => {
+                                    last_pong_at = Instant::now();
+                                }
                                 Some(Ok(WsMessage::Close(_))) | None => break,
                                 Some(Err(_)) => break,
                                 _ => {}
@@ -1010,6 +1129,10 @@ async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Recei
                 update_status(|s| {
                     s.ws_connected = false;
                 });
+                if backoff_secs <= 1 {
+                    backoff_secs = 2;
+                    continue;
+                }
             }
             Err(e) => {
                 update_status(|s| {
@@ -1021,6 +1144,10 @@ async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Recei
 
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+            _ = session.reconnect_notify.notified() => {
+                backoff_secs = 2;
+                continue;
+            }
             _ = shutdown_rx.changed() => { break; }
         }
         backoff_secs = (backoff_secs * 2).min(30);
@@ -1162,7 +1289,7 @@ async fn perform_sync_cycle(
     };
 
     let resp = session
-        .http
+        .http_client()
         .post(format!("{}/api/v1/manifest/push", cfg.server_url))
         .header("Authorization", format!("Bearer {}", session.auth_token))
         .json(&push_req)
@@ -1210,9 +1337,18 @@ async fn perform_sync_cycle(
             }
         }
 
+        let inferred_type = if !dev.device_type.trim().is_empty() {
+            dev.device_type.trim().to_string()
+        } else if dev.device_id.starts_with("win_") {
+            "pc".to_string()
+        } else {
+            "phone".to_string()
+        };
+
         device_infos.push(SyncDeviceInfo {
             device_id: dev.device_id.clone(),
             name,
+            device_type: inferred_type,
             online: dev.online,
             last_seen_ms: dev.last_seen_ms,
             registered_at_ms: if dev.registered_at_ms > 0 {
@@ -1224,7 +1360,11 @@ async fn perform_sync_cycle(
             is_self: dev.device_id == cfg.device_id,
         });
     }
-    device_infos.sort_by(|a, b| b.is_self.cmp(&a.is_self).then_with(|| b.online.cmp(&a.online)));
+    device_infos.sort_by(|a, b| {
+        a.registered_at_ms
+            .cmp(&b.registered_at_ms)
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
 
     // 4. Decrypt remote GlobalState if newer than local, then ACK so coordinator purges once all devices sync
     if let Some(gs) = &snapshot.global_state {
@@ -1254,7 +1394,7 @@ async fn perform_sync_cycle(
                 "revision": gs.revision,
             });
             let _ = session
-                .http
+                .http_client()
                 .post(format!("{}/api/v1/state/ack", cfg.server_url))
                 .header("Authorization", format!("Bearer {}", session.auth_token))
                 .json(&ack_body)
@@ -1663,7 +1803,7 @@ async fn perform_sync_cycle(
 
             // Register ourselves as a mesh holder on coordinator
             let _ = session
-                .http
+                .http_client()
                 .post(format!("{}/api/v1/manifest/ack_holder", cfg.server_url))
                 .header("Authorization", format!("Bearer {}", session.auth_token))
                 .json(&AckHolderReq {
@@ -2311,6 +2451,7 @@ mod tests {
         let snap = start_sync(SyncStartConfig {
             device_id: "test_dev_1".to_string(),
             device_name: "Test PC".to_string(),
+            device_type: "pc".to_string(),
             iroh_secret_key_hex: String::new(),
             server_url,
             relay_url,

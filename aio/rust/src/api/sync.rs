@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub struct SyncStartConfig {
     pub device_id: String,
     pub device_name: String,
+    /// "pc" | "phone" | "tablet"
+    pub device_type: String,
     pub iroh_secret_key_hex: String,
     pub server_url: String,
     pub relay_url: String,
@@ -26,6 +28,8 @@ pub struct SyncStartConfig {
 pub struct SyncDeviceInfo {
     pub device_id: String,
     pub name: String,
+    /// "pc" | "phone" | "tablet"
+    pub device_type: String,
     pub online: bool,
     pub last_seen_ms: i64,
     pub registered_at_ms: i64,
@@ -223,4 +227,16 @@ pub fn sync_remove_device(device_id: String) -> Result<bool> {
 #[flutter_rust_bridge::frb(sync)]
 pub fn sync_clear_completed() -> bool {
     manager::clear_completed_transfers()
+}
+
+/// Immediately wakes up the WebSocket reconnect loop (e.g. Android Wi-Fi <-> 5G switch)
+/// without waiting for heartbeat timeout or exponential backoff.
+#[flutter_rust_bridge::frb(sync)]
+pub fn sync_network_changed() -> bool {
+    manager::notify_network_changed()
+}
+
+/// Updates the local device's displayed name on the coordinator in-place without restarting iroh.
+pub fn sync_update_device_name(name: String) -> Result<bool> {
+    manager::update_device_name(name)
 }

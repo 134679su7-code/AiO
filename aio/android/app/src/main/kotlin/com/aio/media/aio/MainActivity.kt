@@ -5,12 +5,21 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.KeyEvent
+import android.view.WindowManager
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -23,8 +32,49 @@ class MainActivity : AudioServiceActivity() {
     }
 
     private var volumeChannel: MethodChannel? = null
+    private var networkChannel: MethodChannel? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var lastNetNotifyMs: Long = 0
+    private var lastNetSignature: String? = null
     private var interceptVolumeKeys: Boolean = false
     private var pendingQrResult: MethodChannel.Result? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        applyEdgeToEdge(isDark = isSystemNightMode(), bgColor = null)
+    }
+
+    private fun isSystemNightMode(): Boolean {
+        val uiMode = resources.configuration.uiMode and
+            android.content.res.Configuration.UI_MODE_NIGHT_MASK
+        return uiMode == android.content.res.Configuration.UI_MODE_NIGHT_YES
+    }
+
+    private fun applyEdgeToEdge(isDark: Boolean, bgColor: Int?) {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.TRANSPARENT
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val lp = window.attributes
+            lp.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            window.attributes = lp
+        }
+        if (bgColor != null) {
+            window.decorView.setBackgroundColor(bgColor)
+        }
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.isAppearanceLightStatusBars = !isDark
+        controller.isAppearanceLightNavigationBars = !isDark
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -44,18 +94,57 @@ class MainActivity : AudioServiceActivity() {
             }
         }
 
-        MethodChannel(
+        networkChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "com.aio.media.aio/device_network"
-        ).setMethodCallHandler { call, result ->
-            when (call.method) {
-                "isMetered" -> {
-                    val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                    result.success(cm?.isActiveNetworkMetered == true)
+        ).also { ch ->
+            ch.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "isMetered" -> {
+                        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                        val active = cm?.activeNetwork
+                        val caps = if (active != null) cm.getNetworkCapabilities(active) else null
+                        val isWifiOrUnmetered = caps != null && (
+                            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                            )
+                        // Android VPN over home Wi-Fi often flags activeNetwork as metered; check underlying Wi-Fi too
+                        val anyUnmeteredWifi = if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                            cm.allNetworks.any { net ->
+                                val c = cm.getNetworkCapabilities(net)
+                                c != null && c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                                    c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                            }
+                        } else {
+                            false
+                        }
+                        result.success(!isWifiOrUnmetered && !anyUnmeteredWifi && cm?.isActiveNetworkMetered == true)
+                    }
+                    "getDeviceType" -> {
+                        val sw = resources.configuration.smallestScreenWidthDp
+                        result.success(if (sw >= 600) "tablet" else "phone")
+                    }
+                    "moveToBackground" -> {
+                        moveTaskToBack(true)
+                        result.success(true)
+                    }
+                    "setSystemBars" -> {
+                        @Suppress("UNCHECKED_CAST")
+                        val args = call.arguments as? Map<String, Any?>
+                        val isDark = (args?.get("isDark") as? Boolean) ?: isSystemNightMode()
+                        val bgLong = (args?.get("bg") as? Number)?.toLong()
+                        val bgInt = bgLong?.toInt()
+                        mainHandler.post {
+                            applyEdgeToEdge(isDark = isDark, bgColor = bgInt)
+                        }
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
                 }
-                else -> result.notImplemented()
             }
         }
+        registerNetworkWatcher()
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
@@ -139,6 +228,61 @@ class MainActivity : AudioServiceActivity() {
                 else -> result.notImplemented()
             }
         }
+    }
+
+    private fun registerNetworkWatcher() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N || networkCallback != null) return
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            private fun notifyFlutter(force: Boolean = false, signature: String? = null) {
+                if (!force && signature != null && signature == lastNetSignature) return
+                if (signature != null) lastNetSignature = signature
+                val now = System.currentTimeMillis()
+                if (!force && now - lastNetNotifyMs < 900) return
+                lastNetNotifyMs = now
+                mainHandler.post {
+                    try {
+                        networkChannel?.invokeMethod("networkChanged", null)
+                    } catch (_: Exception) {}
+                }
+            }
+
+            override fun onAvailable(network: Network) {
+                val caps = cm.getNetworkCapabilities(network)
+                val sig = caps?.let {
+                    "${it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)}:${it.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)}:${it.hasTransport(NetworkCapabilities.TRANSPORT_VPN)}"
+                }
+                notifyFlutter(force = true, signature = sig)
+            }
+
+            override fun onLost(network: Network) {
+                lastNetSignature = null
+                notifyFlutter(force = true)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                val sig =
+                    "${caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)}:${caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)}:${caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)}"
+                if (sig != lastNetSignature) {
+                    notifyFlutter(force = false, signature = sig)
+                }
+            }
+        }
+        try {
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        } catch (_: Exception) {}
+    }
+
+    override fun onDestroy() {
+        networkCallback?.let { cb ->
+            try {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.unregisterNetworkCallback(cb)
+            } catch (_: Exception) {}
+        }
+        networkCallback = null
+        super.onDestroy()
     }
 
     private fun launchQrScanner() {

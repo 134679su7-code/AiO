@@ -66,6 +66,15 @@ Future<bool> syncRemoveDevice({required String deviceId}) =>
 bool syncClearCompleted() =>
     RustLib.instance.api.crateApiSyncSyncClearCompleted();
 
+/// Immediately wakes up the WebSocket reconnect loop (e.g. Android Wi-Fi <-> 5G switch)
+/// without waiting for heartbeat timeout or exponential backoff.
+bool syncNetworkChanged() =>
+    RustLib.instance.api.crateApiSyncSyncNetworkChanged();
+
+/// Updates the local device's displayed name on the coordinator in-place without restarting iroh.
+Future<bool> syncUpdateDeviceName({required String name}) =>
+    RustLib.instance.api.crateApiSyncSyncUpdateDeviceName(name: name);
+
 class PairingBundle {
   final String serverUrl;
   final String relayUrl;
@@ -164,6 +173,9 @@ class ServerHealthInfo {
 class SyncDeviceInfo {
   final String deviceId;
   final String name;
+
+  /// "pc" | "phone" | "tablet"
+  final String deviceType;
   final bool online;
   final PlatformInt64 lastSeenMs;
   final PlatformInt64 registeredAtMs;
@@ -173,6 +185,7 @@ class SyncDeviceInfo {
   const SyncDeviceInfo({
     required this.deviceId,
     required this.name,
+    required this.deviceType,
     required this.online,
     required this.lastSeenMs,
     required this.registeredAtMs,
@@ -184,6 +197,7 @@ class SyncDeviceInfo {
   int get hashCode =>
       deviceId.hashCode ^
       name.hashCode ^
+      deviceType.hashCode ^
       online.hashCode ^
       lastSeenMs.hashCode ^
       registeredAtMs.hashCode ^
@@ -197,6 +211,7 @@ class SyncDeviceInfo {
           runtimeType == other.runtimeType &&
           deviceId == other.deviceId &&
           name == other.name &&
+          deviceType == other.deviceType &&
           online == other.online &&
           lastSeenMs == other.lastSeenMs &&
           registeredAtMs == other.registeredAtMs &&
@@ -207,6 +222,9 @@ class SyncDeviceInfo {
 class SyncStartConfig {
   final String deviceId;
   final String deviceName;
+
+  /// "pc" | "phone" | "tablet"
+  final String deviceType;
   final String irohSecretKeyHex;
   final String serverUrl;
   final String relayUrl;
@@ -227,6 +245,7 @@ class SyncStartConfig {
   const SyncStartConfig({
     required this.deviceId,
     required this.deviceName,
+    required this.deviceType,
     required this.irohSecretKeyHex,
     required this.serverUrl,
     required this.relayUrl,
@@ -245,6 +264,7 @@ class SyncStartConfig {
   int get hashCode =>
       deviceId.hashCode ^
       deviceName.hashCode ^
+      deviceType.hashCode ^
       irohSecretKeyHex.hashCode ^
       serverUrl.hashCode ^
       relayUrl.hashCode ^
@@ -265,6 +285,7 @@ class SyncStartConfig {
           runtimeType == other.runtimeType &&
           deviceId == other.deviceId &&
           deviceName == other.deviceName &&
+          deviceType == other.deviceType &&
           irohSecretKeyHex == other.irohSecretKeyHex &&
           serverUrl == other.serverUrl &&
           relayUrl == other.relayUrl &&

@@ -268,7 +268,17 @@ class SyncQueueSheet extends StatelessWidget {
                                     : scheme.outline.withValues(alpha: 0.6),
                               ),
                             ),
-                            const SizedBox(width: 6),
+                            const SizedBox(width: 5),
+                            Icon(
+                              dev.deviceType == 'pc' || dev.deviceId.startsWith('win_')
+                                  ? Icons.computer_rounded
+                                  : (dev.deviceType == 'tablet'
+                                      ? Icons.tablet_android_rounded
+                                      : Icons.smartphone_rounded),
+                              size: 13,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 4),
                             Text(
                               dev.isSelf ? '${dev.name}(本机)' : dev.name,
                               style: const TextStyle(fontSize: 12),

@@ -23,6 +23,7 @@ class FlutterWindow : public Win32Window {
  protected:
   bool OnCreate() override;
   void OnDestroy() override;
+  void OnTrayExitRequested() override;
   LRESULT MessageHandler(HWND window, UINT const message, WPARAM const wparam,
                          LPARAM const lparam) noexcept override;
 
@@ -35,6 +36,8 @@ class FlutterWindow : public Win32Window {
   AioDropTarget* drop_target_ = nullptr;
   std::unique_ptr<AioKeyPatchState> key_patch_state_;
   bool key_subclass_installed_ = false;
+  HANDLE net_notify_handle_ = nullptr;
+  ULONGLONG last_net_notify_tick_ = 0;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

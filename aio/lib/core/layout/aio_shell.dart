@@ -38,9 +38,11 @@ class AioShell extends StatefulWidget {
 }
 
 class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
+  static const _androidNetChannel =
+      MethodChannel('com.aio.media.aio/device_network');
   int _tabIndex = 0;
   DateTime? _lastForegroundScanAt;
-  Brightness? _lastAndroidOverlayBrightness;
+  DateTime? _lastBackPressedAt;
 
   @override
   void initState() {
@@ -70,24 +72,6 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
         widget.appState.scanLibrary(silent: true);
       }
     }
-  }
-
-  void _syncAndroidSystemBars(ThemeData theme) {
-    if (!Platform.isAndroid) return;
-    final b = theme.brightness;
-    if (_lastAndroidOverlayBrightness == b) return;
-    _lastAndroidOverlayBrightness = b;
-    final isDark = b == Brightness.dark;
-    SystemChrome.setSystemUIOverlayStyle(
-      SystemUiOverlayStyle(
-        statusBarColor: Colors.transparent,
-        statusBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
-        statusBarBrightness: isDark ? Brightness.dark : Brightness.light,
-        systemNavigationBarColor: theme.colorScheme.surface,
-        systemNavigationBarIconBrightness:
-            isDark ? Brightness.light : Brightness.dark,
-      ),
-    );
   }
 
   bool _isTextInputFocused() {
@@ -122,6 +106,39 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
       return true;
     }
     return false;
+  }
+
+  Future<void> _handleAndroidBackPress() async {
+    if (_tabIndex != 0) {
+      setState(() => _tabIndex = 0);
+      return;
+    }
+    final now = DateTime.now();
+    if (_lastBackPressedAt != null &&
+        now.difference(_lastBackPressedAt!) < const Duration(seconds: 2)) {
+      _lastBackPressedAt = null;
+      if (widget.music.isPlaying) {
+        try {
+          await _androidNetChannel.invokeMethod<bool>('moveToBackground');
+          return;
+        } catch (_) {}
+      }
+      await SystemNavigator.pop();
+      return;
+    }
+    _lastBackPressedAt = now;
+    if (mounted) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            duration: const Duration(milliseconds: 1800),
+            content: Text(
+              widget.music.isPlaying ? '再按一次退至后台播放' : '再按一次退出 AiO',
+            ),
+          ),
+        );
+    }
   }
 
   void _openSettings() => setState(() => _tabIndex = 3);
@@ -160,7 +177,8 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
         WindowChrome.syncMinimizeToTray(
           widget.appState.device.minimizeToTrayOnClose,
         );
-        _syncAndroidSystemBars(theme);
+        final isDark = theme.brightness == Brightness.dark;
+        final overlayStyle = WindowChrome.androidOverlayStyle(isDark: isDark);
         final size = MediaQuery.sizeOf(context);
         // Desktop & Tablet Landscape use left NavigationRail;
         // Phone & Tablet Portrait use bottom NavigationBar + top-right sync dot.
@@ -231,7 +249,7 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
         );
 
         if (isWide) {
-          return DesktopDropHost(
+          final wideScaffold = DesktopDropHost(
             appState: widget.appState,
             child: Scaffold(
               body: SafeArea(
@@ -305,43 +323,74 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
             ),
           ),
           );
+          if (Platform.isAndroid) {
+            return AnnotatedRegion<SystemUiOverlayStyle>(
+              value: overlayStyle,
+              child: PopScope(
+                canPop: false,
+                onPopInvokedWithResult: (didPop, _) {
+                  if (!didPop) {
+                    _handleAndroidBackPress();
+                  }
+                },
+                child: wideScaffold,
+              ),
+            );
+          }
+          return wideScaffold;
         }
 
-        return DesktopDropHost(
+        final mobileScaffold = DesktopDropHost(
           appState: widget.appState,
           child: Scaffold(
-          body: SafeArea(child: content),
-          bottomNavigationBar: NavigationBar(
-            height: 66,
-            backgroundColor: scheme.surface,
-            indicatorColor: scheme.primary.withValues(alpha: 0.14),
-            selectedIndex: _tabIndex,
-            onDestinationSelected: (i) => setState(() => _tabIndex = i),
-            destinations: const [
-              NavigationDestination(
-                icon: Icon(Icons.menu_book_outlined),
-                selectedIcon: Icon(Icons.menu_book_rounded),
-                label: '小说',
-              ),
-              NavigationDestination(
-                icon: Icon(Icons.auto_stories_outlined),
-                selectedIcon: Icon(Icons.auto_stories_rounded),
-                label: '漫画',
-              ),
-              NavigationDestination(
-                icon: Icon(Icons.music_note_outlined),
-                selectedIcon: Icon(Icons.music_note_rounded),
-                label: '音乐',
-              ),
-              NavigationDestination(
-                icon: Icon(Icons.tune_outlined),
-                selectedIcon: Icon(Icons.tune_rounded),
-                label: '设置',
-              ),
-            ],
+            body: SafeArea(child: content),
+            bottomNavigationBar: NavigationBar(
+              height: 66,
+              backgroundColor: scheme.surface,
+              indicatorColor: scheme.primary.withValues(alpha: 0.14),
+              selectedIndex: _tabIndex,
+              onDestinationSelected: (i) => setState(() => _tabIndex = i),
+              destinations: const [
+                NavigationDestination(
+                  icon: Icon(Icons.menu_book_outlined),
+                  selectedIcon: Icon(Icons.menu_book_rounded),
+                  label: '小说',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.auto_stories_outlined),
+                  selectedIcon: Icon(Icons.auto_stories_rounded),
+                  label: '漫画',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.music_note_outlined),
+                  selectedIcon: Icon(Icons.music_note_rounded),
+                  label: '音乐',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.tune_outlined),
+                  selectedIcon: Icon(Icons.tune_rounded),
+                  label: '设置',
+                ),
+              ],
+            ),
           ),
-        ),
         );
+
+        if (Platform.isAndroid) {
+          return AnnotatedRegion<SystemUiOverlayStyle>(
+            value: overlayStyle,
+            child: PopScope(
+              canPop: false,
+              onPopInvokedWithResult: (didPop, _) {
+                if (!didPop) {
+                  _handleAndroidBackPress();
+                }
+              },
+              child: mobileScaffold,
+            ),
+          );
+        }
+        return mobileScaffold;
       },
     );
   }

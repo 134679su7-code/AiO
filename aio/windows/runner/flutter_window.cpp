@@ -1,5 +1,8 @@
 #include "flutter_window.h"
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include <commctrl.h>
 #include <flutter/standard_method_codec.h>
 #include <shellapi.h>
@@ -43,6 +46,52 @@ std::wstring Utf8ToWide(const std::string& utf8) {
   return out;
 }
 
+constexpr const wchar_t kAutoStartRegKey[] =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr const wchar_t kAutoStartValueName[] = L"AiO";
+
+bool IsAutoStartEnabled() {
+  HKEY key = nullptr;
+  if (::RegOpenKeyExW(HKEY_CURRENT_USER, kAutoStartRegKey, 0, KEY_READ,
+                      &key) != ERROR_SUCCESS) {
+    return false;
+  }
+  DWORD type = 0;
+  DWORD size = 0;
+  LONG rc = ::RegQueryValueExW(key, kAutoStartValueName, nullptr, &type,
+                               nullptr, &size);
+  ::RegCloseKey(key);
+  return rc == ERROR_SUCCESS && type == REG_SZ && size > sizeof(wchar_t);
+}
+
+bool SetAutoStartEnabled(bool enabled) {
+  HKEY key = nullptr;
+  if (::RegCreateKeyExW(HKEY_CURRENT_USER, kAutoStartRegKey, 0, nullptr,
+                        REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &key,
+                        nullptr) != ERROR_SUCCESS) {
+    return false;
+  }
+  LONG rc = ERROR_SUCCESS;
+  if (enabled) {
+    wchar_t exe_path[MAX_PATH]{};
+    DWORD len = ::GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+      ::RegCloseKey(key);
+      return false;
+    }
+    std::wstring cmd = L"\"" + std::wstring(exe_path, len) + L"\" --minimized";
+    rc = ::RegSetValueExW(
+        key, kAutoStartValueName, 0, REG_SZ,
+        reinterpret_cast<const BYTE*>(cmd.c_str()),
+        static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+  } else {
+    rc = ::RegDeleteValueW(key, kAutoStartValueName);
+    if (rc == ERROR_FILE_NOT_FOUND) rc = ERROR_SUCCESS;
+  }
+  ::RegCloseKey(key);
+  return rc == ERROR_SUCCESS;
+}
+
 }  // namespace
 
 struct AioKeyPatchState {
@@ -56,6 +105,18 @@ struct AioKeyPatchState {
 namespace {
 
 constexpr UINT_PTR kAioKeySubclassId = 0xA105;
+constexpr UINT kWmNetworkChanged = WM_APP + 109;
+
+void WINAPI OnIpInterfaceChanged(PVOID caller_context,
+                                 PMIB_IPINTERFACE_ROW row,
+                                 MIB_NOTIFICATION_TYPE notification_type) {
+  (void)row;
+  (void)notification_type;
+  HWND hwnd = reinterpret_cast<HWND>(caller_context);
+  if (hwnd && ::IsWindow(hwnd)) {
+    ::PostMessageW(hwnd, kWmNetworkChanged, 0, 0);
+  }
+}
 
 LRESULT CALLBACK FlutterViewKeySubclassProc(HWND hwnd, UINT msg,
                                             WPARAM wparam, LPARAM lparam,
@@ -328,6 +389,17 @@ bool FlutterWindow::OnCreate() {
         } else if (call.method_name() == "prepareExit") {
           this->RemoveTrayIcon();
           result->Success();
+        } else if (call.method_name() == "finishExit") {
+          result->Success();
+          this->ExitApplication();
+        } else if (call.method_name() == "getAutoStart") {
+          result->Success(flutter::EncodableValue(IsAutoStartEnabled()));
+        } else if (call.method_name() == "setAutoStart") {
+          bool ok = false;
+          if (const auto* enabled = std::get_if<bool>(call.arguments())) {
+            ok = SetAutoStartEnabled(*enabled);
+          }
+          result->Success(flutter::EncodableValue(ok));
         } else if (call.method_name() == "getAppVersion") {
           flutter::EncodableMap info;
           std::string ver_name = std::to_string(FLUTTER_VERSION_MAJOR) + "." +
@@ -382,6 +454,11 @@ bool FlutterWindow::OnCreate() {
                           reinterpret_cast<DWORD_PTR>(key_patch_state_.get())) !=
       FALSE;
 
+  // Watch Windows IP interface / VPN TUN adapter hot-toggle changes.
+  ::NotifyIpInterfaceChange(AF_UNSPEC, OnIpInterfaceChanged,
+                            reinterpret_cast<PVOID>(GetHandle()), FALSE,
+                            &net_notify_handle_);
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -391,7 +468,20 @@ bool FlutterWindow::OnCreate() {
   return true;
 }
 
+void FlutterWindow::OnTrayExitRequested() {
+  if (chrome_channel_) {
+    ArmTrayExitFallbackTimer();
+    chrome_channel_->InvokeMethod("trayExit", nullptr);
+  } else {
+    ExitApplication();
+  }
+}
+
 void FlutterWindow::OnDestroy() {
+  if (net_notify_handle_) {
+    ::CancelMibChangeNotify2(net_notify_handle_);
+    net_notify_handle_ = nullptr;
+  }
   if (key_subclass_installed_ && drop_target_hwnd_) {
     ::RemoveWindowSubclass(drop_target_hwnd_, FlutterViewKeySubclassProc,
                            kAioKeySubclassId);
@@ -437,6 +527,16 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
       break;
+    case kWmNetworkChanged: {
+      ULONGLONG now = ::GetTickCount64();
+      if (now - last_net_notify_tick_ >= 1000) {
+        last_net_notify_tick_ = now;
+        if (chrome_channel_) {
+          chrome_channel_->InvokeMethod("networkChanged", nullptr);
+        }
+      }
+      return 0;
+    }
   }
 
   return Win32Window::MessageHandler(hwnd, message, wparam, lparam);
