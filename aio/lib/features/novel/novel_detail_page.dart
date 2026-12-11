@@ -6,6 +6,7 @@ import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/widgets/async_cover.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/novel/novel_reader_page.dart';
+import 'package:aio/features/novel/novel_session_cache.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
 
@@ -44,15 +45,24 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
   @override
   void initState() {
     super.initState();
-    _loadToc();
+    final cached = NovelSessionCache.instance.peekToc(widget.novel);
+    if (cached != null) {
+      _toc = cached;
+      _loading = false;
+      final savedCh =
+          widget.appState.novelProgress[widget.novel.id]?.chapterIndex ?? 0;
+      NovelSessionCache.instance.prewarm(widget.novel, chapterIndex: savedCh);
+    } else {
+      _loadToc();
+    }
   }
 
   Future<void> _loadToc() async {
     try {
-      final toc = await rust.getNovelToc(
-        absPath: widget.novel.absPath,
-        format: widget.novel.format,
-      );
+      final toc = await NovelSessionCache.instance.getOrLoadToc(widget.novel);
+      final savedCh =
+          widget.appState.novelProgress[widget.novel.id]?.chapterIndex ?? 0;
+      NovelSessionCache.instance.prewarm(widget.novel, chapterIndex: savedCh);
       if (mounted) {
         setState(() {
           _toc = toc;

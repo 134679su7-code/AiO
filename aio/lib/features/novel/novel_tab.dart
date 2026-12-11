@@ -9,6 +9,7 @@ import 'package:aio/core/widgets/library_welcome_card.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/novel/novel_detail_page.dart';
 import 'package:aio/features/novel/novel_reader_page.dart';
+import 'package:aio/features/novel/novel_session_cache.dart';
 import 'package:aio/features/sync/pending_offline_section.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/src/rust/api/models.dart';
@@ -39,6 +40,27 @@ class _NovelTabState extends State<NovelTab> {
   _NovelView _view = _NovelView.all;
   String _query = '';
   String? _selectedFolder;
+  String? _lastPrewarmedKey;
+
+  void _maybePrewarmTopNovel(List<NovelItem> novels) {
+    if (novels.isEmpty) return;
+    NovelItem? target;
+    int targetCh = 0;
+    int latestMs = -1;
+    for (final n in novels) {
+      final p = widget.appState.novelProgress[n.id];
+      if (p != null && p.updatedAtMs > latestMs) {
+        latestMs = p.updatedAtMs;
+        target = n;
+        targetCh = p.chapterIndex;
+      }
+    }
+    target ??= novels.first;
+    final key = '${target.absPath}|${target.modifiedMs}|$targetCh';
+    if (_lastPrewarmedKey == key) return;
+    _lastPrewarmedKey = key;
+    NovelSessionCache.instance.prewarm(target, chapterIndex: targetCh);
+  }
 
   void _openNovelDetail(NovelItem novel) {
     Navigator.of(context).push(
@@ -351,6 +373,7 @@ class _NovelTabState extends State<NovelTab> {
       listenable: Listenable.merge([widget.appState, widget.sync]),
       builder: (context, _) {
         final novels = widget.appState.novels;
+        _maybePrewarmTopNovel(novels);
         final pendingOffline = widget.sync.pendingForCategory('novel');
         final scheme = Theme.of(context).colorScheme;
 

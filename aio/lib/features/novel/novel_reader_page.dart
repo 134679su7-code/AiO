@@ -12,6 +12,7 @@ import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/novel/novel_detail_page.dart';
+import 'package:aio/features/novel/novel_session_cache.dart';
 import 'package:aio/features/novel/novel_toc_sheet.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
@@ -157,6 +158,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
   bool _appendingNext = false;
   bool _prependingPrev = false;
   double _activeChapterProgress = 0.0;
+  bool _positionReady = true;
 
   // Toast overlay
   String? _toastMsg;
@@ -223,6 +225,56 @@ class _NovelReaderPageState extends State<NovelReaderPage>
       });
     }
 
+    // 0ms instant synchronous hydration when book is already in NovelSessionCache
+    final cachedToc = NovelSessionCache.instance.peekToc(widget.novel);
+    if (cachedToc != null && cachedToc.chapters.isNotEmpty) {
+      final saved = widget.appState.novelProgress[widget.novel.id];
+      final maxIdx = math.max(0, cachedToc.chapters.length - 1);
+      final targetIdx =
+          (widget.initialChapterIndex ?? saved?.chapterIndex ?? 0)
+              .clamp(0, maxIdx);
+      final targetRatio = widget.initialScrollRatio ??
+          (widget.initialChapterIndex == null
+              ? (saved?.scrollRatio ?? 0.0)
+              : 0.0);
+      final cachedCh =
+          NovelSessionCache.instance.peekChapter(widget.novel, targetIdx);
+      if (cachedCh != null) {
+        _toc = cachedToc;
+        _chapterIndex = targetIdx;
+        _anchorChapterIdx = targetIdx;
+        _chapter = cachedCh;
+        _activeChapterProgress = targetRatio.clamp(0.0, 1.0);
+        _chapterSliverKeys[targetIdx] = _centerSliverKey;
+        _fromAnchorChapters.add(cachedCh);
+
+        // Immediately attach adjacent cached chapters so scrolling starts seamless on Frame 0!
+        if (targetIdx + 1 < cachedToc.chapters.length) {
+          final nextCached = NovelSessionCache.instance
+              .peekChapter(widget.novel, targetIdx + 1);
+          if (nextCached != null) {
+            _chapterSliverKeys[nextCached.index] = GlobalKey();
+            _fromAnchorChapters.add(nextCached);
+          }
+        }
+        if (targetIdx > 0) {
+          final prevCached = NovelSessionCache.instance
+              .peekChapter(widget.novel, targetIdx - 1);
+          if (prevCached != null) {
+            _chapterSliverKeys[prevCached.index] = GlobalKey();
+            _beforeChapters.add(prevCached);
+          }
+        }
+
+        _loading = false;
+        _pendingScrollRatio = targetRatio.clamp(0.0, 1.0);
+        _positionReady = targetRatio <= 0.001;
+        _applyPendingPosition();
+        _prefetchNextChapter(targetIdx + 1);
+        return;
+      }
+    }
+
     _bootstrap();
   }
 
@@ -238,7 +290,9 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     _autoScrollTicker.dispose();
     _coverAnimCtrl.dispose();
     widget.appState.removeListener(_onAppStateChanged);
-    if (!_inSearchPreview) {
+    final hasAnyProgress =
+        widget.appState.novelProgress.containsKey(widget.novel.id);
+    if (!_inSearchPreview && (_localDirty || !hasAnyProgress)) {
       _persistProgressNow();
     }
     _scrollCtrl.dispose();
@@ -361,10 +415,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
 
   Future<void> _bootstrap() async {
     try {
-      final toc = await rust.getNovelToc(
-        absPath: widget.novel.absPath,
-        format: widget.novel.format,
-      );
+      final toc = await NovelSessionCache.instance.getOrLoadToc(widget.novel);
       if (!mounted) return;
       final saved = widget.appState.novelProgress[widget.novel.id];
       final maxIdx = math.max(0, toc.chapters.length - 1);
@@ -380,7 +431,11 @@ class _NovelReaderPageState extends State<NovelReaderPage>
         _toc = toc;
         _chapterIndex = targetIdx;
       });
-      await _loadChapter(targetIdx, scrollRatio: targetRatio);
+      await _loadChapter(
+        targetIdx,
+        scrollRatio: targetRatio,
+        saveProgress: false,
+      );
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -396,12 +451,53 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     double scrollRatio = 0.0,
     int? targetBlockIndex,
     bool preservePreview = false,
+    bool saveProgress = true,
   }) async {
     final toc = _toc;
     if (toc == null || index < 0 || index >= toc.chapters.length) return;
     if (!preservePreview && _inSearchPreview) {
       // Switching chapter manually while in preview keeps preview until user confirms or returns.
     }
+    final clampedRatio = scrollRatio.clamp(0.0, 1.0);
+    final cachedNow = NovelSessionCache.instance.peekChapter(widget.novel, index);
+    if (cachedNow != null) {
+      _pendingScrollRatio = clampedRatio;
+      _pendingBlockIndex = targetBlockIndex;
+      final nextCenter = GlobalKey();
+      setState(() {
+        _loading = false;
+        _error = null;
+        _chapterIndex = index;
+        _anchorChapterIdx = index;
+        _streamGeneration++;
+        _centerSliverKey = nextCenter;
+        _beforeChapters.clear();
+        _fromAnchorChapters
+          ..clear()
+          ..add(cachedNow);
+        _chapterSliverKeys
+          ..clear()
+          ..[index] = nextCenter;
+        _chapterMeasuredHeights.clear();
+        _streamBlockKeys.clear();
+        _appendingNext = false;
+        _prependingPrev = false;
+        _chapter = cachedNow;
+        _activeChapterProgress = clampedRatio;
+        _positionReady = clampedRatio <= 0.001 && targetBlockIndex == null;
+        _layoutKey = '';
+        _pages = const [];
+        _currentSpreadIdx = 0;
+        _selectedText = '';
+      });
+      _applyPendingPosition();
+      _prefetchNextChapter(index + 1);
+      if (saveProgress && !_inSearchPreview) {
+        _scheduleSaveProgress();
+      }
+      return;
+    }
+
     setState(() {
       _loading = true;
       _error = null;
@@ -416,7 +512,8 @@ class _NovelReaderPageState extends State<NovelReaderPage>
       _streamBlockKeys.clear();
       _appendingNext = false;
       _prependingPrev = false;
-      _activeChapterProgress = scrollRatio.clamp(0.0, 1.0);
+      _activeChapterProgress = clampedRatio;
+      _positionReady = clampedRatio <= 0.001 && targetBlockIndex == null;
       _layoutKey = '';
       _pages = const [];
       _currentSpreadIdx = 0;
@@ -425,8 +522,14 @@ class _NovelReaderPageState extends State<NovelReaderPage>
 
     try {
       final content = await _fetchChapterCached(index);
+      NovelChapterContent? nextContent;
+      if (clampedRatio > 0.001 && index + 1 < toc.chapters.length) {
+        try {
+          nextContent = await _fetchChapterCached(index + 1);
+        } catch (_) {}
+      }
       if (!mounted) return;
-      _pendingScrollRatio = scrollRatio.clamp(0.0, 1.0);
+      _pendingScrollRatio = clampedRatio;
       _pendingBlockIndex = targetBlockIndex;
       _chapterSliverKeys[index] = _centerSliverKey;
       setState(() {
@@ -434,11 +537,15 @@ class _NovelReaderPageState extends State<NovelReaderPage>
         _fromAnchorChapters
           ..clear()
           ..add(content);
+        if (nextContent != null) {
+          _chapterSliverKeys[nextContent.index] = GlobalKey();
+          _fromAnchorChapters.add(nextContent);
+        }
         _loading = false;
       });
       _applyPendingPosition();
       _prefetchNextChapter(index + 1);
-      if (!_inSearchPreview) {
+      if (saveProgress && !_inSearchPreview) {
         _scheduleSaveProgress();
       }
     } catch (e) {
@@ -446,34 +553,42 @@ class _NovelReaderPageState extends State<NovelReaderPage>
         setState(() {
           _error = e.toString();
           _loading = false;
+          _positionReady = true;
         });
       }
     }
   }
 
   Future<NovelChapterContent> _fetchChapterCached(int index) async {
-    final cached = _chapterCache[index];
-    if (cached != null) return cached;
-    final content = await rust.getNovelChapter(
-      absPath: widget.novel.absPath,
-      format: widget.novel.format,
-      chapterIndex: index,
-    );
+    final content =
+        await NovelSessionCache.instance.getOrLoadChapter(widget.novel, index);
     _chapterCache[index] = content;
-    if (_chapterCache.length > 24) {
-      final farKey = _chapterCache.keys.reduce(
-        (a, b) => (a - _chapterIndex).abs() >= (b - _chapterIndex).abs() ? a : b,
-      );
-      if (farKey != index) _chapterCache.remove(farKey);
-    }
     return content;
   }
 
   void _prefetchNextChapter(int nextIdx) {
     final toc = _toc;
     if (toc == null || nextIdx < 0 || nextIdx >= toc.chapters.length) return;
-    if (_chapterCache.containsKey(nextIdx)) return;
+    if (NovelSessionCache.instance.peekChapter(widget.novel, nextIdx) != null) {
+      return;
+    }
     _fetchChapterCached(nextIdx).catchError((_) => _chapter!);
+  }
+
+  /// Exact scrollable denominator for a chapter in vertical scroll mode.
+  /// Shared identically by BOTH save (`_updateActiveChapterFromScroll`) and restore
+  /// (`_jumpToChapterRatioInScroll`) so exit/re-enter has 0.00px drift!
+  double _chapterScrollableSpan(
+    int chIdx,
+    double chapterHeight,
+    double viewportHeight,
+  ) {
+    final total = _toc?.chapters.length ?? 1;
+    final isLast = chIdx >= total - 1;
+    if (isLast) {
+      return math.max(1.0, chapterHeight - viewportHeight);
+    }
+    return math.max(1.0, chapterHeight);
   }
 
   double _measureSliverExtent(int chIdx) {
@@ -518,8 +633,8 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     final bounds = _chapterViewportBounds(chIdx);
     if (bounds == null) return;
     final pos = _scrollCtrl.position;
-    final scrollable = math.max(0.0, bounds.height - pos.viewportDimension * 0.35);
-    final targetTopY = -(ratio.clamp(0.0, 1.0) * scrollable);
+    final span = _chapterScrollableSpan(chIdx, bounds.height, pos.viewportDimension);
+    final targetTopY = -(ratio.clamp(0.0, 1.0) * span);
     final targetOffset = (_scrollCtrl.offset + (bounds.topY - targetTopY))
         .clamp(pos.minScrollExtent, pos.maxScrollExtent);
     _scrollCtrl.jumpTo(targetOffset);
@@ -528,9 +643,10 @@ class _NovelReaderPageState extends State<NovelReaderPage>
 
   void _updateActiveChapterFromScroll() {
     if (!_scrollCtrl.hasClients || _fromAnchorChapters.isEmpty) return;
+    if (!_positionReady || _pendingScrollRatio != null) return;
     final pos = _scrollCtrl.position;
     final centerY = -pos.pixels;
-    const probeY = 56.0;
+    const probeY = 0.5;
 
     final entries = <({NovelChapterContent ch, double topY, double bottomY})>[];
     var y = centerY;
@@ -563,8 +679,9 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     }
 
     final height = math.max(1.0, active.bottomY - active.topY);
-    final scrollable = math.max(1.0, height - pos.viewportDimension * 0.35);
-    final pct = ((-active.topY) / scrollable).clamp(0.0, 1.0);
+    final span =
+        _chapterScrollableSpan(active.ch.index, height, pos.viewportDimension);
+    final pct = ((-active.topY) / span).clamp(0.0, 1.0);
 
     _chapterIndex = active.ch.index;
     _chapter = active.ch;
@@ -654,7 +771,10 @@ class _NovelReaderPageState extends State<NovelReaderPage>
       if (!mounted) return;
       final g = widget.appState.global;
       final screenW = MediaQuery.sizeOf(context).width;
-      if (_usePagedMode(g, screenW)) return;
+      if (_usePagedMode(g, screenW)) {
+        if (!_positionReady) setState(() => _positionReady = true);
+        return;
+      }
 
       final blockIdx = _pendingBlockIndex;
       if (blockIdx != null) {
@@ -666,14 +786,14 @@ class _NovelReaderPageState extends State<NovelReaderPage>
           Scrollable.ensureVisible(
             ctx,
             alignment: 0.25,
-            duration: const Duration(milliseconds: 240),
-            curve: Curves.easeOutCubic,
+            duration: Duration.zero,
           );
         } else {
           final totalBlocks = math.max(1, _chapter?.blocks.length ?? 1);
           final estRatio = (blockIdx / totalBlocks).clamp(0.0, 1.0);
           _jumpToChapterRatioInScroll(_anchorChapterIdx, estRatio);
         }
+        if (!_positionReady) setState(() => _positionReady = true);
         _maybeExtendScrollStream();
         return;
       }
@@ -688,6 +808,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
           _activeChapterProgress = 0.0;
         }
       }
+      if (!_positionReady) setState(() => _positionReady = true);
       _maybeExtendScrollStream();
     });
   }
@@ -933,6 +1054,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
   // ─────────────────────────────────────────────────────────────────────────
 
   void _onScroll() {
+    if (!_positionReady || _pendingScrollRatio != null) return;
     _updateActiveChapterFromScroll();
     _maybeExtendScrollStream();
     if (_inSearchPreview) {
@@ -946,14 +1068,14 @@ class _NovelReaderPageState extends State<NovelReaderPage>
   }
 
   void _scheduleSaveProgress() {
-    if (_inSearchPreview) return;
+    if (_inSearchPreview || _loading || !_positionReady) return;
     _localDirty = true;
     _saveDebounce?.cancel();
     _saveDebounce = Timer(const Duration(milliseconds: 500), _persistProgressNow);
   }
 
   void _persistProgressNow() {
-    if (_inSearchPreview) return;
+    if (_inSearchPreview || _loading || !_positionReady) return;
     final toc = _toc;
     if (toc == null || toc.chapters.isEmpty) return;
     final ratio = _currentChapterProgressValue();
@@ -1609,6 +1731,11 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     if (_imageCache.containsKey(imageRef) || _imageLoading.contains(imageRef)) {
       return;
     }
+    if (NovelSessionCache.instance.hasImage(widget.novel, imageRef)) {
+      _imageCache[imageRef] =
+          NovelSessionCache.instance.peekImage(widget.novel, imageRef);
+      return;
+    }
     _imageLoading.add(imageRef);
     rust
         .getNovelImage(
@@ -1619,10 +1746,12 @@ class _NovelReaderPageState extends State<NovelReaderPage>
         .then((bytes) {
       _imageLoading.remove(imageRef);
       _imageCache[imageRef] = bytes;
+      NovelSessionCache.instance.putImage(widget.novel, imageRef, bytes);
       if (mounted) setState(() {});
     }).catchError((_) {
       _imageLoading.remove(imageRef);
       _imageCache[imageRef] = null;
+      NovelSessionCache.instance.putImage(widget.novel, imageRef, null);
       if (mounted) setState(() {});
     });
   }
@@ -1976,6 +2105,40 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     final isFirst = ch.index == 0;
     final isLast = ch.index >= totalChapters - 1;
     final itemCount = blocks.length + 2;
+
+    // For normal chapters (<= 240 blocks), use exact-height SliverToBoxAdapter(Column)
+    // so RenderSliver.geometry.scrollExtent is 100% exact on Frame 1 -> 0.00px restore drift!
+    // Also keeps child order upright automatically even for chapters placed before `center`.
+    if (blocks.length <= 240) {
+      return SliverPadding(
+        key: sliverKey,
+        padding: EdgeInsets.fromLTRB(
+          g.novelHorizontalPadding,
+          isFirst ? topPad : 0,
+          g.novelHorizontalPadding,
+          0,
+        ),
+        sliver: SliverToBoxAdapter(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (var itemIdx = 0; itemIdx < itemCount; itemIdx++)
+                _buildChapterBlockWidget(
+                  ch: ch,
+                  blocks: blocks,
+                  itemIdx: itemIdx,
+                  g: g,
+                  pal: pal,
+                  textStyle: textStyle,
+                  paraGap: paraGap,
+                  isFirstChapterOfBook: isFirst,
+                  isLastChapterOfBook: isLast,
+                ),
+            ],
+          ),
+        ),
+      );
+    }
 
     return SliverPadding(
       key: sliverKey,
@@ -3692,11 +3855,15 @@ class _NovelReaderPageState extends State<NovelReaderPage>
                                                 pal,
                                                 textStyle,
                                               )
-                                            : _buildScrollView(
-                                                _chapter!,
-                                                g,
-                                                pal,
-                                                textStyle,
+                                            : Opacity(
+                                                opacity:
+                                                    _positionReady ? 1.0 : 0.0,
+                                                child: _buildScrollView(
+                                                  _chapter!,
+                                                  g,
+                                                  pal,
+                                                  textStyle,
+                                                ),
                                               ))),
                           ),
                         );
