@@ -211,6 +211,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
 
     _applyAndroidVolumeIntercept();
     _applyReaderBrightness();
+    WindowChrome.setImmersive(true);
     if (widget.appState.device.keepScreenAwakeInReader) {
       WindowChrome.setKeepScreenOn(true);
     }
@@ -300,6 +301,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     _focusNode.dispose();
     WindowChrome.setKeepScreenOn(false);
     WindowChrome.setScreenBrightness(null);
+    WindowChrome.setImmersive(false);
     if (Platform.isAndroid) {
       _volChannel.setMethodCallHandler(null);
       _volChannel.invokeMethod('setIntercept', false).catchError((_) {});
@@ -1600,6 +1602,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
       _showHud = false;
       _panel = _FloatingPanel.main;
     });
+    WindowChrome.setImmersive(false);
     final res = await Navigator.of(context).push<NovelJumpResult>(
       MaterialPageRoute(
         builder: (_) => NovelDetailPage(
@@ -1610,7 +1613,9 @@ class _NovelReaderPageState extends State<NovelReaderPage>
         ),
       ),
     );
-    if (res != null && mounted) {
+    if (!mounted) return;
+    WindowChrome.setImmersive(true);
+    if (res != null) {
       if (res.highlightText != null && res.highlightText!.isNotEmpty) {
         setState(() => _highlightQuery = res.highlightText!);
         _bookmarkHighlightTimer?.cancel();
@@ -2176,7 +2181,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     NovelReaderPalette pal,
     TextStyle textStyle,
   ) {
-    final topPad = g.novelShowStatusBar ? 38.0 : 18.0;
+    const topPad = 14.0;
     final forwardList =
         _fromAnchorChapters.isNotEmpty ? _fromAnchorChapters : [ch];
 
@@ -2394,7 +2399,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
       builder: (context, constraints) {
         final screenW = constraints.maxWidth;
         final dual = _isDualSpread(g, screenW);
-        final topPad = g.novelShowStatusBar ? 38.0 : 18.0;
+        const topPad = 14.0;
         const bottomPad = 24.0;
         final horizPad = g.novelHorizontalPadding;
         final colGap = dual ? 44.0 : 0.0;
@@ -2574,60 +2579,71 @@ class _NovelReaderPageState extends State<NovelReaderPage>
   ) {
     final chTitle = _convertText(_chapter?.title ?? widget.novel.title);
     final pct = (_currentChapterProgressValue() * 100).round();
-    final mutedColor = pal.muted.withValues(alpha: 0.78);
+    final mutedColor = pal.muted.withValues(alpha: 0.82);
 
     return IgnorePointer(
-      child: SafeArea(
-        bottom: false,
-        child: Container(
-          height: 28,
-          padding: EdgeInsets.symmetric(
-            horizontal: math.max(16.0, g.novelHorizontalPadding),
+      child: Container(
+        decoration: BoxDecoration(
+          color: pal.bg,
+          border: Border(
+            bottom: BorderSide(
+              color: pal.muted.withValues(alpha: 0.12),
+              width: 0.5,
+            ),
           ),
-          child: Row(
-            children: [
-              Expanded(
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Flexible(
-                      child: Text(
-                        chTitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 11.5, color: mutedColor),
+        ),
+        child: SafeArea(
+          bottom: false,
+          child: Container(
+            height: 30,
+            padding: EdgeInsets.symmetric(
+              horizontal: math.max(16.0, g.novelHorizontalPadding),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Flexible(
+                        child: Text(
+                          chTitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 11.5, color: mutedColor),
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 6),
-                    Text(
-                      '$pct%',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        color: mutedColor,
-                        fontFeatures: const [FontFeature.tabularFigures()],
+                      const SizedBox(width: 6),
+                      Text(
+                        '$pct%',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: mutedColor,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
-              const SizedBox(width: 12),
-              Text(
-                _clockLabel,
-                style: TextStyle(
-                  fontSize: 11.5,
-                  color: mutedColor,
-                  fontFeatures: const [FontFeature.tabularFigures()],
+                const SizedBox(width: 12),
+                Text(
+                  _clockLabel,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: mutedColor,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
                 ),
-              ),
-              if (_batteryInfo != null) ...[
-                const SizedBox(width: 6),
-                _BatteryBadge(
-                  level: _batteryInfo!.level,
-                  charging: _batteryInfo!.charging,
-                  color: mutedColor,
-                ),
+                if (_batteryInfo != null) ...[
+                  const SizedBox(width: 6),
+                  _BatteryBadge(
+                    level: _batteryInfo!.level,
+                    charging: _batteryInfo!.charging,
+                    color: mutedColor,
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
       ),
@@ -3827,60 +3843,67 @@ class _NovelReaderPageState extends State<NovelReaderPage>
                               _handleNineGridTap(ev.localPosition, box.biggest);
                             }
                           },
-                          child: SafeArea(
-                            bottom: false,
-                            child: _loading
-                                ? Center(
-                                    child: CircularProgressIndicator(
-                                      color: pal.muted,
-                                      strokeWidth: 2.2,
-                                    ),
-                                  )
-                                : _error != null
-                                    ? Center(
-                                        child: Padding(
-                                          padding: const EdgeInsets.all(24),
-                                          child: Text(
-                                            '加载失败：$_error',
-                                            style: TextStyle(color: pal.muted),
+                          child: Column(
+                            children: [
+                              if (g.novelShowStatusBar)
+                                _buildTopOnlyStatusBar(pal, g)
+                              else
+                                const SafeArea(
+                                  bottom: false,
+                                  child: SizedBox.shrink(),
+                                ),
+                              Expanded(
+                                child: ClipRect(
+                                  child: _loading
+                                      ? Center(
+                                          child: CircularProgressIndicator(
+                                            color: pal.muted,
+                                            strokeWidth: 2.2,
                                           ),
-                                        ),
-                                      )
-                                    : (_chapter == null
-                                        ? const SizedBox.shrink()
-                                        : (usePaged
-                                            ? _buildPagedView(
-                                                _chapter!,
-                                                g,
-                                                pal,
-                                                textStyle,
-                                              )
-                                            : Opacity(
-                                                opacity:
-                                                    _positionReady ? 1.0 : 0.0,
-                                                child: _buildScrollView(
-                                                  _chapter!,
-                                                  g,
-                                                  pal,
-                                                  textStyle,
+                                        )
+                                      : _error != null
+                                          ? Center(
+                                              child: Padding(
+                                                padding:
+                                                    const EdgeInsets.all(24),
+                                                child: Text(
+                                                  '加载失败：$_error',
+                                                  style: TextStyle(
+                                                    color: pal.muted,
+                                                  ),
                                                 ),
-                                              ))),
+                                              ),
+                                            )
+                                          : (_chapter == null
+                                              ? const SizedBox.shrink()
+                                              : (usePaged
+                                                  ? _buildPagedView(
+                                                      _chapter!,
+                                                      g,
+                                                      pal,
+                                                      textStyle,
+                                                    )
+                                                  : Opacity(
+                                                      opacity: _positionReady
+                                                          ? 1.0
+                                                          : 0.0,
+                                                      child: _buildScrollView(
+                                                        _chapter!,
+                                                        g,
+                                                        pal,
+                                                        textStyle,
+                                                      ),
+                                                    ))),
+                                ),
+                              ),
+                            ],
                           ),
                         );
                       },
                     ),
                   ),
 
-                  // 3. Top-only minimalist reading status bar (ZERO bottom bar!)
-                  if (g.novelShowStatusBar && !_showHud)
-                    Positioned(
-                      top: 0,
-                      left: 0,
-                      right: 0,
-                      child: _buildTopOnlyStatusBar(pal, g),
-                    ),
-
-                  // 4. Eye-care warm filter & software dimming scrim (non-interactive)
+                  // 3. Eye-care warm filter & software dimming scrim (non-interactive)
                   if (g.novelEyeCare)
                     Positioned.fill(
                       child: IgnorePointer(

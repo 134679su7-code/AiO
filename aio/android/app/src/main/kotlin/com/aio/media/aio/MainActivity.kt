@@ -21,6 +21,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -150,6 +151,20 @@ class MainActivity : AudioServiceActivity() {
                                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                             } else {
                                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            }
+                        }
+                        result.success(true)
+                    }
+                    "setImmersive" -> {
+                        val enable = (call.arguments as? Boolean) == true
+                        mainHandler.post {
+                            val controller = WindowInsetsControllerCompat(window, window.decorView)
+                            controller.systemBarsBehavior =
+                                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                            if (enable) {
+                                controller.hide(WindowInsetsCompat.Type.systemBars())
+                            } else {
+                                controller.show(WindowInsetsCompat.Type.systemBars())
                             }
                         }
                         result.success(true)

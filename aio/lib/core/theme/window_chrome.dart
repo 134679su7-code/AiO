@@ -97,6 +97,17 @@ class WindowChrome {
     } catch (_) {}
   }
 
+  /// Toggles Android true immersive fullscreen (hides system status & nav bars with swipe-to-peek).
+  static Future<void> setImmersive(bool enabled) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await SystemChrome.setEnabledSystemUIMode(
+        enabled ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
+      );
+      await _androidChannel.invokeMethod<void>('setImmersive', enabled);
+    } catch (_) {}
+  }
+
   /// Returns `({int level, bool charging})` when a hardware battery is present
   /// (Android devices & Windows laptops), or `null` on desktop PCs without battery.
   static Future<({int level, bool charging})?> getBatteryInfo() async {
