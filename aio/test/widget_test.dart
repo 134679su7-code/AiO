@@ -24,6 +24,9 @@ void main() {
     expect(dev.syncMusic, true);
     expect(dev.desktopDropBehavior, 'ask');
     expect(dev.novelVolumeKeyTurn, true);
+    expect(dev.startupTab, 'last');
+    expect(dev.lastTabIndex, 0);
+    expect(dev.keepScreenAwakeInReader, true);
     expect(dev.syncEnabled, false);
     expect(dev.syncServerUrl, '');
     expect(dev.syncRelayUrl, '');

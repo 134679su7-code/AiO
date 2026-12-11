@@ -404,6 +404,15 @@ bool FlutterWindow::OnCreate() {
             ok = SetAutoStartEnabled(*enabled);
           }
           result->Success(flutter::EncodableValue(ok));
+        } else if (call.method_name() == "setKeepScreenOn") {
+          bool enable = false;
+          if (const auto* b = std::get_if<bool>(call.arguments())) {
+            enable = *b;
+          }
+          ::SetThreadExecutionState(
+              enable ? (ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)
+                     : ES_CONTINUOUS);
+          result->Success();
         } else if (call.method_name() == "getAppVersion") {
           flutter::EncodableMap info;
           std::string ver_name = std::to_string(FLUTTER_VERSION_MAJOR) + "." +
@@ -482,6 +491,7 @@ void FlutterWindow::OnTrayExitRequested() {
 }
 
 void FlutterWindow::OnDestroy() {
+  ::SetThreadExecutionState(ES_CONTINUOUS);
   if (net_notify_handle_) {
     ::CancelMibChangeNotify2(net_notify_handle_);
     net_notify_handle_ = nullptr;

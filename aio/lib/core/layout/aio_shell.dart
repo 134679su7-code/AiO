@@ -47,9 +47,34 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _tabIndex = _resolveInitialTab();
     WidgetsBinding.instance.addObserver(this);
     if (Platform.isWindows) {
       HardwareKeyboard.instance.addHandler(_handleDesktopMediaKeys);
+    }
+  }
+
+  int _resolveInitialTab() {
+    final d = widget.appState.device;
+    switch (d.startupTab) {
+      case 'novel':
+        return 0;
+      case 'comic':
+        return 1;
+      case 'music':
+        return 2;
+      default:
+        return d.lastTabIndex.clamp(0, 2);
+    }
+  }
+
+  void _selectTab(int i) {
+    if (_tabIndex == i) return;
+    setState(() => _tabIndex = i);
+    if (i >= 0 && i <= 2 && widget.appState.device.lastTabIndex != i) {
+      widget.appState.updateDevice(
+        widget.appState.device.copyWith(lastTabIndex: i),
+      );
     }
   }
 
@@ -283,8 +308,7 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
                           child: NavigationRail(
                             backgroundColor: Colors.transparent,
                             selectedIndex: _tabIndex,
-                            onDestinationSelected: (i) =>
-                                setState(() => _tabIndex = i),
+                            onDestinationSelected: _selectTab,
                             labelType: NavigationRailLabelType.all,
                             destinations: const [
                               NavigationRailDestination(
@@ -349,7 +373,7 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
               backgroundColor: scheme.surface,
               indicatorColor: scheme.primary.withValues(alpha: 0.14),
               selectedIndex: _tabIndex,
-              onDestinationSelected: (i) => setState(() => _tabIndex = i),
+              onDestinationSelected: _selectTab,
               destinations: const [
                 NavigationDestination(
                   icon: Icon(Icons.menu_book_outlined),

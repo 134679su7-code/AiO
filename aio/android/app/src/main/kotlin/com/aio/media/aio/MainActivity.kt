@@ -141,6 +141,17 @@ class MainActivity : AudioServiceActivity() {
                         }
                         result.success(true)
                     }
+                    "setKeepScreenOn" -> {
+                        val enable = (call.arguments as? Boolean) == true
+                        mainHandler.post {
+                            if (enable) {
+                                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            } else {
+                                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            }
+                        }
+                        result.success(true)
+                    }
                     else -> result.notImplemented()
                 }
             }

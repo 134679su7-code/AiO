@@ -52,7 +52,10 @@ class AppUpdateCard extends StatelessWidget {
             ),
           ),
           child: Padding(
-            padding: const EdgeInsets.all(14),
+            padding: EdgeInsets.symmetric(
+              horizontal: 14,
+              vertical: hasUpd || downloading ? 14 : 11,
+            ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [

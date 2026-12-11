@@ -72,6 +72,9 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
   void initState() {
     super.initState();
     _syncSystemUi(immersive: true);
+    if (widget.appState.device.keepScreenAwakeInReader) {
+      WindowChrome.setKeepScreenOn(true);
+    }
     _volumeIndex = widget.initialVolumeIndex.clamp(
       0,
       widget.series.volumes.length - 1,
@@ -94,6 +97,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
     if (_parentTheme != null) {
       WindowChrome.syncFromTheme(_parentTheme!);
     }
+    WindowChrome.setKeepScreenOn(false);
     _syncSystemUi(immersive: false);
     if (_localDirty) {
       _saveProgress();

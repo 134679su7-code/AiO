@@ -87,6 +87,16 @@ class WindowChrome {
     }
   }
 
+  static Future<void> setKeepScreenOn(bool enabled) async {
+    try {
+      if (Platform.isAndroid) {
+        await _androidChannel.invokeMethod<void>('setKeepScreenOn', enabled);
+      } else if (Platform.isWindows) {
+        await _channel.invokeMethod<void>('setKeepScreenOn', enabled);
+      }
+    } catch (_) {}
+  }
+
   static Future<Map<String, dynamic>?> getAppVersion() async {
     if (!Platform.isWindows) return null;
     try {

@@ -124,6 +124,11 @@ class DeviceSettings {
   // Android-only local settings (never synced)
   final bool wifiOnlyLargeSync;
   final bool novelVolumeKeyTurn;
+  // Local UX preferences (never synced):
+  // startupTab: 'last' | 'novel' | 'comic' | 'music'
+  final String startupTab;
+  final int lastTabIndex;
+  final bool keepScreenAwakeInReader;
   // Windows-only local settings (never synced): 'ask' | 'copy' | 'move'
   final String desktopDropBehavior;
   final bool minimizeToTrayOnClose;
@@ -148,6 +153,9 @@ class DeviceSettings {
     this.syncMusic = true,
     this.wifiOnlyLargeSync = true,
     this.novelVolumeKeyTurn = true,
+    this.startupTab = 'last',
+    this.lastTabIndex = 0,
+    this.keepScreenAwakeInReader = true,
     this.desktopDropBehavior = 'ask',
     this.minimizeToTrayOnClose = true,
     this.customFontFamily = '',
@@ -208,6 +216,9 @@ class DeviceSettings {
     bool? syncMusic,
     bool? wifiOnlyLargeSync,
     bool? novelVolumeKeyTurn,
+    String? startupTab,
+    int? lastTabIndex,
+    bool? keepScreenAwakeInReader,
     String? desktopDropBehavior,
     bool? minimizeToTrayOnClose,
     String? customFontFamily,
@@ -229,6 +240,10 @@ class DeviceSettings {
       syncMusic: syncMusic ?? this.syncMusic,
       wifiOnlyLargeSync: wifiOnlyLargeSync ?? this.wifiOnlyLargeSync,
       novelVolumeKeyTurn: novelVolumeKeyTurn ?? this.novelVolumeKeyTurn,
+      startupTab: startupTab ?? this.startupTab,
+      lastTabIndex: lastTabIndex ?? this.lastTabIndex,
+      keepScreenAwakeInReader:
+          keepScreenAwakeInReader ?? this.keepScreenAwakeInReader,
       desktopDropBehavior: desktopDropBehavior ?? this.desktopDropBehavior,
       minimizeToTrayOnClose:
           minimizeToTrayOnClose ?? this.minimizeToTrayOnClose,
@@ -254,6 +269,9 @@ class DeviceSettings {
         'syncMusic': syncMusic,
         'wifiOnlyLargeSync': wifiOnlyLargeSync,
         'novelVolumeKeyTurn': novelVolumeKeyTurn,
+        'startupTab': startupTab,
+        'lastTabIndex': lastTabIndex,
+        'keepScreenAwakeInReader': keepScreenAwakeInReader,
         'desktopDropBehavior': desktopDropBehavior,
         'minimizeToTrayOnClose': minimizeToTrayOnClose,
         'customFontFamily': customFontFamily,
@@ -303,6 +321,10 @@ class DeviceSettings {
       syncMusic: (json['syncMusic'] as bool?) ?? true,
       wifiOnlyLargeSync: (json['wifiOnlyLargeSync'] as bool?) ?? true,
       novelVolumeKeyTurn: (json['novelVolumeKeyTurn'] as bool?) ?? true,
+      startupTab: (json['startupTab'] as String?) ?? 'last',
+      lastTabIndex: ((json['lastTabIndex'] as num?)?.toInt() ?? 0).clamp(0, 2),
+      keepScreenAwakeInReader:
+          (json['keepScreenAwakeInReader'] as bool?) ?? true,
       desktopDropBehavior: (json['desktopDropBehavior'] as String?) ?? 'ask',
       minimizeToTrayOnClose: (json['minimizeToTrayOnClose'] as bool?) ?? true,
       customFontFamily: (json['customFontFamily'] as String?) ?? '',

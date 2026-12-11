@@ -62,6 +62,9 @@ class _NovelReaderPageState extends State<NovelReaderPage> {
   void initState() {
     super.initState();
     _syncSystemUi(immersive: true);
+    if (widget.appState.device.keepScreenAwakeInReader) {
+      WindowChrome.setKeepScreenOn(true);
+    }
     _setupAndroidVolumeKeys();
     _scroll.addListener(_onScroll);
     widget.appState.addListener(_onAppStateChanged);
@@ -105,6 +108,7 @@ class _NovelReaderPageState extends State<NovelReaderPage> {
     if (_parentTheme != null) {
       WindowChrome.syncFromTheme(_parentTheme!);
     }
+    WindowChrome.setKeepScreenOn(false);
     _syncSystemUi(immersive: false);
     _saveDebounce?.cancel();
     if (_localDirty) {
