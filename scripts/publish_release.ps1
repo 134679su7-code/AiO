@@ -192,8 +192,8 @@ for path, name, ctype in candidates:
     with open(path, 'rb') as f:
         data = f.read()
     res = api_req('POST', f'{upload_base}?name={urllib.parse.quote(name)}', body=data, content_type=ctype)
-    print(f'Uploaded {name}: {res["size"]} bytes ({res["state"]})')
-print('Published:', release['html_url'])
+    print(f'Uploaded {name}: {res["size"]} bytes ({res["state"]})', flush=True)
+print('Published:', release['html_url'], flush=True)
 '@
     $pyScript | & python - $repoRoot $repoSlug $tagName $manifestPath $apkPath $winZipPath
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

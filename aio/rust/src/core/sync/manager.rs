@@ -216,6 +216,7 @@ struct ActiveSession {
     device_name_lock: Arc<Mutex<String>>,
     manifest_lock: Arc<Mutex<LocalManifestFile>>,
     endpoint: Endpoint,
+    conn_pool: p2p::PeerConnPool,
     allow_rejoin_once: AtomicBool,
 }
 
@@ -558,6 +559,7 @@ pub fn stop_sync() -> Result<bool> {
         let _ = session.shutdown_tx.send(true);
         session.trigger_notify.notify_waiters();
         runtime().spawn(async move {
+            p2p::clear_conn_pool(&session.conn_pool).await;
             session.endpoint.close().await;
             drop(session);
         });
@@ -606,6 +608,7 @@ pub fn notify_network_changed() -> bool {
         session.reset_http_client();
         let sess_bg = session.clone();
         runtime().spawn(async move {
+            p2p::clear_conn_pool(&sess_bg.conn_pool).await;
             sess_bg.endpoint.network_change().await;
             let _ = tokio::time::timeout(Duration::from_secs(3), sess_bg.endpoint.online()).await;
             sess_bg.reconnect_notify.notify_one();
@@ -732,6 +735,7 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
             device_name_lock,
             manifest_lock,
             endpoint: endpoint.clone(),
+            conn_pool: p2p::new_conn_pool(),
             allow_rejoin_once: AtomicBool::new(config_for_rt.force_rejoin),
         });
 
@@ -766,6 +770,28 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
         tokio::spawn(async move {
             run_sync_loop(sync_session, trusted_peers, peer_names, &mut sync_shutdown).await;
             accept_handle.abort();
+        });
+
+        // Watch iroh EndpointAddr changes (e.g. right when QAD discovers public NAT IP:port)
+        // and immediately publish updated addresses to the coordinator so peers can hole-punch!
+        let addr_session = session.clone();
+        let mut addr_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            use iroh::Watcher as _;
+            let mut watcher = addr_session.endpoint.watch_addr();
+            loop {
+                tokio::select! {
+                    _ = addr_shutdown.changed() => { break; }
+                    res = watcher.updated() => {
+                        match res {
+                            Ok(_) => {
+                                let _ = register_self_on_server(&addr_session).await;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
         });
 
         // Trigger first immediate sync pass
@@ -1366,6 +1392,17 @@ async fn perform_sync_cycle(
             .then_with(|| a.device_id.cmp(&b.device_id))
     });
 
+    // Quietly pre-warm pooled P2P connections to online peers so UDP hole-punching
+    // finishes in the background before actual file transfers start.
+    for addr_json in online_peer_addrs.values() {
+        let ep = session.endpoint.clone();
+        let pool = session.conn_pool.clone();
+        let addr_clone = addr_json.clone();
+        tokio::spawn(async move {
+            p2p::prewarm_peer(ep, pool, addr_clone).await;
+        });
+    }
+
     // 4. Decrypt remote GlobalState if newer than local, then ACK so coordinator purges once all devices sync
     if let Some(gs) = &snapshot.global_state {
         let current_known_rev = get_status().remote_state_revision;
@@ -1715,6 +1752,7 @@ async fn perform_sync_cycle(
 
             match p2p::pull_item_from_peer(
                 &session.endpoint,
+                &session.conn_pool,
                 peer_addr_json,
                 &lib_root,
                 &meta.rel_path,
@@ -2365,8 +2403,10 @@ mod tests {
             );
 
             let addr_a_json = serde_json::to_string(&ep_a.addr()).unwrap();
-            p2p::pull_item_from_peer(
+            let pool = p2p::new_conn_pool();
+            let route = p2p::pull_item_from_peer(
                 &ep_b,
+                &pool,
                 &addr_a_json,
                 &dir_b,
                 "Novels/test_book.txt",
@@ -2377,6 +2417,10 @@ mod tests {
             )
             .await
             .unwrap();
+            eprintln!("LIVE_P2P_TEST_ROUTE={}", route);
+            eprintln!("LIVE_P2P_EP_A_ADDR={}", serde_json::to_string(&ep_a.addr()).unwrap());
+            eprintln!("LIVE_P2P_EP_B_ADDR={}", serde_json::to_string(&ep_b.addr()).unwrap());
+            p2p::clear_conn_pool(&pool).await;
 
             accept_handle.abort();
             ep_a.close().await;

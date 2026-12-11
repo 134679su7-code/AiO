@@ -1,8 +1,11 @@
 use crate::core::util::is_inside_root;
 use anyhow::{anyhow, Result};
-use iroh::{endpoint::presets, Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey};
+use iroh::{
+    endpoint::presets, tls::CaTlsConfig, Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode,
+    RelayUrl, SecretKey,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -11,12 +14,28 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock};
 use walkdir::WalkDir;
 
 pub const AIO_SYNC_ALPN: &[u8] = b"aio/sync/1";
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(12);
+const DIRECT_UPGRADE_WAIT_MS: u64 = 750;
 static NEXT_UPLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Long-lived per-peer QUIC connection pool so hole-punched P2P Direct paths
+/// persist across transfers instead of resetting back to Relay on every file.
+pub type PeerConnPool = Arc<AsyncMutex<HashMap<EndpointId, iroh::endpoint::Connection>>>;
+
+pub fn new_conn_pool() -> PeerConnPool {
+    Arc::new(AsyncMutex::new(HashMap::new()))
+}
+
+pub async fn clear_conn_pool(pool: &PeerConnPool) {
+    let mut guard = pool.lock().await;
+    for (_, conn) in guard.drain() {
+        conn.close(0u32.into(), b"net_change");
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum UploadEvent {
@@ -95,22 +114,144 @@ pub fn load_or_create_secret_key(hex_opt: Option<&str>) -> (SecretKey, String) {
     (sk, hex)
 }
 
+/// Accepts self-signed IP certificates ONLY for QAD (QUIC Address Discovery on UDP 7842)
+/// on user-configured plain-HTTP self-hosted relays. Actual peer-to-peer sync connections
+/// are independently authenticated by iroh's mutual Ed25519 QUIC keys + XChaCha20-Poly1305.
+#[derive(Debug)]
+struct QadSelfSignedVerifier {
+    crypto_provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for QadSelfSignedVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.crypto_provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 pub async fn bind_iroh_endpoint(secret_key: SecretKey, relay_url_str: &str) -> Result<Endpoint> {
     let relay_url = RelayUrl::from_str(relay_url_str)
         .map_err(|e| anyhow!("中继地址无效 ({}): {}", relay_url_str, e))?;
     let relay_map = RelayMap::from(relay_url);
 
-    let endpoint = Endpoint::builder(presets::Minimal)
+    let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(secret_key)
         .alpns(vec![AIO_SYNC_ALPN.to_vec()])
-        .relay_mode(RelayMode::Custom(relay_map))
+        .relay_mode(RelayMode::Custom(relay_map));
+
+    if relay_url_str.trim().to_ascii_lowercase().starts_with("http://") {
+        builder = builder.ca_tls_config(CaTlsConfig::custom_server_cert_verifier(Arc::new(
+            |crypto_provider| Ok(Arc::new(QadSelfSignedVerifier { crypto_provider })),
+        )));
+    }
+
+    let endpoint = builder
         .bind()
         .await
         .map_err(|e| anyhow!("绑定 iroh P2P 端点失败: {}", e))?;
 
-    // Give relay handshake up to 4s to register addresses, without blocking forever if offline
+    // Give relay handshake + QAD NAT discovery up to 4s to register public & direct addresses
     let _ = tokio::time::timeout(std::time::Duration::from_secs(4), endpoint.online()).await;
     Ok(endpoint)
+}
+
+async fn wait_for_direct_upgrade(conn: &iroh::endpoint::Connection, max_wait: Duration) {
+    if detect_route_kind(conn) == "direct" {
+        return;
+    }
+    let deadline = Instant::now() + max_wait;
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        if conn.close_reason().is_some() || detect_route_kind(conn) == "direct" {
+            return;
+        }
+    }
+}
+
+async fn get_or_connect_peer(
+    endpoint: &Endpoint,
+    pool: &PeerConnPool,
+    peer_addr: EndpointAddr,
+    wait_direct: bool,
+) -> Result<iroh::endpoint::Connection> {
+    let peer_id = peer_addr.id;
+    {
+        let mut guard = pool.lock().await;
+        if let Some(existing) = guard.get(&peer_id) {
+            if existing.close_reason().is_none() {
+                return Ok(existing.clone());
+            }
+            guard.remove(&peer_id);
+        }
+    }
+
+    let conn = tokio::time::timeout(
+        Duration::from_secs(14),
+        endpoint.connect(peer_addr, AIO_SYNC_ALPN),
+    )
+    .await
+    .map_err(|_| anyhow!("连接对端超时"))?
+    .map_err(|e| anyhow!("P2P/中继连接失败: {}", e))?;
+
+    if wait_direct {
+        wait_for_direct_upgrade(&conn, Duration::from_millis(DIRECT_UPGRADE_WAIT_MS)).await;
+    }
+
+    {
+        let mut guard = pool.lock().await;
+        guard.insert(peer_id, conn.clone());
+    }
+    Ok(conn)
+}
+
+/// Quietly establishes and holds a QUIC connection to an online peer in the background
+/// so UDP hole-punching upgrades to Direct P2P before actual file transfers start.
+pub async fn prewarm_peer(endpoint: Endpoint, pool: PeerConnPool, peer_addr_json: String) {
+    let Ok(peer_addr) = serde_json::from_str::<EndpointAddr>(&peer_addr_json) else {
+        return;
+    };
+    let peer_id = peer_addr.id;
+    {
+        let guard = pool.lock().await;
+        if let Some(existing) = guard.get(&peer_id) {
+            if existing.close_reason().is_none() {
+                return;
+            }
+        }
+    }
+    if let Ok(conn) = get_or_connect_peer(&endpoint, &pool, peer_addr, false).await {
+        wait_for_direct_upgrade(&conn, Duration::from_secs(3)).await;
+    }
 }
 
 /// Cleans up abandoned `.aio_tmp` partial transfer files older than 48 hours.
@@ -447,6 +588,7 @@ async fn atomic_place_file(src: &Path, dest: &Path) -> Result<()> {
 
 pub async fn pull_item_from_peer<F>(
     endpoint: &Endpoint,
+    conn_pool: &PeerConnPool,
     peer_addr_json: &str,
     library_root: &Path,
     rel_path: &str,
@@ -460,6 +602,7 @@ where
 {
     let peer_addr: EndpointAddr = serde_json::from_str(peer_addr_json)
         .map_err(|e| anyhow!("解析对端 iroh 地址失败: {}", e))?;
+    let peer_id = peer_addr.id;
 
     let tmp_root = library_root.join(".aio_tmp");
     fs::create_dir_all(&tmp_root).await?;
@@ -476,17 +619,21 @@ where
         0
     };
 
-    let conn = tokio::time::timeout(
-        Duration::from_secs(14),
-        endpoint.connect(peer_addr, AIO_SYNC_ALPN),
-    )
-    .await
-    .map_err(|_| anyhow!("连接对端超时"))?
-    .map_err(|e| anyhow!("P2P/中继连接失败: {}", e))?;
-
-    let (mut send, mut recv) = tokio::time::timeout(STREAM_IDLE_TIMEOUT, conn.open_bi())
-        .await
-        .map_err(|_| anyhow!("建立传输通道超时"))??;
+    // Reuse pooled live P2P connection, automatically recovering once if stale
+    let mut conn = get_or_connect_peer(endpoint, conn_pool, peer_addr.clone(), true).await?;
+    let (mut send, mut recv) = match tokio::time::timeout(STREAM_IDLE_TIMEOUT, conn.open_bi()).await {
+        Ok(Ok(pair)) => pair,
+        _ => {
+            {
+                let mut guard = conn_pool.lock().await;
+                guard.remove(&peer_id);
+            }
+            conn = get_or_connect_peer(endpoint, conn_pool, peer_addr, true).await?;
+            tokio::time::timeout(STREAM_IDLE_TIMEOUT, conn.open_bi())
+                .await
+                .map_err(|_| anyhow!("建立传输通道超时"))??
+        }
+    };
 
     tokio::time::timeout(
         STREAM_IDLE_TIMEOUT,
@@ -728,6 +875,7 @@ where
     route_kind = detect_route_kind(&conn);
     on_progress(total_bytes, total_bytes, final_bps, &route_kind);
 
-    conn.close(0u32.into(), b"done");
+    // Keep the live QUIC connection pooled so the hole-punched P2P Direct path
+    // stays warm across subsequent files and sync cycles!
     Ok(route_kind)
 }

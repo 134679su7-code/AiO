@@ -1,4 +1,11 @@
 enable_relay = true
 http_bind_addr = "0.0.0.0:18444"
+enable_quic_addr_discovery = true
 enable_metrics = false
 access = "everyone"
+
+[tls]
+cert_mode = "Manual"
+manual_cert_path = "/etc/iroh-relay/qad.crt"
+manual_key_path = "/etc/iroh-relay/qad.key"
+quic_bind_addr = "0.0.0.0:7842"

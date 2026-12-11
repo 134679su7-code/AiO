@@ -21,6 +21,7 @@ services:
     restart: unless-stopped
     ports:
       - "18444:18444"
+      - "7842:7842/udp"
     volumes:
-      - ./relay/config.toml:/etc/iroh-relay/config.toml:ro
+      - ./relay:/etc/iroh-relay:ro
     command: ["--config-path", "/etc/iroh-relay/config.toml", "--dev"]
