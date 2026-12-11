@@ -276,4 +276,32 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('已复制配对码'), findsNothing);
   });
+
+  test('SyncRingDialGeometry keeps edge-to-edge clear gap identical for dots and arc ends', () {
+    for (final dialSize in [36.0, 42.0]) {
+      final stroke = dialSize >= 40 ? 2.4 : 2.15;
+      final radius = (dialSize / 2) - stroke - 0.8;
+      for (var count = 1; count <= 5; count++) {
+        final g = SyncRingDialGeometry.compute(
+          dotCount: count,
+          radius: radius,
+          dialSize: dialSize,
+          strokeWidth: stroke,
+        );
+        final dotToDotClear = g.dotStepDeg - 2 * g.dotHalfDeg;
+        final leftDotToArcCenter = (g.firstDotDeg + 360.0) - g.arcStartDeg;
+        final leftDotToArcClear = leftDotToArcCenter - g.dotHalfDeg - g.capHalfDeg;
+        final lastDotDeg = g.firstDotDeg + (count - 1) * g.dotStepDeg;
+        final arcEndDeg = g.arcStartDeg - g.arcSweepMagnitudeDeg;
+        final rightDotToArcCenter = arcEndDeg - lastDotDeg;
+        final rightDotToArcClear = rightDotToArcCenter - g.dotHalfDeg - g.capHalfDeg;
+        final splitArcClear = g.arcSplitGapDeg - 2 * g.capHalfDeg;
+
+        expect(dotToDotClear, closeTo(g.clearGapDeg, 1e-6));
+        expect(leftDotToArcClear, closeTo(g.clearGapDeg, 1e-6));
+        expect(rightDotToArcClear, closeTo(g.clearGapDeg, 1e-6));
+        expect(splitArcClear, closeTo(g.clearGapDeg, 1e-6));
+      }
+    }
+  });
 }

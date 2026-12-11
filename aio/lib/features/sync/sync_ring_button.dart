@@ -307,6 +307,86 @@ class _SyncRingButtonState extends State<SyncRingButton>
   }
 }
 
+class SyncRingDialGeometry {
+  final double dotStepDeg;
+  final double firstDotDeg;
+  final double arcStartDeg;
+  final double arcSweepMagnitudeDeg;
+  final double arcSplitGapDeg;
+  final double dotRadius;
+  final double clearGapDeg;
+  final double dotHalfDeg;
+  final double capHalfDeg;
+
+  const SyncRingDialGeometry({
+    required this.dotStepDeg,
+    required this.firstDotDeg,
+    required this.arcStartDeg,
+    required this.arcSweepMagnitudeDeg,
+    required this.arcSplitGapDeg,
+    required this.dotRadius,
+    required this.clearGapDeg,
+    required this.dotHalfDeg,
+    required this.capHalfDeg,
+  });
+
+  /// Computes top-dot and bottom-arc angles so that the visual edge-to-edge
+  /// clear gap is identical between dot↔dot, dot↔arc, and upload↔download arcs.
+  static SyncRingDialGeometry compute({
+    required int dotCount,
+    required double radius,
+    required double dialSize,
+    required double strokeWidth,
+  }) {
+    const radToDeg = 180.0 / math.pi;
+    // Matches the crisp clear spacing of the top device dots (~13.75° edge-to-edge).
+    const clearGapDeg = 0.24 * radToDeg;
+    final dotRadius = dialSize >= 40 ? 2.0 : 1.8;
+    final capRadius = strokeWidth / 2.0;
+
+    final safeR = math.max(radius, 4.0);
+    final dotHalfDeg = (dotRadius / safeR) * radToDeg;
+    final capHalfDeg = (capRadius / safeR) * radToDeg;
+
+    final dotStepDeg = clearGapDeg + 2.0 * dotHalfDeg;
+    final dotToArcDeg = clearGapDeg + dotHalfDeg + capHalfDeg;
+    final arcSplitGapDeg = clearGapDeg + 2.0 * capHalfDeg;
+
+    if (dotCount <= 0) {
+      return SyncRingDialGeometry(
+        dotStepDeg: dotStepDeg,
+        firstDotDeg: -90.0,
+        arcStartDeg: 270.0,
+        arcSweepMagnitudeDeg: 360.0,
+        arcSplitGapDeg: arcSplitGapDeg,
+        dotRadius: dotRadius,
+        clearGapDeg: clearGapDeg,
+        dotHalfDeg: dotHalfDeg,
+        capHalfDeg: capHalfDeg,
+      );
+    }
+
+    final dotsSpanDeg = (dotCount - 1) * dotStepDeg;
+    final firstDotDeg = -90.0 - dotsSpanDeg / 2.0;
+    final topOpeningDeg = dotsSpanDeg + 2.0 * dotToArcDeg;
+    final arcSweepMagnitudeDeg = (360.0 - topOpeningDeg).clamp(120.0, 340.0);
+    // Counter-clockwise left endpoint of bottom arc, expressed in positive [0, 360) deg.
+    final arcStartDeg = (firstDotDeg - dotToArcDeg) + 360.0;
+
+    return SyncRingDialGeometry(
+      dotStepDeg: dotStepDeg,
+      firstDotDeg: firstDotDeg,
+      arcStartDeg: arcStartDeg,
+      arcSweepMagnitudeDeg: arcSweepMagnitudeDeg,
+      arcSplitGapDeg: arcSplitGapDeg,
+      dotRadius: dotRadius,
+      clearGapDeg: clearGapDeg,
+      dotHalfDeg: dotHalfDeg,
+      capHalfDeg: capHalfDeg,
+    );
+  }
+}
+
 class _SyncRingPainter extends CustomPainter {
   final bool isDark;
   final Color surfaceColor;
@@ -389,12 +469,19 @@ class _SyncRingPainter extends CustomPainter {
       return;
     }
 
+    final geom = SyncRingDialGeometry.compute(
+      dotCount: deviceDots.length,
+      radius: radius,
+      dialSize: size.shortestSide,
+      strokeWidth: ringStroke,
+    );
+
     // 1. TOP ZONE: Device online/offline dotted arc (left-to-right by registration order, max 5)
-    _drawTopDeviceDots(canvas, center, radius, size.shortestSide);
+    _drawTopDeviceDots(canvas, center, radius, geom);
 
     // 2. BOTTOM ZONE: Dual-segment proportional transfer progress arc
-    // Sweeps left-to-right across the bottom: 200° -> 180° -> 90° (6:00) -> 0° -> -20° (total -220°)
-    _drawBottomProgressArc(canvas, center, radius, ringStroke);
+    // Dynamically reaches up to meet the outermost dots with the exact same visual clear gap.
+    _drawBottomProgressArc(canvas, center, radius, ringStroke, geom);
 
     // 3. CENTER ZONE: Animated transfer arrows OR live status dot
     if (isUploading || isDownloading) {
@@ -425,31 +512,15 @@ class _SyncRingPainter extends CustomPainter {
     Canvas canvas,
     Offset center,
     double radius,
-    double dialSize,
+    SyncRingDialGeometry geom,
   ) {
     final count = deviceDots.length;
     if (count == 0) return;
 
-    final double spanDeg;
-    switch (count) {
-      case 1:
-        spanDeg = 0;
-      case 2:
-        spanDeg = 32;
-      case 3:
-        spanDeg = 56;
-      case 4:
-        spanDeg = 76;
-      default:
-        spanDeg = 92;
-    }
-
-    final dotRadius = dialSize >= 40 ? 2.0 : 1.8;
-    final startDeg = -90.0 - spanDeg / 2.0;
-    final stepDeg = count > 1 ? spanDeg / (count - 1) : 0.0;
+    final dotRadius = geom.dotRadius;
 
     for (var i = 0; i < count; i++) {
-      final angle = _deg(startDeg + i * stepDeg);
+      final angle = _deg(geom.firstDotDeg + i * geom.dotStepDeg);
       final pos = Offset(
         center.dx + radius * math.cos(angle),
         center.dy + radius * math.sin(angle),
@@ -475,9 +546,11 @@ class _SyncRingPainter extends CustomPainter {
     Offset center,
     double radius,
     double strokeWidth,
+    SyncRingDialGeometry geom,
   ) {
-    const startDeg = 200.0;
-    const totalSweepDeg = -220.0;
+    final startDeg = geom.arcStartDeg;
+    final sweepMag = geom.arcSweepMagnitudeDeg;
+    final totalSweepDeg = -sweepMag;
     final rect = Rect.fromCircle(center: center, radius: radius);
 
     final trackPaint = Paint()
@@ -498,8 +571,8 @@ class _SyncRingPainter extends CustomPainter {
       if (isReconnecting) {
         // Ping-pong smooth scanner arc across the bottom trough
         final wave = 0.5 - 0.5 * math.cos(flowPhase * math.pi * 2);
-        const segDeg = 46.0;
-        final travelDeg = 220.0 - segDeg;
+        final segDeg = math.min(46.0, sweepMag * 0.35);
+        final travelDeg = sweepMag - segDeg;
         final segStart = startDeg - travelDeg * wave;
         canvas.drawArc(
           rect,
@@ -528,7 +601,7 @@ class _SyncRingPainter extends CustomPainter {
       return;
     }
 
-    // Active single-direction transfer: one full continuous 220° arc
+    // Active single-direction transfer: one continuous bottom arc
     if (isUploading != isDownloading) {
       canvas.drawArc(
         rect,
@@ -554,10 +627,10 @@ class _SyncRingPainter extends CustomPainter {
       return;
     }
 
-    // Active bidirectional transfer: two proportional segments separated by a 12° gap
+    // Active bidirectional transfer: two proportional segments separated by the same visual clear gap
     // Left = Upload (↑), Right = Download (↓)
-    const gapDeg = 12.0;
-    const usableDeg = 220.0 - gapDeg;
+    final gapDeg = geom.arcSplitGapDeg;
+    final usableDeg = math.max(20.0, sweepMag - gapDeg);
     final upSpanDeg = usableDeg * uploadShare;
     final dnSpanDeg = usableDeg * (1.0 - uploadShare);
 
