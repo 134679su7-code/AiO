@@ -20,6 +20,7 @@ import android.view.WindowManager
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -168,6 +169,44 @@ class MainActivity : AudioServiceActivity() {
                             }
                         }
                         result.success(true)
+                    }
+                    "getStableSystemBarInsets" -> {
+                        try {
+                            val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                            val rootInsets = ViewCompat.getRootWindowInsets(window.decorView)
+                            var topPx = 0
+                            var bottomPx = 0
+                            var leftPx = 0
+                            var rightPx = 0
+                            if (rootInsets != null) {
+                                val stableBars = rootInsets.getInsetsIgnoringVisibility(
+                                    WindowInsetsCompat.Type.systemBars()
+                                )
+                                val cutout = rootInsets.getInsetsIgnoringVisibility(
+                                    WindowInsetsCompat.Type.displayCutout()
+                                )
+                                topPx = maxOf(stableBars.top, cutout.top)
+                                bottomPx = maxOf(stableBars.bottom, cutout.bottom)
+                                leftPx = maxOf(stableBars.left, cutout.left)
+                                rightPx = maxOf(stableBars.right, cutout.right)
+                            }
+                            if (topPx <= 0) {
+                                val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
+                                if (resId > 0) {
+                                    topPx = resources.getDimensionPixelSize(resId)
+                                }
+                            }
+                            result.success(
+                                mapOf(
+                                    "top" to (topPx / density).toDouble(),
+                                    "bottom" to (bottomPx / density).toDouble(),
+                                    "left" to (leftPx / density).toDouble(),
+                                    "right" to (rightPx / density).toDouble()
+                                )
+                            )
+                        } catch (_: Exception) {
+                            result.success(null)
+                        }
                     }
                     "getBatteryInfo" -> {
                         try {

@@ -161,6 +161,26 @@ class _NovelReaderPageState extends State<NovelReaderPage>
   bool _prependingPrev = false;
   double _activeChapterProgress = 0.0;
   bool _positionReady = true;
+  // Freezes reader MediaQuery padding during immersive exit slide-out so neither the
+  // exiting reader nor the revealed home page shifts when Android restores system bars at t=0ms.
+  EdgeInsets? _frozenMediaPadding;
+  EdgeInsets? _frozenMediaViewPadding;
+
+  void _beginExitImmersive() {
+    if (_frozenMediaPadding == null && mounted) {
+      final mq = MediaQuery.of(context);
+      _frozenMediaPadding = mq.padding;
+      _frozenMediaViewPadding = mq.viewPadding;
+    }
+    WindowChrome.setImmersive(false);
+  }
+
+  void _exitReader() {
+    _beginExitImmersive();
+    if (mounted) {
+      Navigator.of(context).pop();
+    }
+  }
 
   @override
   void initState() {
@@ -1741,7 +1761,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
       _showHud = false;
       _panel = _FloatingPanel.main;
     });
-    WindowChrome.setImmersive(false);
+    _beginExitImmersive();
     final res = await Navigator.of(context).push<NovelJumpResult>(
       MaterialPageRoute(
         builder: (_) => NovelDetailPage(
@@ -1753,6 +1773,8 @@ class _NovelReaderPageState extends State<NovelReaderPage>
       ),
     );
     if (!mounted) return;
+    _frozenMediaPadding = null;
+    _frozenMediaViewPadding = null;
     WindowChrome.setImmersive(true);
     if (res != null) {
       if (res.highlightText != null && res.highlightText!.isNotEmpty) {
@@ -2824,7 +2846,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
               child: Row(
                 children: [
                   TextButton.icon(
-                    onPressed: () => Navigator.of(context).pop(),
+                    onPressed: _exitReader,
                     style: TextButton.styleFrom(
                       foregroundColor: pal.text,
                       padding: const EdgeInsets.symmetric(horizontal: 10),
@@ -3918,7 +3940,15 @@ class _NovelReaderPageState extends State<NovelReaderPage>
                 ? (devB < 0.22 ? ((0.22 - devB) * 1.4).clamp(0.0, 0.36) : 0.0)
                 : ((1.0 - devB) * 0.65).clamp(0.0, 0.62));
 
-        return AnnotatedRegion<SystemUiOverlayStyle>(
+        final mq = MediaQuery.of(context);
+        final readerScaffold = PopScope(
+          canPop: true,
+          onPopInvokedWithResult: (didPop, _) {
+            if (didPop) {
+              _beginExitImmersive();
+            }
+          },
+          child: AnnotatedRegion<SystemUiOverlayStyle>(
           value: WindowChrome.androidOverlayStyle(isDark: pal.isDark),
           child: KeyboardListener(
             focusNode: _focusNode,
@@ -3945,7 +3975,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
                 } else if (_inSearchPreview) {
                   _returnToOriginFromPreview();
                 } else {
-                  Navigator.of(context).pop();
+                  _exitReader();
                 }
               }
             },
@@ -4089,7 +4119,19 @@ class _NovelReaderPageState extends State<NovelReaderPage>
               ),
             ),
           ),
+          ),
         );
+
+        if (_frozenMediaPadding != null) {
+          return MediaQuery(
+            data: mq.copyWith(
+              padding: _frozenMediaPadding!,
+              viewPadding: _frozenMediaViewPadding ?? mq.viewPadding,
+            ),
+            child: readerScaffold,
+          );
+        }
+        return readerScaffold;
       },
     );
   }

@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/widgets/async_cover.dart';
+import 'package:aio/core/widgets/stable_safe_area.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/novel/novel_reader_page.dart';
 import 'package:aio/features/novel/novel_session_cache.dart';
@@ -386,8 +387,9 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
         final charsLabel =
             toc != null ? _fmtChars(toc.totalChars.toInt()) : '';
 
-        return Scaffold(
-          appBar: AppBar(
+        return StableSystemInsetsScope(
+          child: Scaffold(
+            appBar: AppBar(
             backgroundColor: Colors.transparent,
             elevation: 0,
             scrolledUnderElevation: 0,
@@ -854,6 +856,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                   ),
                 ),
               ),
+            ),
             ),
           ),
         );

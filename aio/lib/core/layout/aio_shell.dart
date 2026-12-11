@@ -8,6 +8,7 @@ import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/aio_brand_icon.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/desktop_drop_overlay.dart';
+import 'package:aio/core/widgets/stable_safe_area.dart';
 import 'package:aio/features/comic/comic_tab.dart';
 import 'package:aio/features/music/mini_player_bar.dart';
 import 'package:aio/features/music/music_controller.dart';
@@ -288,9 +289,10 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
         );
 
         if (isWide) {
-          final wideScaffold = DesktopDropHost(
-            appState: widget.appState,
-            child: Scaffold(
+          final wideScaffold = StableSystemInsetsScope(
+            child: DesktopDropHost(
+              appState: widget.appState,
+              child: Scaffold(
               body: SafeArea(
                 child: Row(
                 children: [
@@ -360,6 +362,7 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
               ),
             ),
           ),
+          ),
           );
           if (Platform.isAndroid) {
             return AnnotatedRegion<SystemUiOverlayStyle>(
@@ -378,9 +381,10 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
           return wideScaffold;
         }
 
-        final mobileScaffold = DesktopDropHost(
-          appState: widget.appState,
-          child: Scaffold(
+        final mobileScaffold = StableSystemInsetsScope(
+          child: DesktopDropHost(
+            appState: widget.appState,
+            child: Scaffold(
             body: SafeArea(child: content),
             bottomNavigationBar: NavigationBar(
               height: 66,
@@ -412,6 +416,7 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
               ],
             ),
           ),
+        ),
         );
 
         if (Platform.isAndroid) {

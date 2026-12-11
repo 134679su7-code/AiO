@@ -8,6 +8,7 @@ import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/async_cover.dart';
+import 'package:aio/core/widgets/stable_safe_area.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/src/rust/api/models.dart';
 
@@ -943,8 +944,9 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
           });
         }
 
-        return Scaffold(
-          appBar: AppBar(
+        return StableSystemInsetsScope(
+          child: Scaffold(
+            appBar: AppBar(
             leading: IconButton(
               icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 28),
               onPressed: () => Navigator.pop(context),
@@ -992,6 +994,7 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
                   _buildPhonePortraitLayout(context, track, size),
               },
             ),
+          ),
           ),
         );
       },

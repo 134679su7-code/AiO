@@ -189,9 +189,32 @@ for path, name, ctype in candidates:
             headers=headers, method='DELETE'
         )
         urllib.request.urlopen(req, timeout=60).read()
-    with open(path, 'rb') as f:
-        data = f.read()
-    res = api_req('POST', f'{upload_base}?name={urllib.parse.quote(name)}', body=data, content_type=ctype)
+    upload_url = f'{upload_base}?name={urllib.parse.quote(name)}'
+    curl_ok = False
+    try:
+        r = subprocess.run(
+            [
+                'curl.exe', '-fSL', '--retry', '3', '--retry-delay', '3',
+                '-X', 'POST',
+                '-H', f'Authorization: Bearer {token}',
+                '-H', 'Accept: application/vnd.github+json',
+                '-H', f'Content-Type: {ctype}',
+                '--data-binary', f'@{path}',
+                upload_url,
+            ],
+            capture_output=True, text=True, timeout=360
+        )
+        if r.returncode == 0:
+            res = json.loads(r.stdout)
+            curl_ok = True
+        else:
+            print(f'curl upload failed ({r.returncode}), falling back to urllib: {r.stderr.strip()}', flush=True)
+    except Exception as ex:
+        print(f'curl unavailable ({ex}), falling back to urllib', flush=True)
+    if not curl_ok:
+        with open(path, 'rb') as f:
+            data = f.read()
+        res = api_req('POST', upload_url, body=data, content_type=ctype)
     print(f'Uploaded {name}: {res["size"]} bytes ({res["state"]})', flush=True)
 print('Published:', release['html_url'], flush=True)
 '@

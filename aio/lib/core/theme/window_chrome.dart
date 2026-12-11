@@ -11,7 +11,10 @@ class WindowChrome {
   static const _androidChannel = MethodChannel('com.aio.media.aio/device_network');
   static String? _lastSignature;
   static bool? _lastMinimizeToTray;
+  static bool _immersive = false;
   static bool _initialized = false;
+
+  static bool get isImmersive => _immersive;
   static Future<void> Function()? _onTrayExit;
   static VoidCallback? _onNetworkChanged;
 
@@ -100,12 +103,35 @@ class WindowChrome {
   /// Toggles Android true immersive fullscreen (hides system status & nav bars with swipe-to-peek).
   static Future<void> setImmersive(bool enabled) async {
     if (!Platform.isAndroid) return;
+    if (_immersive == enabled) return;
+    _immersive = enabled;
     try {
       await SystemChrome.setEnabledSystemUIMode(
         enabled ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
       );
       await _androidChannel.invokeMethod<void>('setImmersive', enabled);
     } catch (_) {}
+  }
+
+  /// Queries Android's stable physical system bar insets (`getInsetsIgnoringVisibility`)
+  /// in logical dp so non-immersive routes keep their exact top/bottom reservations even
+  /// while an immersive reader is active on top.
+  static Future<EdgeInsets?> getStableSystemBarInsets() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final raw = await _androidChannel.invokeMapMethod<String, dynamic>(
+        'getStableSystemBarInsets',
+      );
+      if (raw == null) return null;
+      return EdgeInsets.fromLTRB(
+        (raw['left'] as num?)?.toDouble() ?? 0.0,
+        (raw['top'] as num?)?.toDouble() ?? 0.0,
+        (raw['right'] as num?)?.toDouble() ?? 0.0,
+        (raw['bottom'] as num?)?.toDouble() ?? 0.0,
+      );
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Returns `({int level, bool charging})` when a hardware battery is present

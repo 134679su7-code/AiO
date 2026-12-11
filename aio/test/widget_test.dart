@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
+import 'package:aio/core/widgets/stable_safe_area.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/sync/sync_ring_button.dart';
 import 'package:aio/src/rust/api/sync.dart';
@@ -369,5 +370,75 @@ void main() {
     }
     await tester.pumpAndSettle();
     expect(effectiveOpacity('PAGE_A'), closeTo(1.0, 1e-6));
+  });
+
+  testWidgets('StableSystemInsetsScope preserves top/bottom bar reservation during immersive mode',
+      (tester) async {
+    StableSystemInsetsCache.instance.resetForTest();
+    EdgeInsets? observedPadding;
+    EdgeInsets? observedViewPadding;
+
+    Widget buildHarness({
+      required EdgeInsets padding,
+      required EdgeInsets viewPadding,
+      EdgeInsets viewInsets = EdgeInsets.zero,
+      required bool immersive,
+    }) {
+      return MediaQuery(
+        data: MediaQueryData(
+          size: const Size(400, 860),
+          padding: padding,
+          viewPadding: viewPadding,
+          viewInsets: viewInsets,
+        ),
+        child: StableSystemInsetsScope(
+          forceEnableForTest: true,
+          isImmersiveOverrideForTest: immersive,
+          child: Builder(
+            builder: (ctx) {
+              final mq = MediaQuery.of(ctx);
+              observedPadding = mq.padding;
+              observedViewPadding = mq.viewPadding;
+              return const SizedBox.shrink();
+            },
+          ),
+        ),
+      );
+    }
+
+    // 1. Normal non-immersive state records real status & nav bar heights
+    await tester.pumpWidget(
+      buildHarness(
+        padding: const EdgeInsets.only(top: 36, bottom: 24),
+        viewPadding: const EdgeInsets.only(top: 36, bottom: 24),
+        immersive: false,
+      ),
+    );
+    expect(observedPadding, const EdgeInsets.only(top: 36, bottom: 24));
+
+    // 2. Reader enters immersive mode -> OS drops live padding to zero, but Home keeps exact 36/24!
+    await tester.pumpWidget(
+      buildHarness(
+        padding: EdgeInsets.zero,
+        viewPadding: EdgeInsets.zero,
+        immersive: true,
+      ),
+    );
+    expect(observedPadding, const EdgeInsets.only(top: 36, bottom: 24));
+    expect(observedViewPadding, const EdgeInsets.only(top: 36, bottom: 24));
+
+    // 3. When software keyboard is open, bottom padding is NOT double-padded, while top stays 36
+    await tester.pumpWidget(
+      buildHarness(
+        padding: const EdgeInsets.only(top: 36, bottom: 0),
+        viewPadding: const EdgeInsets.only(top: 36, bottom: 24),
+        viewInsets: const EdgeInsets.only(bottom: 300),
+        immersive: false,
+      ),
+    );
+    expect(observedPadding, const EdgeInsets.only(top: 36, bottom: 0));
+    expect(observedViewPadding, const EdgeInsets.only(top: 36, bottom: 24));
+
+    StableSystemInsetsCache.instance.resetForTest();
   });
 }
