@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
+import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/async_cover.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/src/rust/api/models.dart';
@@ -206,8 +207,10 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
                         await widget.appState.addTrackToPlaylist(pl.id, track.id);
                         if (ctx.mounted) Navigator.pop(ctx);
                         if (mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text('已加入「${pl.name}」')),
+                          AioToast.show(
+                            context,
+                            '已加入「${pl.name}」',
+                            tone: AioToastTone.success,
                           );
                         }
                       },

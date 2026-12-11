@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/theme/window_chrome.dart';
+import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/features/music/mini_player_bar.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
@@ -394,8 +395,10 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
     if (ok == true) {
       final deleted = await widget.appState.deleteItem(vol.absPath);
       if (deleted && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已删除章节「${vol.title}」')),
+        AioToast.show(
+          context,
+          '已删除章节「${vol.title}」',
+          tone: AioToastTone.success,
         );
         Navigator.pop(context);
       }

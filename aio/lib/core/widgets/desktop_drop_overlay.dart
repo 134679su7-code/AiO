@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/widgets/aio_brand_icon.dart';
+import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
 
@@ -71,8 +72,10 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
     if (currentRoot.isEmpty && paths.length == 1 && Directory(paths.first).existsSync()) {
       await widget.appState.setLibraryRoot(paths.first);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已将该目录设为本地媒体库：${paths.first}')),
+        AioToast.show(
+          context,
+          '已将该目录设为本地媒体库：${paths.first}',
+          tone: AioToastTone.success,
         );
       }
       return;
@@ -80,8 +83,10 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
 
     if (currentRoot.isEmpty) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('请先拖入一个文件夹作为本地媒体库根目录，或在设置中选择目录')),
+        AioToast.show(
+          context,
+          '请先拖入一个文件夹作为本地媒体库根目录，或在设置中选择目录',
+          tone: AioToastTone.warning,
         );
       }
       return;
@@ -93,8 +98,11 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
       preview = await rust.classifyDroppedPaths(paths: paths);
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('无法读取拖入内容：$e')),
+        AioToast.show(
+          context,
+          '无法读取拖入内容：$e',
+          tone: AioToastTone.error,
+          duration: const Duration(milliseconds: 2800),
         );
       }
       return;
@@ -134,8 +142,10 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
         preview.musicCount + preview.novelCount + preview.comicCount;
     if (totalRecognized == 0) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('未识别到可导入的音乐、小说或漫画文件')),
+        AioToast.show(
+          context,
+          '未识别到可导入的音乐、小说或漫画文件',
+          tone: AioToastTone.warning,
         );
       }
       return;
@@ -179,12 +189,19 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
         final msg = parts.isEmpty
             ? '文件已在当前媒体库中，无需重复导入'
             : '已$verb导入：${parts.join(' · ')}';
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+        AioToast.show(
+          context,
+          msg,
+          tone: parts.isEmpty ? AioToastTone.neutral : AioToastTone.success,
+        );
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('导入失败：$e')),
+        AioToast.show(
+          context,
+          '导入失败：$e',
+          tone: AioToastTone.error,
+          duration: const Duration(milliseconds: 2800),
         );
       }
     } finally {

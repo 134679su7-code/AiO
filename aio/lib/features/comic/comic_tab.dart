@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/async_cover.dart';
 import 'package:aio/core/widgets/hover_card.dart';
 import 'package:aio/core/widgets/library_welcome_card.dart';
@@ -244,8 +245,10 @@ class _ComicTabState extends State<ComicTab> {
     if (ok == true) {
       final res = await widget.appState.deleteItem(vol.absPath);
       if (res && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已删除章节「${vol.title}」')),
+        AioToast.show(
+          context,
+          '已删除章节「${vol.title}」',
+          tone: AioToastTone.success,
         );
       }
       return res;
@@ -286,8 +289,10 @@ class _ComicTabState extends State<ComicTab> {
     if (ok == true) {
       final res = await widget.appState.deleteItem(targetPath);
       if (res && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已删除《${series.title}》')),
+        AioToast.show(
+          context,
+          '已删除《${series.title}》',
+          tone: AioToastTone.success,
         );
       }
       return res;

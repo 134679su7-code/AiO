@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/features/sync/qr_code_dialog.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/src/rust/api/sync.dart';
@@ -129,14 +130,15 @@ class SyncPanel extends StatelessWidget {
       if (scanned == null || scanned.trim().isEmpty) return;
       await sync.connectWithPairingCode(scanned.trim());
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('配对成功')),
-        );
+        AioToast.show(context, '配对成功', tone: AioToastTone.success);
       }
     } catch (e) {
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('扫码配对失败：${_friendlyError(e)}')),
+        AioToast.show(
+          context,
+          '扫码配对失败：${_friendlyError(e)}',
+          tone: AioToastTone.error,
+          duration: const Duration(milliseconds: 2800),
         );
       }
     }
@@ -341,8 +343,10 @@ class SyncPanel extends StatelessWidget {
                           );
                           if (ctx.mounted) Navigator.pop(ctx);
                           if (context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('已连接')),
+                            AioToast.show(
+                              context,
+                              '已连接',
+                              tone: AioToastTone.success,
                             );
                           }
                         } catch (e) {
@@ -469,8 +473,10 @@ class SyncPanel extends StatelessWidget {
                           await sync.connectWithPairingCode(codeCtrl.text);
                           if (ctx.mounted) Navigator.pop(ctx);
                           if (context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('配对成功')),
+                            AioToast.show(
+                              context,
+                              '配对成功',
+                              tone: AioToastTone.success,
                             );
                           }
                         } catch (e) {
@@ -558,14 +564,19 @@ class SyncPanel extends StatelessWidget {
       try {
         await sync.removeDevice(dev.deviceId);
         if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('已注销 ${dev.name}')),
+          AioToast.show(
+            context,
+            '已注销 ${dev.name}',
+            tone: AioToastTone.success,
           );
         }
       } catch (e) {
         if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('注销失败：${_friendlyError(e)}')),
+          AioToast.show(
+            context,
+            '注销失败：${_friendlyError(e)}',
+            tone: AioToastTone.error,
+            duration: const Duration(milliseconds: 2800),
           );
         }
       }
@@ -670,11 +681,12 @@ class SyncPanel extends StatelessWidget {
                                     );
                                   } catch (e) {
                                     if (context.mounted) {
-                                      ScaffoldMessenger.of(context).showSnackBar(
-                                        SnackBar(
-                                          content:
-                                              Text('重连失败：${_friendlyError(e)}'),
-                                        ),
+                                      AioToast.show(
+                                        context,
+                                        '重连失败：${_friendlyError(e)}',
+                                        tone: AioToastTone.error,
+                                        duration:
+                                            const Duration(milliseconds: 2800),
                                       );
                                     }
                                   }

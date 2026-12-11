@@ -7,6 +7,7 @@ import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/aio_brand_icon.dart';
+import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/desktop_drop_overlay.dart';
 import 'package:aio/features/comic/comic_tab.dart';
 import 'package:aio/features/music/mini_player_bar.dart';
@@ -153,16 +154,11 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
     }
     _lastBackPressedAt = now;
     if (mounted) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(
-          SnackBar(
-            duration: const Duration(milliseconds: 1800),
-            content: Text(
-              widget.music.isPlaying ? '再按一次退至后台播放' : '再按一次退出 AiO',
-            ),
-          ),
-        );
+      AioToast.show(
+        context,
+        widget.music.isPlaying ? '再按一次退至后台播放' : '再按一次退出 AiO',
+        duration: const Duration(milliseconds: 1800),
+      );
     }
   }
 

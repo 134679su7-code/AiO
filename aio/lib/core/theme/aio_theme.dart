@@ -229,6 +229,26 @@ class AioTheme {
         activeTrackColor: scheme.primary,
         inactiveTrackColor: scheme.outlineVariant,
       ),
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: scheme.brightness == Brightness.dark
+            ? const Color(0xF020232C)
+            : const Color(0xF7FFFFFF),
+        contentTextStyle: TextStyle(
+          color: scheme.onSurface,
+          fontSize: 13,
+          fontWeight: FontWeight.w500,
+        ),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(
+            color: scheme.brightness == Brightness.dark
+                ? Colors.white.withValues(alpha: 0.12)
+                : const Color(0xFFE3DED4),
+          ),
+        ),
+        elevation: 6,
+      ),
       pageTransitionsTheme: const PageTransitionsTheme(
         builders: {
           TargetPlatform.android: FadeForwardsPageTransitionsBuilder(),

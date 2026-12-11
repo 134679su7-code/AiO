@@ -6,6 +6,7 @@ import 'package:permission_handler/permission_handler.dart';
 
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/widgets/aio_brand_icon.dart';
+import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 
 /// Shared directory picker helper (handles Android storage permission + SAF URI normalization).
@@ -21,8 +22,11 @@ class LibraryDirPicker {
           status = await Permission.storage.request();
         }
         if (!status.isGranted && context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('请在系统设置中授予 AiO「所有文件访问权限」')),
+          AioToast.show(
+            context,
+            '请在系统设置中授予 AiO「所有文件访问权限」',
+            tone: AioToastTone.warning,
+            duration: const Duration(milliseconds: 2600),
           );
           await openAppSettings();
           return null;
@@ -108,8 +112,10 @@ class LibraryFileImporter {
     final root = appState.resolvedLibraryRootPath;
     if (root.isEmpty) {
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('请先设置媒体库目录')),
+        AioToast.show(
+          context,
+          '请先设置媒体库目录',
+          tone: AioToastTone.warning,
         );
       }
       return;
@@ -144,12 +150,19 @@ class LibraryFileImporter {
         final msg = parts.isEmpty
             ? '未识别到可导入的新媒体文件'
             : '已导入：${parts.join(' · ')}';
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+        AioToast.show(
+          context,
+          msg,
+          tone: parts.isEmpty ? AioToastTone.neutral : AioToastTone.success,
+        );
       }
     } catch (e) {
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('导入失败：$e')),
+        AioToast.show(
+          context,
+          '导入失败：$e',
+          tone: AioToastTone.error,
+          duration: const Duration(milliseconds: 2800),
         );
       }
     }

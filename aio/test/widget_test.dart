@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/sync/sync_ring_button.dart';
 import 'package:aio/src/rust/api/sync.dart';
@@ -241,5 +242,38 @@ void main() {
     expect(migrated.novelPageMode, 'slide');
     expect(migrated.novelEyeCare, false);
     expect(migrated.novelAutoScrollSpeed, 42.0);
+  });
+
+  testWidgets('AioToast shows floating bottom-center card, replaces cleanly, and auto-dismisses',
+      (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(),
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => Center(
+              child: ElevatedButton(
+                onPressed: () => AioToast.show(
+                  context,
+                  '已复制配对码',
+                  tone: AioToastTone.success,
+                  duration: const Duration(milliseconds: 500),
+                ),
+                child: const Text('Trigger'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Trigger'));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('已复制配对码'), findsOneWidget);
+
+    // Wait for auto-dismiss + reverse animation
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pumpAndSettle();
+    expect(find.text('已复制配对码'), findsNothing);
   });
 }

@@ -10,6 +10,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/theme/window_chrome.dart';
+import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/novel/novel_detail_page.dart';
 import 'package:aio/features/novel/novel_session_cache.dart';
@@ -160,10 +161,6 @@ class _NovelReaderPageState extends State<NovelReaderPage>
   double _activeChapterProgress = 0.0;
   bool _positionReady = true;
 
-  // Toast overlay
-  String? _toastMsg;
-  Timer? _toastTimer;
-
   @override
   void initState() {
     super.initState();
@@ -286,7 +283,6 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     _saveDebounce?.cancel();
     _autoPageTimer?.cancel();
     _bookmarkHighlightTimer?.cancel();
-    _toastTimer?.cancel();
     if (_autoScrollTicker.isActive) _autoScrollTicker.stop();
     _autoScrollTicker.dispose();
     _coverAnimCtrl.dispose();
@@ -329,11 +325,12 @@ class _NovelReaderPageState extends State<NovelReaderPage>
   }
 
   void _showToast(String msg) {
-    _toastTimer?.cancel();
-    setState(() => _toastMsg = msg);
-    _toastTimer = Timer(const Duration(milliseconds: 1600), () {
-      if (mounted) setState(() => _toastMsg = null);
-    });
+    if (!mounted) return;
+    AioToast.show(
+      context,
+      msg,
+      duration: const Duration(milliseconds: 1600),
+    );
   }
 
   void _onAppStateChanged() {
@@ -3934,35 +3931,6 @@ class _NovelReaderPageState extends State<NovelReaderPage>
                   // 8. Auto-Read Paused Control Pill
                   if (_autoReading && _autoReadPaused && !_showHud)
                     _buildAutoReadPill(pal, g),
-
-                  // 9. Minimalist floating toast
-                  if (_toastMsg != null)
-                    Positioned(
-                      top: 68,
-                      left: 24,
-                      right: 24,
-                      child: IgnorePointer(
-                        child: Center(
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 7,
-                            ),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.72),
-                              borderRadius: BorderRadius.circular(18),
-                            ),
-                            child: Text(
-                              _toastMsg!,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 12.5,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
                 ],
               ),
             ),

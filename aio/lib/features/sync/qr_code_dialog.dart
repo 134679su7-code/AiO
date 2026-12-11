@@ -4,6 +4,8 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:qr/qr.dart';
 
+import 'package:aio/core/widgets/aio_toast.dart';
+
 class QrScannerBridge {
   static const _channel = MethodChannel('com.aio.media.aio/qr_scanner');
 
@@ -80,10 +82,12 @@ class QrCodePairingDialog extends StatelessWidget {
           onPressed: () async {
             await Clipboard.setData(ClipboardData(text: pairingUri));
             if (context.mounted) {
-              Navigator.pop(context);
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('已复制配对码')),
+              AioToast.show(
+                context,
+                '已复制配对码',
+                tone: AioToastTone.success,
               );
+              Navigator.pop(context);
             }
           },
           icon: const Icon(Icons.copy_rounded, size: 17),

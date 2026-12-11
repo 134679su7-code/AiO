@@ -6,6 +6,7 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/aio_brand_icon.dart';
+import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/library_welcome_card.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/sync/sync_panel.dart';
@@ -249,8 +250,11 @@ class _SettingsTabState extends State<SettingsTab> {
     }
     await _checkAndroidPerm();
     if (mounted && !status.isGranted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请在系统设置中授予「所有文件访问权限」')),
+      AioToast.show(
+        context,
+        '请在系统设置中授予「所有文件访问权限」',
+        tone: AioToastTone.warning,
+        duration: const Duration(milliseconds: 2600),
       );
       await openAppSettings();
     }
@@ -262,8 +266,10 @@ class _SettingsTabState extends State<SettingsTab> {
       await widget.appState.setLibraryRoot(picked);
       await widget.sync.reloadIfRunning();
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已切换目录：$picked')),
+        AioToast.show(
+          context,
+          '已切换目录：$picked',
+          tone: AioToastTone.success,
         );
       }
     }
