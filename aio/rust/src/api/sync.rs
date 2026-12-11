@@ -28,6 +28,7 @@ pub struct SyncDeviceInfo {
     pub name: String,
     pub online: bool,
     pub last_seen_ms: i64,
+    pub registered_at_ms: i64,
     pub subscribed_categories: Vec<String>,
     pub is_self: bool,
 }
@@ -48,7 +49,9 @@ pub struct SyncTransferItem {
     pub category: String,
     pub title: String,
     pub rel_path: String,
-    /// "downloading" | "queued" | "completed" | "offline" | "wifi_wait" | "failed"
+    /// "download" | "upload"
+    pub direction: String,
+    /// "downloading" | "uploading" | "queued" | "completed" | "offline" | "wifi_wait" | "failed"
     pub state: String,
     pub transferred_bytes: u64,
     pub total_bytes: u64,
@@ -77,6 +80,16 @@ pub struct SyncStatusSnapshot {
     pub library_changed_seq: u64,
     pub remote_state_revision: u64,
     pub remote_state_json: Option<String>,
+    pub active_download_count: u32,
+    pub active_upload_count: u32,
+    pub download_done_bytes: u64,
+    pub download_total_bytes: u64,
+    /// "direct" | "relay" | ""
+    pub download_route_kind: String,
+    pub upload_done_bytes: u64,
+    pub upload_total_bytes: u64,
+    /// "direct" | "relay" | ""
+    pub upload_route_kind: String,
 }
 
 impl Default for SyncStatusSnapshot {
@@ -97,6 +110,14 @@ impl Default for SyncStatusSnapshot {
             library_changed_seq: 0,
             remote_state_revision: 0,
             remote_state_json: None,
+            active_download_count: 0,
+            active_upload_count: 0,
+            download_done_bytes: 0,
+            download_total_bytes: 0,
+            download_route_kind: String::new(),
+            upload_done_bytes: 0,
+            upload_total_bytes: 0,
+            upload_route_kind: String::new(),
         }
     }
 }

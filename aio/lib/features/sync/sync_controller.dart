@@ -29,6 +29,14 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     libraryChangedSeq: BigInt.zero,
     remoteStateRevision: BigInt.zero,
     remoteStateJson: null,
+    activeDownloadCount: 0,
+    activeUploadCount: 0,
+    downloadDoneBytes: BigInt.zero,
+    downloadTotalBytes: BigInt.zero,
+    downloadRouteKind: '',
+    uploadDoneBytes: BigInt.zero,
+    uploadTotalBytes: BigInt.zero,
+    uploadRouteKind: '',
   );
 
   Timer? _pollTimer;
@@ -56,12 +64,36 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
   int get otherOnlineDevices =>
       status.devices.where((d) => !d.isSelf && d.online).length;
   List<rust_sync.SyncTransferItem> get transferTasks => status.transferTasks;
+  bool get isDownloading => status.activeDownloadCount > 0;
+  bool get isUploading => status.activeUploadCount > 0;
+  double get downloadProgress {
+    final total = status.downloadTotalBytes.toDouble();
+    if (total <= 0) return 0.0;
+    return (status.downloadDoneBytes.toDouble() / total).clamp(0.0, 1.0);
+  }
+
+  double get uploadProgress {
+    final total = status.uploadTotalBytes.toDouble();
+    if (total <= 0) return 0.0;
+    return (status.uploadDoneBytes.toDouble() / total).clamp(0.0, 1.0);
+  }
+
   int get activeTransferCount => status.transferTasks
-      .where((t) => t.state == 'downloading' || t.state == 'queued')
+      .where((t) =>
+          t.state == 'downloading' ||
+          t.state == 'uploading' ||
+          t.state == 'queued')
       .length;
   rust_sync.SyncTransferItem? get currentDownloadingTask {
     for (final t in status.transferTasks) {
       if (t.state == 'downloading') return t;
+    }
+    return null;
+  }
+
+  rust_sync.SyncTransferItem? get currentUploadingTask {
+    for (final t in status.transferTasks) {
+      if (t.state == 'uploading') return t;
     }
     return null;
   }
@@ -350,6 +382,14 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
         next.pendingOfflineItems.length != status.pendingOfflineItems.length ||
         next.libraryChangedSeq != status.libraryChangedSeq ||
         next.remoteStateRevision != status.remoteStateRevision ||
+        next.activeDownloadCount != status.activeDownloadCount ||
+        next.activeUploadCount != status.activeUploadCount ||
+        next.downloadDoneBytes != status.downloadDoneBytes ||
+        next.downloadTotalBytes != status.downloadTotalBytes ||
+        next.downloadRouteKind != status.downloadRouteKind ||
+        next.uploadDoneBytes != status.uploadDoneBytes ||
+        next.uploadTotalBytes != status.uploadTotalBytes ||
+        next.uploadRouteKind != status.uploadRouteKind ||
         _devicesStateChanged(status.devices, next.devices) ||
         _transfersChanged(status.transferTasks, next.transferTasks);
 
@@ -369,10 +409,13 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
 
-    // Adaptive polling: 400ms during active transfers for smooth progress bars, 2s when idle
+    // Adaptive polling: 320ms during active uploads/downloads for smooth progress ring, 2s when idle
     if (next.running) {
-      final desired = next.phase == 'syncing'
-          ? const Duration(milliseconds: 400)
+      final hasActiveTraffic = next.phase == 'syncing' ||
+          next.activeDownloadCount > 0 ||
+          next.activeUploadCount > 0;
+      final desired = hasActiveTraffic
+          ? const Duration(milliseconds: 320)
           : const Duration(seconds: 2);
       if (_pollInterval != desired) {
         _startPolling(desired);
@@ -412,6 +455,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     if (a.length != b.length) return true;
     for (var i = 0; i < a.length; i++) {
       if (a[i].itemId != b[i].itemId ||
+          a[i].direction != b[i].direction ||
           a[i].state != b[i].state ||
           a[i].transferredBytes != b[i].transferredBytes ||
           a[i].totalBytes != b[i].totalBytes ||
@@ -432,6 +476,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     for (var i = 0; i < a.length; i++) {
       if (a[i].deviceId != b[i].deviceId ||
           a[i].online != b[i].online ||
+          a[i].registeredAtMs != b[i].registeredAtMs ||
           a[i].name != b[i].name) {
         return true;
       }

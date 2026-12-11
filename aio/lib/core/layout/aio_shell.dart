@@ -16,6 +16,7 @@ import 'package:aio/features/novel/novel_tab.dart';
 import 'package:aio/features/settings/settings_tab.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/sync/sync_queue_sheet.dart';
+import 'package:aio/features/sync/sync_ring_button.dart';
 import 'package:aio/features/update/update_controller.dart';
 
 class AioShell extends StatefulWidget {
@@ -135,105 +136,12 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildSyncStatusBadge(BuildContext context, bool compact) {
-    final scheme = Theme.of(context).colorScheme;
-    final scanning = widget.appState.isScanning;
-    final hasRoot = widget.appState.device.libraryRootPath.isNotEmpty;
-    final sync = widget.sync;
-    final st = sync.status;
-    final isSyncing = sync.isEnabled && st.phase == 'syncing';
-    final activeCount = sync.activeTransferCount;
-    final pending = sync.totalPendingOffline;
-
-    final Color dotColor;
-    final String? countBadge;
-    final String tooltip;
-
-    if (scanning) {
-      dotColor = scheme.primary;
-      countBadge = null;
-      tooltip = '正在扫描本地目录…（点击查看同步列表）';
-    } else if (!sync.isEnabled) {
-      dotColor = hasRoot ? const Color(0xFF4CAF7D) : scheme.outline;
-      countBadge = null;
-      tooltip = '纯本地离线模式（点击查看同步列表）';
-    } else if (isSyncing) {
-      dotColor = const Color(0xFF0A84FF);
-      countBadge = activeCount > 0 ? '$activeCount' : null;
-      tooltip = st.activeTransfer ?? '正在静默加密同步…（点击查看进度）';
-    } else if (pending > 0) {
-      dotColor = const Color(0xFFFF9F0A);
-      countBadge = '$pending';
-      tooltip = '有 $pending 项待同步（源设备离线，点击查看列表）';
-    } else if (sync.isOnline) {
-      dotColor = const Color(0xFF34C759);
-      countBadge = null;
-      final others = sync.otherOnlineDevices;
-      tooltip = others > 0
-          ? '私有云在线 · $others 台其他设备在线（点击查看同步列表）'
-          : '私有云在线（点击查看同步列表）';
-    } else {
-      dotColor = st.phase == 'error' ? scheme.error : const Color(0xFFFF9F0A);
-      countBadge = null;
-      tooltip = st.lastError ?? '正在连接私有云…';
-    }
-
-    return Tooltip(
-      message: tooltip,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(20),
-        onTap: _openSyncQueue,
-        child: AnimatedContainer(
-          duration: AioMotion.fast,
-          height: compact ? 30 : 34,
-          padding: EdgeInsets.symmetric(
-            horizontal: countBadge != null ? 10 : (compact ? 10 : 12),
-          ),
-          decoration: BoxDecoration(
-            color: scheme.surface,
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(
-              color: (isSyncing || pending > 0)
-                  ? dotColor.withValues(alpha: 0.45)
-                  : scheme.outlineVariant,
-            ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (scanning || isSyncing)
-                SizedBox(
-                  width: 11,
-                  height: 11,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 1.7,
-                    color: dotColor,
-                  ),
-                )
-              else
-                Container(
-                  width: 9,
-                  height: 9,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: dotColor,
-                  ),
-                ),
-              if (countBadge != null) ...[
-                const SizedBox(width: 6),
-                Text(
-                  countBadge,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: dotColor,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
+  Widget _buildSyncStatusBadge(BuildContext context, {required bool compact}) {
+    return SyncRingButton(
+      appState: widget.appState,
+      sync: widget.sync,
+      onTap: _openSyncQueue,
+      size: compact ? 36 : 42,
     );
   }
 
@@ -260,7 +168,7 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
         final scheme = Theme.of(context).colorScheme;
 
         final mobileBadge =
-            isWide ? null : _buildSyncStatusBadge(context, true);
+            isWide ? null : _buildSyncStatusBadge(context, compact: true);
 
         final pages = [
           NovelTab(
@@ -386,7 +294,7 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
                         ),
                         Padding(
                           padding: const EdgeInsets.only(bottom: 18),
-                          child: _buildSyncStatusBadge(context, true),
+                          child: _buildSyncStatusBadge(context, compact: false),
                         ),
                       ],
                     ),

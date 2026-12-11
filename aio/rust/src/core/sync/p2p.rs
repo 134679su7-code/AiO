@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::fs::{self, File, OpenOptions};
@@ -15,6 +16,34 @@ use walkdir::WalkDir;
 
 pub const AIO_SYNC_ALPN: &[u8] = b"aio/sync/1";
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(12);
+static NEXT_UPLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone)]
+pub enum UploadEvent {
+    Started {
+        transfer_id: String,
+        remote_node_id: String,
+        rel_path: String,
+        total_bytes: u64,
+        resumed_offset: u64,
+        route_kind: String,
+    },
+    Progress {
+        transfer_id: String,
+        sent_bytes: u64,
+        total_bytes: u64,
+        speed_bps: u64,
+        route_kind: String,
+    },
+    Finished {
+        transfer_id: String,
+        ok: bool,
+        sent_bytes: u64,
+        total_bytes: u64,
+        route_kind: String,
+        error: Option<String>,
+    },
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PullRequest {
@@ -130,12 +159,14 @@ pub fn spawn_accept_loop(
     library_root: PathBuf,
     trusted_peers: Arc<RwLock<HashSet<String>>>,
     refresh_notify: Option<Arc<Notify>>,
+    on_upload: Arc<dyn Fn(UploadEvent) + Send + Sync>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
             let root = library_root.clone();
             let peers = trusted_peers.clone();
             let notify = refresh_notify.clone();
+            let upload_cb = on_upload.clone();
             tokio::spawn(async move {
                 let Ok(conn) = incoming.await else { return };
                 let remote_id = conn.remote_id().to_string();
@@ -159,8 +190,19 @@ pub fn spawn_accept_loop(
                 }
                 while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                     let root_clone = root.clone();
+                    let conn_clone = conn.clone();
+                    let remote_clone = remote_id.clone();
+                    let cb_clone = upload_cb.clone();
                     tokio::spawn(async move {
-                        let _ = handle_pull_stream(&root_clone, &mut send, &mut recv).await;
+                        let _ = handle_pull_stream(
+                            &root_clone,
+                            &conn_clone,
+                            &remote_clone,
+                            &mut send,
+                            &mut recv,
+                            cb_clone,
+                        )
+                        .await;
                     });
                 }
             });
@@ -192,8 +234,11 @@ async fn read_frame_json<T: for<'de> Deserialize<'de>>(
 
 async fn handle_pull_stream(
     library_root: &Path,
+    conn: &iroh::endpoint::Connection,
+    remote_node_id: &str,
     send: &mut iroh::endpoint::SendStream,
     recv: &mut iroh::endpoint::RecvStream,
+    on_upload: Arc<dyn Fn(UploadEvent) + Send + Sync>,
 ) -> Result<()> {
     let req: PullRequest = tokio::time::timeout(STREAM_IDLE_TIMEOUT, read_frame_json(recv))
         .await
@@ -250,6 +295,7 @@ async fn handle_pull_stream(
         0
     };
 
+    let total_bytes: u64 = files_to_send.iter().map(|(_, _, sz)| *sz).sum();
     let header = PullResponseHeader {
         ok: true,
         error: None,
@@ -264,24 +310,96 @@ async fn handle_pull_stream(
     };
     write_frame_json(send, &header).await?;
 
-    let mut buf = vec![0u8; 64 * 1024];
-    for (idx, (abs_p, _, _)) in files_to_send.into_iter().enumerate() {
-        let mut f = File::open(&abs_p).await?;
-        if idx == 0 && resumed_offset > 0 {
-            f.seek(SeekFrom::Start(resumed_offset)).await?;
-        }
-        loop {
-            let n = f.read(&mut buf).await?;
-            if n == 0 {
-                break;
+    let seq = NEXT_UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let transfer_id = format!("up_{}", seq);
+    let mut sent_bytes: u64 = resumed_offset;
+    let started_at = Instant::now();
+    let mut last_emit = Instant::now();
+    let mut last_emit_bytes: u64 = resumed_offset;
+    let mut route_kind = detect_route_kind(conn);
+
+    on_upload(UploadEvent::Started {
+        transfer_id: transfer_id.clone(),
+        remote_node_id: remote_node_id.to_string(),
+        rel_path: req.rel_path.clone(),
+        total_bytes,
+        resumed_offset,
+        route_kind: route_kind.clone(),
+    });
+
+    let send_res: Result<()> = async {
+        let mut buf = vec![0u8; 64 * 1024];
+        for (idx, (abs_p, _, _)) in files_to_send.into_iter().enumerate() {
+            let mut f = File::open(&abs_p).await?;
+            if idx == 0 && resumed_offset > 0 {
+                f.seek(SeekFrom::Start(resumed_offset)).await?;
             }
-            tokio::time::timeout(STREAM_IDLE_TIMEOUT, send.write_all(&buf[..n]))
-                .await
-                .map_err(|_| anyhow!("发送数据超时"))??;
+            loop {
+                let n = f.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                tokio::time::timeout(STREAM_IDLE_TIMEOUT, send.write_all(&buf[..n]))
+                    .await
+                    .map_err(|_| anyhow!("发送数据超时"))??;
+                sent_bytes += n as u64;
+
+                let dt = last_emit.elapsed();
+                if dt >= Duration::from_millis(180) {
+                    let delta_b = sent_bytes.saturating_sub(last_emit_bytes);
+                    let dt_ms = dt.as_millis().max(1) as u64;
+                    let instant_bps = delta_b.saturating_mul(1000) / dt_ms;
+                    let new_bytes = sent_bytes.saturating_sub(resumed_offset);
+                    let avg_ms = started_at.elapsed().as_millis().max(1) as u64;
+                    let avg_bps = new_bytes.saturating_mul(1000) / avg_ms;
+                    let smooth_bps = if instant_bps > 0 {
+                        (instant_bps * 7 + avg_bps * 3) / 10
+                    } else {
+                        avg_bps
+                    };
+                    route_kind = detect_route_kind(conn);
+                    on_upload(UploadEvent::Progress {
+                        transfer_id: transfer_id.clone(),
+                        sent_bytes,
+                        total_bytes,
+                        speed_bps: smooth_bps,
+                        route_kind: route_kind.clone(),
+                    });
+                    last_emit = Instant::now();
+                    last_emit_bytes = sent_bytes;
+                }
+            }
+        }
+        send.finish()?;
+        Ok(())
+    }
+    .await;
+
+    route_kind = detect_route_kind(conn);
+    match send_res {
+        Ok(()) => {
+            on_upload(UploadEvent::Finished {
+                transfer_id,
+                ok: true,
+                sent_bytes: total_bytes.max(sent_bytes),
+                total_bytes,
+                route_kind,
+                error: None,
+            });
+            Ok(())
+        }
+        Err(e) => {
+            on_upload(UploadEvent::Finished {
+                transfer_id,
+                ok: false,
+                sent_bytes,
+                total_bytes,
+                route_kind,
+                error: Some(e.to_string()),
+            });
+            Err(e)
         }
     }
-    send.finish()?;
-    Ok(())
 }
 
 fn detect_route_kind(conn: &iroh::endpoint::Connection) -> String {

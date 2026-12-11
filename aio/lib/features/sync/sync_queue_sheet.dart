@@ -76,6 +76,7 @@ class SyncQueueSheet extends StatelessWidget {
   int _stateSortOrder(String state) {
     switch (state) {
       case 'downloading':
+      case 'uploading':
         return 0;
       case 'queued':
         return 1;
@@ -90,6 +91,12 @@ class SyncQueueSheet extends StatelessWidget {
       default:
         return 5;
     }
+  }
+
+  static Color _routeAccent(String routeKind) {
+    if (routeKind == 'direct') return const Color(0xFF34C759);
+    if (routeKind == 'relay') return const Color(0xFF0A84FF);
+    return const Color(0xFF0A84FF);
   }
 
   @override
@@ -108,33 +115,53 @@ class SyncQueueSheet extends StatelessWidget {
           });
 
         final activeCount = sortedTasks
-            .where((t) => t.state == 'downloading' || t.state == 'queued')
+            .where((t) =>
+                t.state == 'downloading' ||
+                t.state == 'uploading' ||
+                t.state == 'queued')
             .length;
         final offlineCount =
             sortedTasks.where((t) => t.state == 'offline').length;
         final completedCount =
             sortedTasks.where((t) => t.state == 'completed').length;
         final downloading = sync.currentDownloadingTask;
-        final speedText =
-            downloading != null ? _fmtSpeed(downloading.speedBps) : '';
+        final uploading = sync.currentUploadingTask;
+        final orderedDevices = List<SyncDeviceInfo>.from(st.devices)
+          ..sort((a, b) {
+            final c = a.registeredAtMs.compareTo(b.registeredAtMs);
+            if (c != 0) return c;
+            return a.deviceId.compareTo(b.deviceId);
+          });
 
         final String headerSubtitle;
         if (!sync.isEnabled) {
-          headerSubtitle = '离线';
-        } else if (downloading != null) {
-          final route = downloading.routeKind == 'direct'
-              ? ' · P2P 直连'
-              : (downloading.routeKind == 'relay' ? ' · 中继' : '');
-          headerSubtitle = speedText.isNotEmpty
-              ? '剩余 $activeCount 项 · $speedText$route'
-              : '剩余 $activeCount 项$route';
+          headerSubtitle = '纯本地离线模式';
+        } else if (uploading != null || downloading != null) {
+          final parts = <String>[];
+          if (uploading != null) {
+            final spd = _fmtSpeed(uploading.speedBps);
+            final rt = uploading.routeKind == 'direct'
+                ? 'P2P'
+                : (uploading.routeKind == 'relay' ? '中继' : '');
+            final tag = [if (spd.isNotEmpty) spd, if (rt.isNotEmpty) rt].join(' ');
+            parts.add(tag.isNotEmpty ? '↑ $tag' : '↑ 上传中');
+          }
+          if (downloading != null) {
+            final spd = _fmtSpeed(downloading.speedBps);
+            final rt = downloading.routeKind == 'direct'
+                ? 'P2P'
+                : (downloading.routeKind == 'relay' ? '中继' : '');
+            final tag = [if (spd.isNotEmpty) spd, if (rt.isNotEmpty) rt].join(' ');
+            parts.add(tag.isNotEmpty ? '↓ $tag' : '↓ 下载中');
+          }
+          headerSubtitle = '进行中 $activeCount 项 · ${parts.join(' · ')}';
         } else if (offlineCount > 0) {
           headerSubtitle = '$offlineCount 项待源设备上线';
         } else if (sync.isOnline) {
-          final onlineCount = st.devices.where((d) => d.online).length;
-          headerSubtitle = '$onlineCount/${st.devices.length} 台设备在线';
+          final onlineCount = orderedDevices.where((d) => d.online).length;
+          headerSubtitle = '$onlineCount/${orderedDevices.length} 台设备在线';
         } else {
-          headerSubtitle = st.lastError ?? '连接中…';
+          headerSubtitle = st.lastError ?? '未连接，正在重连…';
         }
 
         return DraggableScrollableSheet(
@@ -202,17 +229,17 @@ class SyncQueueSheet extends StatelessWidget {
                 ),
               ),
 
-              // Compact online devices bar when connected
-              if (sync.isEnabled && st.devices.isNotEmpty)
+              // Compact online devices bar when connected (left-to-right registration order matching ring dots)
+              if (sync.isEnabled && orderedDevices.isNotEmpty)
                 SizedBox(
                   height: 36,
                   child: ListView.separated(
                     scrollDirection: Axis.horizontal,
                     padding: const EdgeInsets.symmetric(horizontal: 20),
-                    itemCount: st.devices.length,
+                    itemCount: orderedDevices.length,
                     separatorBuilder: (_, _) => const SizedBox(width: 8),
                     itemBuilder: (_, i) {
-                      final dev = st.devices[i];
+                      final dev = orderedDevices[i];
                       return Container(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 10,
@@ -370,14 +397,23 @@ class SyncQueueSheet extends StatelessWidget {
     final pct = (ratio * 100).round();
     final speed = _fmtSpeed(task.speedBps);
 
+    final isUpload = task.direction == 'upload' || task.state == 'uploading';
     final Color accent;
     final String statusBadge;
     final String detailLine;
 
     switch (task.state) {
+      case 'uploading':
+        accent = _routeAccent(task.routeKind);
+        statusBadge = '↑ $pct%';
+        final dst =
+            task.sourceDevice.isNotEmpty ? ' · 发往 ${task.sourceDevice}' : '';
+        final spd = speed.isNotEmpty ? ' · $speed' : '';
+        detailLine =
+            '${_fmtBytes(task.transferredBytes)} / ${_fmtBytes(task.totalBytes)}$spd$dst';
       case 'downloading':
-        accent = const Color(0xFF0A84FF);
-        statusBadge = '$pct%';
+        accent = _routeAccent(task.routeKind);
+        statusBadge = '↓ $pct%';
         final src =
             task.sourceDevice.isNotEmpty ? ' · 来自 ${task.sourceDevice}' : '';
         final spd = speed.isNotEmpty ? ' · $speed' : '';
@@ -391,10 +427,11 @@ class SyncQueueSheet extends StatelessWidget {
         detailLine = '${_fmtBytes(task.totalBytes)}$src';
       case 'completed':
         accent = const Color(0xFF34C759);
-        statusBadge = '已完成';
-        final src =
-            task.sourceDevice.isNotEmpty ? ' · 来自 ${task.sourceDevice}' : '';
-        detailLine = '${_fmtBytes(task.totalBytes)}$src';
+        statusBadge = isUpload ? '已上传' : '已完成';
+        final peer = task.sourceDevice.isNotEmpty
+            ? (isUpload ? ' · 发往 ${task.sourceDevice}' : ' · 来自 ${task.sourceDevice}')
+            : '';
+        detailLine = '${_fmtBytes(task.totalBytes)}$peer';
       case 'offline':
         accent = const Color(0xFFFF9F0A);
         statusBadge = done > 0 ? '待续传 $pct%' : '源离线';
@@ -413,14 +450,16 @@ class SyncQueueSheet extends StatelessWidget {
         detailLine = task.error ?? '传输中断，点击顶部刷新重试';
     }
 
+    final isActive = task.state == 'downloading' || task.state == 'uploading';
+
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: scheme.surface,
         borderRadius: BorderRadius.circular(14),
         border: Border.all(
-          color: task.state == 'downloading'
-              ? const Color(0xFF0A84FF).withValues(alpha: 0.45)
+          color: isActive
+              ? accent.withValues(alpha: 0.45)
               : scheme.outlineVariant.withValues(alpha: 0.75),
         ),
       ),
@@ -438,13 +477,17 @@ class SyncQueueSheet extends StatelessWidget {
                 ),
                 alignment: Alignment.center,
                 child: Icon(
-                  task.state == 'completed'
-                      ? Icons.check_rounded
-                      : (task.state == 'offline'
-                          ? Icons.cloud_off_rounded
-                          : (task.state == 'wifi_wait'
-                              ? Icons.wifi_off_rounded
-                              : _categoryIcon(task.category))),
+                  task.state == 'uploading'
+                      ? Icons.arrow_upward_rounded
+                      : (task.state == 'downloading'
+                          ? Icons.arrow_downward_rounded
+                          : (task.state == 'completed'
+                              ? Icons.check_rounded
+                              : (task.state == 'offline'
+                                  ? Icons.cloud_off_rounded
+                                  : (task.state == 'wifi_wait'
+                                      ? Icons.wifi_off_rounded
+                                      : _categoryIcon(task.category))))),
                   size: 18,
                   color: accent,
                 ),
@@ -533,17 +576,15 @@ class SyncQueueSheet extends StatelessWidget {
               ],
             ],
           ),
-          if (task.state == 'downloading' || task.state == 'queued') ...[
+          if (isActive || task.state == 'queued') ...[
             const SizedBox(height: 10),
             ClipRRect(
               borderRadius: BorderRadius.circular(4),
               child: LinearProgressIndicator(
-                value: task.state == 'downloading'
-                    ? (total > 0 ? ratio : null)
-                    : 0.0,
+                value: isActive ? (total > 0 ? ratio : null) : 0.0,
                 minHeight: 4,
                 backgroundColor: scheme.surfaceContainerHighest,
-                color: const Color(0xFF0A84FF),
+                color: accent,
               ),
             ),
           ],

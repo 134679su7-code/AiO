@@ -1949,6 +1949,7 @@ impl SseDecode for crate::api::sync::SyncDeviceInfo {
         let mut var_name = <String>::sse_decode(deserializer);
         let mut var_online = <bool>::sse_decode(deserializer);
         let mut var_lastSeenMs = <i64>::sse_decode(deserializer);
+        let mut var_registeredAtMs = <i64>::sse_decode(deserializer);
         let mut var_subscribedCategories = <Vec<String>>::sse_decode(deserializer);
         let mut var_isSelf = <bool>::sse_decode(deserializer);
         return crate::api::sync::SyncDeviceInfo {
@@ -1956,6 +1957,7 @@ impl SseDecode for crate::api::sync::SyncDeviceInfo {
             name: var_name,
             online: var_online,
             last_seen_ms: var_lastSeenMs,
+            registered_at_ms: var_registeredAtMs,
             subscribed_categories: var_subscribedCategories,
             is_self: var_isSelf,
         };
@@ -2018,6 +2020,14 @@ impl SseDecode for crate::api::sync::SyncStatusSnapshot {
         let mut var_libraryChangedSeq = <u64>::sse_decode(deserializer);
         let mut var_remoteStateRevision = <u64>::sse_decode(deserializer);
         let mut var_remoteStateJson = <Option<String>>::sse_decode(deserializer);
+        let mut var_activeDownloadCount = <u32>::sse_decode(deserializer);
+        let mut var_activeUploadCount = <u32>::sse_decode(deserializer);
+        let mut var_downloadDoneBytes = <u64>::sse_decode(deserializer);
+        let mut var_downloadTotalBytes = <u64>::sse_decode(deserializer);
+        let mut var_downloadRouteKind = <String>::sse_decode(deserializer);
+        let mut var_uploadDoneBytes = <u64>::sse_decode(deserializer);
+        let mut var_uploadTotalBytes = <u64>::sse_decode(deserializer);
+        let mut var_uploadRouteKind = <String>::sse_decode(deserializer);
         return crate::api::sync::SyncStatusSnapshot {
             running: var_running,
             phase: var_phase,
@@ -2034,6 +2044,14 @@ impl SseDecode for crate::api::sync::SyncStatusSnapshot {
             library_changed_seq: var_libraryChangedSeq,
             remote_state_revision: var_remoteStateRevision,
             remote_state_json: var_remoteStateJson,
+            active_download_count: var_activeDownloadCount,
+            active_upload_count: var_activeUploadCount,
+            download_done_bytes: var_downloadDoneBytes,
+            download_total_bytes: var_downloadTotalBytes,
+            download_route_kind: var_downloadRouteKind,
+            upload_done_bytes: var_uploadDoneBytes,
+            upload_total_bytes: var_uploadTotalBytes,
+            upload_route_kind: var_uploadRouteKind,
         };
     }
 }
@@ -2045,6 +2063,7 @@ impl SseDecode for crate::api::sync::SyncTransferItem {
         let mut var_category = <String>::sse_decode(deserializer);
         let mut var_title = <String>::sse_decode(deserializer);
         let mut var_relPath = <String>::sse_decode(deserializer);
+        let mut var_direction = <String>::sse_decode(deserializer);
         let mut var_state = <String>::sse_decode(deserializer);
         let mut var_transferredBytes = <u64>::sse_decode(deserializer);
         let mut var_totalBytes = <u64>::sse_decode(deserializer);
@@ -2058,6 +2077,7 @@ impl SseDecode for crate::api::sync::SyncTransferItem {
             category: var_category,
             title: var_title,
             rel_path: var_relPath,
+            direction: var_direction,
             state: var_state,
             transferred_bytes: var_transferredBytes,
             total_bytes: var_totalBytes,
@@ -2611,6 +2631,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::sync::SyncDeviceInfo {
             self.name.into_into_dart().into_dart(),
             self.online.into_into_dart().into_dart(),
             self.last_seen_ms.into_into_dart().into_dart(),
+            self.registered_at_ms.into_into_dart().into_dart(),
             self.subscribed_categories.into_into_dart().into_dart(),
             self.is_self.into_into_dart().into_dart(),
         ]
@@ -2682,6 +2703,14 @@ impl flutter_rust_bridge::IntoDart for crate::api::sync::SyncStatusSnapshot {
             self.library_changed_seq.into_into_dart().into_dart(),
             self.remote_state_revision.into_into_dart().into_dart(),
             self.remote_state_json.into_into_dart().into_dart(),
+            self.active_download_count.into_into_dart().into_dart(),
+            self.active_upload_count.into_into_dart().into_dart(),
+            self.download_done_bytes.into_into_dart().into_dart(),
+            self.download_total_bytes.into_into_dart().into_dart(),
+            self.download_route_kind.into_into_dart().into_dart(),
+            self.upload_done_bytes.into_into_dart().into_dart(),
+            self.upload_total_bytes.into_into_dart().into_dart(),
+            self.upload_route_kind.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2705,6 +2734,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::sync::SyncTransferItem {
             self.category.into_into_dart().into_dart(),
             self.title.into_into_dart().into_dart(),
             self.rel_path.into_into_dart().into_dart(),
+            self.direction.into_into_dart().into_dart(),
             self.state.into_into_dart().into_dart(),
             self.transferred_bytes.into_into_dart().into_dart(),
             self.total_bytes.into_into_dart().into_dart(),
@@ -3161,6 +3191,7 @@ impl SseEncode for crate::api::sync::SyncDeviceInfo {
         <String>::sse_encode(self.name, serializer);
         <bool>::sse_encode(self.online, serializer);
         <i64>::sse_encode(self.last_seen_ms, serializer);
+        <i64>::sse_encode(self.registered_at_ms, serializer);
         <Vec<String>>::sse_encode(self.subscribed_categories, serializer);
         <bool>::sse_encode(self.is_self, serializer);
     }
@@ -3207,6 +3238,14 @@ impl SseEncode for crate::api::sync::SyncStatusSnapshot {
         <u64>::sse_encode(self.library_changed_seq, serializer);
         <u64>::sse_encode(self.remote_state_revision, serializer);
         <Option<String>>::sse_encode(self.remote_state_json, serializer);
+        <u32>::sse_encode(self.active_download_count, serializer);
+        <u32>::sse_encode(self.active_upload_count, serializer);
+        <u64>::sse_encode(self.download_done_bytes, serializer);
+        <u64>::sse_encode(self.download_total_bytes, serializer);
+        <String>::sse_encode(self.download_route_kind, serializer);
+        <u64>::sse_encode(self.upload_done_bytes, serializer);
+        <u64>::sse_encode(self.upload_total_bytes, serializer);
+        <String>::sse_encode(self.upload_route_kind, serializer);
     }
 }
 
@@ -3217,6 +3256,7 @@ impl SseEncode for crate::api::sync::SyncTransferItem {
         <String>::sse_encode(self.category, serializer);
         <String>::sse_encode(self.title, serializer);
         <String>::sse_encode(self.rel_path, serializer);
+        <String>::sse_encode(self.direction, serializer);
         <String>::sse_encode(self.state, serializer);
         <u64>::sse_encode(self.transferred_bytes, serializer);
         <u64>::sse_encode(self.total_bytes, serializer);

@@ -166,6 +166,7 @@ class SyncDeviceInfo {
   final String name;
   final bool online;
   final PlatformInt64 lastSeenMs;
+  final PlatformInt64 registeredAtMs;
   final List<String> subscribedCategories;
   final bool isSelf;
 
@@ -174,6 +175,7 @@ class SyncDeviceInfo {
     required this.name,
     required this.online,
     required this.lastSeenMs,
+    required this.registeredAtMs,
     required this.subscribedCategories,
     required this.isSelf,
   });
@@ -184,6 +186,7 @@ class SyncDeviceInfo {
       name.hashCode ^
       online.hashCode ^
       lastSeenMs.hashCode ^
+      registeredAtMs.hashCode ^
       subscribedCategories.hashCode ^
       isSelf.hashCode;
 
@@ -196,6 +199,7 @@ class SyncDeviceInfo {
           name == other.name &&
           online == other.online &&
           lastSeenMs == other.lastSeenMs &&
+          registeredAtMs == other.registeredAtMs &&
           subscribedCategories == other.subscribedCategories &&
           isSelf == other.isSelf;
 }
@@ -291,6 +295,18 @@ class SyncStatusSnapshot {
   final BigInt libraryChangedSeq;
   final BigInt remoteStateRevision;
   final String? remoteStateJson;
+  final int activeDownloadCount;
+  final int activeUploadCount;
+  final BigInt downloadDoneBytes;
+  final BigInt downloadTotalBytes;
+
+  /// "direct" | "relay" | ""
+  final String downloadRouteKind;
+  final BigInt uploadDoneBytes;
+  final BigInt uploadTotalBytes;
+
+  /// "direct" | "relay" | ""
+  final String uploadRouteKind;
 
   const SyncStatusSnapshot({
     required this.running,
@@ -308,6 +324,14 @@ class SyncStatusSnapshot {
     required this.libraryChangedSeq,
     required this.remoteStateRevision,
     this.remoteStateJson,
+    required this.activeDownloadCount,
+    required this.activeUploadCount,
+    required this.downloadDoneBytes,
+    required this.downloadTotalBytes,
+    required this.downloadRouteKind,
+    required this.uploadDoneBytes,
+    required this.uploadTotalBytes,
+    required this.uploadRouteKind,
   });
 
   static Future<SyncStatusSnapshot> default_() =>
@@ -329,7 +353,15 @@ class SyncStatusSnapshot {
       transferTasks.hashCode ^
       libraryChangedSeq.hashCode ^
       remoteStateRevision.hashCode ^
-      remoteStateJson.hashCode;
+      remoteStateJson.hashCode ^
+      activeDownloadCount.hashCode ^
+      activeUploadCount.hashCode ^
+      downloadDoneBytes.hashCode ^
+      downloadTotalBytes.hashCode ^
+      downloadRouteKind.hashCode ^
+      uploadDoneBytes.hashCode ^
+      uploadTotalBytes.hashCode ^
+      uploadRouteKind.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -350,7 +382,15 @@ class SyncStatusSnapshot {
           transferTasks == other.transferTasks &&
           libraryChangedSeq == other.libraryChangedSeq &&
           remoteStateRevision == other.remoteStateRevision &&
-          remoteStateJson == other.remoteStateJson;
+          remoteStateJson == other.remoteStateJson &&
+          activeDownloadCount == other.activeDownloadCount &&
+          activeUploadCount == other.activeUploadCount &&
+          downloadDoneBytes == other.downloadDoneBytes &&
+          downloadTotalBytes == other.downloadTotalBytes &&
+          downloadRouteKind == other.downloadRouteKind &&
+          uploadDoneBytes == other.uploadDoneBytes &&
+          uploadTotalBytes == other.uploadTotalBytes &&
+          uploadRouteKind == other.uploadRouteKind;
 }
 
 class SyncTransferItem {
@@ -359,7 +399,10 @@ class SyncTransferItem {
   final String title;
   final String relPath;
 
-  /// "downloading" | "queued" | "completed" | "offline" | "wifi_wait" | "failed"
+  /// "download" | "upload"
+  final String direction;
+
+  /// "downloading" | "uploading" | "queued" | "completed" | "offline" | "wifi_wait" | "failed"
   final String state;
   final BigInt transferredBytes;
   final BigInt totalBytes;
@@ -376,6 +419,7 @@ class SyncTransferItem {
     required this.category,
     required this.title,
     required this.relPath,
+    required this.direction,
     required this.state,
     required this.transferredBytes,
     required this.totalBytes,
@@ -392,6 +436,7 @@ class SyncTransferItem {
       category.hashCode ^
       title.hashCode ^
       relPath.hashCode ^
+      direction.hashCode ^
       state.hashCode ^
       transferredBytes.hashCode ^
       totalBytes.hashCode ^
@@ -410,6 +455,7 @@ class SyncTransferItem {
           category == other.category &&
           title == other.title &&
           relPath == other.relPath &&
+          direction == other.direction &&
           state == other.state &&
           transferredBytes == other.transferredBytes &&
           totalBytes == other.totalBytes &&

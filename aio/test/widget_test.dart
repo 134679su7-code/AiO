@@ -1,6 +1,10 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/features/sync/sync_controller.dart';
+import 'package:aio/features/sync/sync_ring_button.dart';
+import 'package:aio/src/rust/api/sync.dart';
 
 void main() {
   test('GlobalSettings defaults match AiO design spec and exclude device-only keys', () {
@@ -63,5 +67,126 @@ void main() {
     expect(phone.device.desktopDropBehavior, 'ask');
     expect(phone.device.syncComics, true);
     expect(phone.device.lastAppliedStateRevision, 3);
+  });
+
+  testWidgets('SyncRingButton renders all cloud and bidirectional transfer states cleanly',
+      (tester) async {
+    final appState = AioAppState();
+    final sync = SyncController(appState);
+
+    Future<void> pumpDial() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: SyncRingButton(
+                appState: appState,
+                sync: sync,
+                onTap: () {},
+                size: 42,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    // 1. No cloud (gray dot)
+    await pumpDial();
+    expect(find.byType(SyncRingButton), findsOneWidget);
+
+    // 2. Cloud enabled, disconnected (red dot + reconnecting arc)
+    appState.device = appState.device.copyWith(
+      syncEnabled: true,
+      syncServerUrl: 'http://127.0.0.1:18443',
+      syncRelayUrl: 'http://127.0.0.1:18444',
+      familyKey: 'testkey',
+    );
+    sync.status = SyncStatusSnapshot(
+      running: true,
+      phase: 'connecting',
+      wsConnected: false,
+      nodeId: '',
+      irohSecretKeyHex: '',
+      lastSyncMs: 0,
+      devices: const [],
+      pendingOfflineItems: const [],
+      transferTasks: const [],
+      libraryChangedSeq: BigInt.zero,
+      remoteStateRevision: BigInt.zero,
+      activeDownloadCount: 0,
+      activeUploadCount: 0,
+      downloadDoneBytes: BigInt.zero,
+      downloadTotalBytes: BigInt.zero,
+      downloadRouteKind: '',
+      uploadDoneBytes: BigInt.zero,
+      uploadTotalBytes: BigInt.zero,
+      uploadRouteKind: '',
+    );
+    await pumpDial();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // 3. Connected + bidirectional upload (P2P) & download (Relay) with 6 registered devices (5-dot cap)
+    sync.status = SyncStatusSnapshot(
+      running: true,
+      phase: 'syncing',
+      wsConnected: true,
+      nodeId: 'node_pc',
+      irohSecretKeyHex: '',
+      lastSyncMs: 1000,
+      devices: [
+        for (var i = 0; i < 6; i++)
+          SyncDeviceInfo(
+            deviceId: 'dev_$i',
+            name: 'Device $i',
+            online: i.isEven,
+            lastSeenMs: 1000 + i,
+            registeredAtMs: 500 + i * 10,
+            subscribedCategories: const ['novel', 'comic', 'music'],
+            isSelf: i == 0,
+          ),
+      ],
+      pendingOfflineItems: const [],
+      transferTasks: const [],
+      libraryChangedSeq: BigInt.zero,
+      remoteStateRevision: BigInt.zero,
+      activeDownloadCount: 2,
+      activeUploadCount: 1,
+      downloadDoneBytes: BigInt.from(400),
+      downloadTotalBytes: BigInt.from(1000),
+      downloadRouteKind: 'relay',
+      uploadDoneBytes: BigInt.from(250),
+      uploadTotalBytes: BigInt.from(500),
+      uploadRouteKind: 'direct',
+    );
+    await pumpDial();
+    await tester.pump(const Duration(milliseconds: 350));
+
+    // Cleanly transition back to idle green dot (animation stops cleanly)
+    sync.status = SyncStatusSnapshot(
+      running: true,
+      phase: 'idle',
+      wsConnected: true,
+      nodeId: 'node_pc',
+      irohSecretKeyHex: '',
+      lastSyncMs: 2000,
+      devices: sync.status.devices,
+      pendingOfflineItems: const [],
+      transferTasks: const [],
+      libraryChangedSeq: BigInt.zero,
+      remoteStateRevision: BigInt.zero,
+      activeDownloadCount: 0,
+      activeUploadCount: 0,
+      downloadDoneBytes: BigInt.zero,
+      downloadTotalBytes: BigInt.zero,
+      downloadRouteKind: '',
+      uploadDoneBytes: BigInt.zero,
+      uploadTotalBytes: BigInt.zero,
+      uploadRouteKind: '',
+    );
+    await pumpDial();
+    await tester.pumpAndSettle();
+
+    sync.dispose();
   });
 }

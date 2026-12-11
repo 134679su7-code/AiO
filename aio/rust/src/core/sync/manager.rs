@@ -33,6 +33,8 @@ struct DeviceRecordWire {
     subscribed_categories: Vec<String>,
     online: bool,
     last_seen_ms: i64,
+    #[serde(default)]
+    registered_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,6 +231,231 @@ pub fn get_status() -> SyncStatusSnapshot {
         .unwrap_or_default()
 }
 
+#[derive(Debug, Clone)]
+struct ActiveUploadState {
+    sent_bytes: u64,
+    total_bytes: u64,
+    route_kind: String,
+}
+
+#[derive(Default)]
+struct UploadTracker {
+    active: HashMap<String, ActiveUploadState>,
+    burst_done: u64,
+    burst_total: u64,
+    last_finished: Option<Instant>,
+}
+
+fn infer_category_and_title(rel_path: &str) -> (String, String) {
+    let norm = rel_path.replace('\\', "/");
+    let trimmed = norm.trim_matches('/');
+    let first = trimmed.split('/').next().unwrap_or("");
+    let category = match first.to_lowercase().as_str() {
+        "novels" | "小说" => "novel",
+        "comics" | "漫画" => "comic",
+        "music" | "音乐" => "music",
+        _ => "",
+    }
+    .to_string();
+
+    let p = Path::new(trimmed);
+    let title = p
+        .file_stem()
+        .or_else(|| p.file_name())
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| trimmed.to_string());
+    (category, title)
+}
+
+fn pick_upload_route(active: &HashMap<String, ActiveUploadState>) -> String {
+    let mut found_direct = false;
+    for st in active.values() {
+        if st.route_kind == "relay" {
+            return "relay".to_string();
+        }
+        if st.route_kind == "direct" {
+            found_direct = true;
+        }
+    }
+    if found_direct {
+        "direct".to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn handle_upload_event(
+    ev: p2p::UploadEvent,
+    tracker: &Arc<Mutex<UploadTracker>>,
+    peer_names: &Arc<std::sync::RwLock<HashMap<String, String>>>,
+) {
+    let Ok(mut tr) = tracker.lock() else { return };
+    match ev {
+        p2p::UploadEvent::Started {
+            transfer_id,
+            remote_node_id,
+            rel_path,
+            total_bytes,
+            resumed_offset,
+            route_kind,
+        } => {
+            if tr.active.is_empty() {
+                let expired = tr
+                    .last_finished
+                    .map(|t| t.elapsed() > Duration::from_millis(2500))
+                    .unwrap_or(true);
+                if expired {
+                    tr.burst_done = 0;
+                    tr.burst_total = 0;
+                }
+            }
+            tr.active.insert(
+                transfer_id.clone(),
+                ActiveUploadState {
+                    sent_bytes: resumed_offset,
+                    total_bytes,
+                    route_kind: route_kind.clone(),
+                },
+            );
+            let peer_name = peer_names
+                .read()
+                .ok()
+                .and_then(|m| m.get(&remote_node_id).cloned())
+                .unwrap_or_else(|| "其他设备".to_string());
+            let (category, title) = infer_category_and_title(&rel_path);
+            let active_count = tr.active.len() as u32;
+            let done_sum: u64 =
+                tr.burst_done + tr.active.values().map(|a| a.sent_bytes).sum::<u64>();
+            let total_sum: u64 =
+                tr.burst_total + tr.active.values().map(|a| a.total_bytes).sum::<u64>();
+            let agg_route = pick_upload_route(&tr.active);
+            drop(tr);
+
+            update_status(|s| {
+                s.active_upload_count = active_count;
+                s.upload_done_bytes = done_sum;
+                s.upload_total_bytes = total_sum.max(done_sum);
+                s.upload_route_kind = agg_route;
+                s.transfer_tasks.retain(|t| t.item_id != transfer_id);
+                s.transfer_tasks.insert(
+                    0,
+                    SyncTransferItem {
+                        item_id: transfer_id,
+                        category,
+                        title,
+                        rel_path,
+                        direction: "upload".to_string(),
+                        state: "uploading".to_string(),
+                        transferred_bytes: resumed_offset,
+                        total_bytes,
+                        speed_bps: 0,
+                        source_device: peer_name,
+                        route_kind,
+                        error: None,
+                        updated_at_ms: util::now_ms(),
+                    },
+                );
+            });
+        }
+        p2p::UploadEvent::Progress {
+            transfer_id,
+            sent_bytes,
+            total_bytes,
+            speed_bps,
+            route_kind,
+        } => {
+            if let Some(entry) = tr.active.get_mut(&transfer_id) {
+                entry.sent_bytes = sent_bytes;
+                if total_bytes > 0 {
+                    entry.total_bytes = total_bytes;
+                }
+                if !route_kind.is_empty() {
+                    entry.route_kind = route_kind.clone();
+                }
+            }
+            let active_count = tr.active.len() as u32;
+            let done_sum: u64 =
+                tr.burst_done + tr.active.values().map(|a| a.sent_bytes).sum::<u64>();
+            let total_sum: u64 =
+                tr.burst_total + tr.active.values().map(|a| a.total_bytes).sum::<u64>();
+            let agg_route = pick_upload_route(&tr.active);
+            drop(tr);
+
+            update_status(|s| {
+                s.active_upload_count = active_count;
+                s.upload_done_bytes = done_sum;
+                s.upload_total_bytes = total_sum.max(done_sum);
+                s.upload_route_kind = agg_route;
+                if let Some(t) = s.transfer_tasks.iter_mut().find(|t| t.item_id == transfer_id) {
+                    t.transferred_bytes = sent_bytes;
+                    if total_bytes > 0 {
+                        t.total_bytes = total_bytes;
+                    }
+                    t.speed_bps = speed_bps;
+                    if !route_kind.is_empty() {
+                        t.route_kind = route_kind;
+                    }
+                    t.updated_at_ms = util::now_ms();
+                }
+            });
+        }
+        p2p::UploadEvent::Finished {
+            transfer_id,
+            ok,
+            sent_bytes,
+            total_bytes,
+            route_kind,
+            error,
+        } => {
+            tr.active.remove(&transfer_id);
+            if ok {
+                let completed_sz = total_bytes.max(sent_bytes);
+                tr.burst_done += completed_sz;
+                tr.burst_total += completed_sz;
+            }
+            tr.last_finished = Some(Instant::now());
+            let active_count = tr.active.len() as u32;
+            let (done_sum, total_sum, agg_route) = if active_count == 0 {
+                (0u64, 0u64, String::new())
+            } else {
+                let d = tr.burst_done + tr.active.values().map(|a| a.sent_bytes).sum::<u64>();
+                let t = tr.burst_total + tr.active.values().map(|a| a.total_bytes).sum::<u64>();
+                (d, t.max(d), pick_upload_route(&tr.active))
+            };
+            drop(tr);
+
+            update_status(|s| {
+                s.active_upload_count = active_count;
+                s.upload_done_bytes = done_sum;
+                s.upload_total_bytes = total_sum;
+                s.upload_route_kind = agg_route;
+                if let Some(t) = s.transfer_tasks.iter_mut().find(|t| t.item_id == transfer_id) {
+                    t.state = if ok {
+                        "completed".to_string()
+                    } else {
+                        "failed".to_string()
+                    };
+                    t.transferred_bytes = if ok {
+                        total_bytes.max(sent_bytes)
+                    } else {
+                        sent_bytes
+                    };
+                    if total_bytes > 0 {
+                        t.total_bytes = total_bytes;
+                    }
+                    t.speed_bps = 0;
+                    if !route_kind.is_empty() {
+                        t.route_kind = route_kind;
+                    }
+                    t.error = error;
+                    t.updated_at_ms = util::now_ms();
+                }
+            });
+        }
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Public Sync Control Functions
 // ─────────────────────────────────────────────────────────────────────────────
@@ -379,6 +606,8 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let trigger_notify = Arc::new(Notify::new());
         let trusted_peers = Arc::new(RwLock::new(HashSet::<String>::new()));
+        let peer_names = Arc::new(std::sync::RwLock::new(HashMap::<String, String>::new()));
+        let upload_tracker = Arc::new(Mutex::new(UploadTracker::default()));
         p2p::cleanup_stale_tmp(Path::new(&config_for_rt.library_root));
         let manifest = load_local_manifest(&config_for_rt.config_dir);
         let manifest_lock = Arc::new(Mutex::new(manifest));
@@ -392,6 +621,14 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
             s.active_transfer = None;
             s.last_error = None;
             s.warning = None;
+            s.active_download_count = 0;
+            s.active_upload_count = 0;
+            s.download_done_bytes = 0;
+            s.download_total_bytes = 0;
+            s.download_route_kind.clear();
+            s.upload_done_bytes = 0;
+            s.upload_total_bytes = 0;
+            s.upload_route_kind.clear();
             if s.remote_state_revision < config_for_rt.last_applied_state_revision {
                 s.remote_state_revision = config_for_rt.last_applied_state_revision;
             }
@@ -416,11 +653,14 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
         }
 
         // Spawn iroh incoming P2P/relay file-serving loop (inside Tokio runtime)
+        let upload_tracker_cb = upload_tracker.clone();
+        let peer_names_cb = peer_names.clone();
         let accept_handle = p2p::spawn_accept_loop(
             endpoint.clone(),
             PathBuf::from(&config_for_rt.library_root),
             trusted_peers.clone(),
             Some(trigger_notify.clone()),
+            Arc::new(move |ev| handle_upload_event(ev, &upload_tracker_cb, &peer_names_cb)),
         );
 
         // Spawn WebSocket listener + reconnect loop
@@ -434,7 +674,7 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
         let sync_session = session.clone();
         let mut sync_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            run_sync_loop(sync_session, trusted_peers, &mut sync_shutdown).await;
+            run_sync_loop(sync_session, trusted_peers, peer_names, &mut sync_shutdown).await;
             accept_handle.abort();
         });
 
@@ -604,6 +844,14 @@ fn revoke_self_session(session: &Arc<ActiveSession>) {
         s.ws_connected = false;
         s.phase = "revoked".to_string();
         s.active_transfer = None;
+        s.active_download_count = 0;
+        s.active_upload_count = 0;
+        s.download_done_bytes = 0;
+        s.download_total_bytes = 0;
+        s.download_route_kind.clear();
+        s.upload_done_bytes = 0;
+        s.upload_total_bytes = 0;
+        s.upload_route_kind.clear();
         s.last_error = Some("本机已被其他设备注销".to_string());
     });
 }
@@ -782,6 +1030,7 @@ async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Recei
 async fn run_sync_loop(
     session: Arc<ActiveSession>,
     trusted_peers: Arc<RwLock<HashSet<String>>>,
+    peer_names: Arc<std::sync::RwLock<HashMap<String, String>>>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
     let mut last_addr_json = String::new();
@@ -815,13 +1064,17 @@ async fn run_sync_loop(
             }
         }
 
-        if let Err(e) = perform_sync_cycle(&session, &trusted_peers).await {
+        if let Err(e) = perform_sync_cycle(&session, &trusted_peers, &peer_names).await {
             if *shutdown_rx.borrow() {
                 break;
             }
             update_status(|s| {
                 s.phase = "error".to_string();
                 s.active_transfer = None;
+                s.active_download_count = 0;
+                s.download_done_bytes = 0;
+                s.download_total_bytes = 0;
+                s.download_route_kind.clear();
                 s.last_error = Some(e.to_string());
             });
         }
@@ -835,6 +1088,7 @@ async fn run_sync_loop(
 async fn perform_sync_cycle(
     session: &Arc<ActiveSession>,
     trusted_peers: &Arc<RwLock<HashSet<String>>>,
+    peer_names: &Arc<std::sync::RwLock<HashMap<String, String>>>,
 ) -> Result<()> {
     let cfg = &session.config;
     let lib_root = PathBuf::from(&cfg.library_root);
@@ -942,6 +1196,11 @@ async fn perform_sync_cycle(
         let name = crypto::decrypt_str(&cfg.family_key, &dev.enc_name)
             .unwrap_or_else(|_| "未知设备".to_string());
         device_name_map.insert(dev.device_id.clone(), name.clone());
+        if !dev.node_id.is_empty() {
+            if let Ok(mut pm) = peer_names.write() {
+                pm.insert(dev.node_id.clone(), name.clone());
+            }
+        }
 
         if dev.online && dev.device_id != cfg.device_id {
             if let Ok(plain_addr) = crypto::decrypt_str(&cfg.family_key, &dev.iroh_addr_json) {
@@ -956,6 +1215,11 @@ async fn perform_sync_cycle(
             name,
             online: dev.online,
             last_seen_ms: dev.last_seen_ms,
+            registered_at_ms: if dev.registered_at_ms > 0 {
+                dev.registered_at_ms
+            } else {
+                dev.last_seen_ms
+            },
             subscribed_categories: dev.subscribed_categories.clone(),
             is_self: dev.device_id == cfg.device_id,
         });
@@ -1122,6 +1386,7 @@ async fn perform_sync_cycle(
                 category: item.category.clone(),
                 title: meta.title.clone(),
                 rel_path: meta.rel_path.clone(),
+                direction: "download".to_string(),
                 state: "wifi_wait".to_string(),
                 transferred_bytes: 0,
                 total_bytes: item.size_bytes,
@@ -1143,13 +1408,28 @@ async fn perform_sync_cycle(
 
     // Update devices, offline list, and initialize full download-style transfer queue before pulling
     let now_ts = util::now_ms();
+    let mut batch_download_total: u64 = pull_jobs.iter().map(|j| j.item.size_bytes).sum();
+    let mut batch_download_completed: u64 = 0;
+    let mut remaining_downloads: u32 = pull_jobs.len() as u32;
+
     update_status(|s| {
         s.devices = device_infos.clone();
         s.pending_offline_items = pending_offline.clone();
         if tombstone_mutated {
             s.library_changed_seq += 1;
         }
-        // Retain up to 25 recently completed items from this session
+        s.active_download_count = remaining_downloads;
+        s.download_done_bytes = 0;
+        s.download_total_bytes = batch_download_total;
+        s.download_route_kind.clear();
+
+        // Preserve any active live uploads and up to 25 recently completed items from this session
+        let active_uploads: Vec<SyncTransferItem> = s
+            .transfer_tasks
+            .iter()
+            .filter(|t| t.direction == "upload" && t.state == "uploading")
+            .cloned()
+            .collect();
         let mut recent_completed: Vec<SyncTransferItem> = s
             .transfer_tasks
             .iter()
@@ -1158,7 +1438,7 @@ async fn perform_sync_cycle(
             .collect();
         recent_completed.truncate(25);
 
-        let mut next_tasks: Vec<SyncTransferItem> = Vec::new();
+        let mut next_tasks: Vec<SyncTransferItem> = active_uploads;
         for job in &pull_jobs {
             let primary_source = job
                 .online_holders
@@ -1170,6 +1450,7 @@ async fn perform_sync_cycle(
                 category: job.item.category.clone(),
                 title: job.meta.title.clone(),
                 rel_path: job.meta.rel_path.clone(),
+                direction: "download".to_string(),
                 state: "queued".to_string(),
                 transferred_bytes: 0,
                 total_bytes: job.item.size_bytes,
@@ -1186,6 +1467,7 @@ async fn perform_sync_cycle(
                 category: off.category.clone(),
                 title: off.title.clone(),
                 rel_path: off.rel_path.clone(),
+                direction: "download".to_string(),
                 state: "offline".to_string(),
                 transferred_bytes: 0,
                 total_bytes: off.size_bytes,
@@ -1224,7 +1506,11 @@ async fn perform_sync_cycle(
 
         if healthy_holders.is_empty() {
             // Peer exited mid-batch: fail fast in 0ms and move remaining items cleanly to offline queue
+            remaining_downloads = remaining_downloads.saturating_sub(1);
+            batch_download_total = batch_download_total.saturating_sub(item.size_bytes);
             update_status(|s| {
+                s.active_download_count = remaining_downloads;
+                s.download_total_bytes = batch_download_total.max(batch_download_completed);
                 if let Some(t) = s.transfer_tasks.iter_mut().find(|t| t.item_id == item.item_id) {
                     t.state = "offline".to_string();
                     t.speed_bps = 0;
@@ -1264,6 +1550,9 @@ async fn perform_sync_cycle(
         for (holder_id, holder_name, peer_addr_json) in &healthy_holders {
             let item_id_cb = item.item_id.clone();
             let holder_cb = holder_name.clone();
+            let base_done = batch_download_completed;
+            let base_total = batch_download_total;
+            let orig_item_size = item.size_bytes;
             update_status(|s| {
                 if let Some(t) = s.transfer_tasks.iter_mut().find(|t| t.item_id == item_id_cb) {
                     t.source_device = holder_cb.clone();
@@ -1282,7 +1571,17 @@ async fn perform_sync_cycle(
                 item.is_dir,
                 meta.sidecars.clone(),
                 |done_bytes, total_bytes, speed_bps, route_kind| {
+                    let effective_item_total = if total_bytes > 0 { total_bytes } else { orig_item_size };
+                    let adjusted_batch_total = base_total
+                        .saturating_sub(orig_item_size)
+                        .saturating_add(effective_item_total);
+                    let agg_done = base_done.saturating_add(done_bytes);
                     update_status(|s| {
+                        s.download_done_bytes = agg_done;
+                        s.download_total_bytes = adjusted_batch_total.max(agg_done);
+                        if !route_kind.is_empty() {
+                            s.download_route_kind = route_kind.to_string();
+                        }
                         if let Some(t) =
                             s.transfer_tasks.iter_mut().find(|t| t.item_id == item_id_cb)
                         {
@@ -1317,7 +1616,9 @@ async fn perform_sync_cycle(
             }
         }
 
+        remaining_downloads = remaining_downloads.saturating_sub(1);
         if pulled {
+            batch_download_completed = batch_download_completed.saturating_add(item.size_bytes);
             let mod_ms = fs::metadata(&target_abs)
                 .map(|m| util::modified_ms(&m))
                 .unwrap_or_else(|_| util::now_ms());
@@ -1345,6 +1646,9 @@ async fn perform_sync_cycle(
             // Immediately mark completed & bump library_changed_seq so UI displays this item right away
             update_status(|s| {
                 s.library_changed_seq += 1;
+                s.active_download_count = remaining_downloads;
+                s.download_done_bytes = batch_download_completed;
+                s.download_total_bytes = batch_download_total.max(batch_download_completed);
                 if let Some(t) = s.transfer_tasks.iter_mut().find(|t| t.item_id == item.item_id) {
                     t.state = "completed".to_string();
                     t.transferred_bytes = t.total_bytes.max(item.size_bytes);
@@ -1369,12 +1673,15 @@ async fn perform_sync_cycle(
                 .send()
                 .await;
         } else {
+            batch_download_total = batch_download_total.saturating_sub(item.size_bytes);
             let all_dead = job
                 .online_holders
                 .iter()
                 .all(|(h_id, _, _)| dead_peers.contains(h_id));
             let err_text = last_err_msg.unwrap_or_else(|| "对端响应超时，点击重试".to_string());
             update_status(|s| {
+                s.active_download_count = remaining_downloads;
+                s.download_total_bytes = batch_download_total.max(batch_download_completed);
                 if let Some(t) = s.transfer_tasks.iter_mut().find(|t| t.item_id == item.item_id) {
                     if all_dead {
                         t.state = "offline".to_string();
@@ -1401,6 +1708,10 @@ async fn perform_sync_cycle(
     update_status(|s| {
         s.phase = "idle".to_string();
         s.active_transfer = None;
+        s.active_download_count = 0;
+        s.download_done_bytes = 0;
+        s.download_total_bytes = 0;
+        s.download_route_kind.clear();
         s.last_sync_ms = util::now_ms();
         s.devices = device_infos;
         s.pending_offline_items = pending_offline;
@@ -1874,7 +2185,25 @@ mod tests {
             let ep_b = p2p::bind_iroh_endpoint(sk_b, &relay_url).await.unwrap();
 
             let trusted = Arc::new(RwLock::new(HashSet::from([ep_b.id().to_string()])));
-            let accept_handle = p2p::spawn_accept_loop(ep_a.clone(), dir_a.clone(), trusted, None);
+            let upload_events = Arc::new(Mutex::new(Vec::<String>::new()));
+            let ev_cb = upload_events.clone();
+            let accept_handle = p2p::spawn_accept_loop(
+                ep_a.clone(),
+                dir_a.clone(),
+                trusted,
+                None,
+                Arc::new(move |ev| {
+                    if let Ok(mut list) = ev_cb.lock() {
+                        match ev {
+                            p2p::UploadEvent::Started { .. } => list.push("started".into()),
+                            p2p::UploadEvent::Progress { .. } => list.push("progress".into()),
+                            p2p::UploadEvent::Finished { ok, .. } => {
+                                list.push(if ok { "ok".into() } else { "err".into() });
+                            }
+                        }
+                    }
+                }),
+            );
 
             let addr_a_json = serde_json::to_string(&ep_a.addr()).unwrap();
             p2p::pull_item_from_peer(
@@ -1898,6 +2227,72 @@ mod tests {
         let pulled_bytes = fs::read(dir_b.join("Novels").join("test_book.txt")).unwrap();
         assert_eq!(pulled_bytes, payload.as_bytes());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn upload_tracker_tracks_active_and_resets_cleanly() {
+        let tracker = Arc::new(Mutex::new(UploadTracker::default()));
+        let peers = Arc::new(std::sync::RwLock::new(HashMap::from([(
+            "node_phone".to_string(),
+            "Android Phone".to_string(),
+        )])));
+
+        handle_upload_event(
+            p2p::UploadEvent::Started {
+                transfer_id: "up_test_1".into(),
+                remote_node_id: "node_phone".into(),
+                rel_path: "Music/DemoSong.flac".into(),
+                total_bytes: 1000,
+                resumed_offset: 0,
+                route_kind: "direct".into(),
+            },
+            &tracker,
+            &peers,
+        );
+        let s1 = get_status();
+        assert_eq!(s1.active_upload_count, 1);
+        assert_eq!(s1.upload_total_bytes, 1000);
+        assert_eq!(s1.upload_route_kind, "direct");
+
+        handle_upload_event(
+            p2p::UploadEvent::Progress {
+                transfer_id: "up_test_1".into(),
+                sent_bytes: 600,
+                total_bytes: 1000,
+                speed_bps: 500000,
+                route_kind: "relay".into(),
+            },
+            &tracker,
+            &peers,
+        );
+        let s2 = get_status();
+        assert_eq!(s2.upload_done_bytes, 600);
+        assert_eq!(s2.upload_route_kind, "relay");
+
+        handle_upload_event(
+            p2p::UploadEvent::Finished {
+                transfer_id: "up_test_1".into(),
+                ok: true,
+                sent_bytes: 1000,
+                total_bytes: 1000,
+                route_kind: "relay".into(),
+                error: None,
+            },
+            &tracker,
+            &peers,
+        );
+        let s3 = get_status();
+        assert_eq!(s3.active_upload_count, 0);
+        assert_eq!(s3.upload_done_bytes, 0);
+        assert_eq!(s3.upload_total_bytes, 0);
+        assert!(s3.upload_route_kind.is_empty());
+        let task = s3.transfer_tasks.iter().find(|t| t.item_id == "up_test_1").unwrap();
+        assert_eq!(task.direction, "upload");
+        assert_eq!(task.state, "completed");
+        assert_eq!(task.source_device, "Android Phone");
+        assert_eq!(task.category, "music");
+        assert_eq!(task.title, "DemoSong");
+        clear_completed_transfers();
     }
 
     #[test]

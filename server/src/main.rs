@@ -41,6 +41,9 @@ pub struct DeviceRecord {
     pub subscribed_categories: Vec<String>,
     pub online: bool,
     pub last_seen_ms: i64,
+    /// First registration timestamp (ms) preserved across reconnects for stable left-to-right ordering.
+    #[serde(default)]
+    pub registered_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,10 +190,17 @@ impl AppState {
         } else {
             PersistedStore::default()
         };
-        // Reset online flags cleanly on server restart
+        // Reset online flags cleanly on server restart & backfill legacy registration timestamps
         for room in store.rooms.values_mut() {
             for dev in room.devices.values_mut() {
                 dev.online = false;
+                if dev.registered_at_ms <= 0 {
+                    dev.registered_at_ms = if dev.last_seen_ms > 0 {
+                        dev.last_seen_ms
+                    } else {
+                        1
+                    };
+                }
             }
         }
         let http = reqwest::Client::builder()
@@ -277,9 +287,19 @@ struct SnapshotResponse {
     server_time_ms: i64,
 }
 
+fn sorted_devices(room: &RoomData) -> Vec<DeviceRecord> {
+    let mut devices: Vec<DeviceRecord> = room.devices.values().cloned().collect();
+    devices.sort_by(|a, b| {
+        a.registered_at_ms
+            .cmp(&b.registered_at_ms)
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
+    devices
+}
+
 fn build_snapshot(room: &RoomData) -> SnapshotResponse {
     SnapshotResponse {
-        devices: room.devices.values().cloned().collect(),
+        devices: sorted_devices(room),
         items: room.items.values().cloned().collect(),
         global_state: room.global_state.clone(),
         server_time_ms: now_ms(),
@@ -295,7 +315,7 @@ fn build_snapshot_for(room: &RoomData, requester_device_id: &str) -> SnapshotRes
         }
     });
     SnapshotResponse {
-        devices: room.devices.values().cloned().collect(),
+        devices: sorted_devices(room),
         items: room.items.values().cloned().collect(),
         global_state: gs,
         server_time_ms: now_ms(),
@@ -341,7 +361,7 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
         "service": "aio-coordinator",
-        "version": "0.3.2",
+        "version": "0.3.3",
         "update_proxy_enabled": state.github_repo.is_some(),
         "time_ms": now_ms(),
     }))
@@ -746,11 +766,13 @@ async fn register_device(
                 return Err(StatusCode::GONE);
             }
         }
-        let was_online = room
-            .devices
-            .get(&req.device_id)
-            .map(|d| d.online)
-            .unwrap_or(false);
+        let existing = room.devices.get(&req.device_id);
+        let was_online = existing.map(|d| d.online).unwrap_or(false);
+        let now = now_ms();
+        let registered_at_ms = existing
+            .map(|d| d.registered_at_ms)
+            .filter(|&ts| ts > 0)
+            .unwrap_or(now);
         room.devices.insert(
             req.device_id.clone(),
             DeviceRecord {
@@ -760,7 +782,8 @@ async fn register_device(
                 iroh_addr_json: req.iroh_addr_json,
                 subscribed_categories: req.subscribed_categories,
                 online: was_online,
-                last_seen_ms: now_ms(),
+                last_seen_ms: now,
+                registered_at_ms,
             },
         );
         build_snapshot_for(room, &req.device_id)
@@ -1347,7 +1370,26 @@ mod tests {
             subscribed_categories: vec![],
             online: true,
             last_seen_ms: 0,
+            registered_at_ms: 1000,
         }
+    }
+
+    #[test]
+    fn orders_devices_by_registration_time() {
+        let mut room = RoomData::default();
+        let mut d3 = mk_dev("tablet");
+        d3.registered_at_ms = 300;
+        let mut d1 = mk_dev("pc");
+        d1.registered_at_ms = 100;
+        let mut d2 = mk_dev("phone");
+        d2.registered_at_ms = 200;
+        room.devices.insert("tablet".into(), d3);
+        room.devices.insert("pc".into(), d1);
+        room.devices.insert("phone".into(), d2);
+
+        let snap = build_snapshot(&room);
+        let ids: Vec<&str> = snap.devices.iter().map(|d| d.device_id.as_str()).collect();
+        assert_eq!(ids, vec!["pc", "phone", "tablet"]);
     }
 
     #[test]
