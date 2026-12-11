@@ -328,6 +328,17 @@ bool FlutterWindow::OnCreate() {
         } else if (call.method_name() == "prepareExit") {
           this->RemoveTrayIcon();
           result->Success();
+        } else if (call.method_name() == "getAppVersion") {
+          flutter::EncodableMap info;
+          std::string ver_name = std::to_string(FLUTTER_VERSION_MAJOR) + "." +
+                                 std::to_string(FLUTTER_VERSION_MINOR) + "." +
+                                 std::to_string(FLUTTER_VERSION_PATCH);
+          info[flutter::EncodableValue("versionName")] =
+              flutter::EncodableValue(ver_name);
+          info[flutter::EncodableValue("versionCode")] =
+              flutter::EncodableValue(
+                  static_cast<int32_t>(FLUTTER_VERSION_BUILD));
+          result->Success(flutter::EncodableValue(info));
         } else if (call.method_name() == "launchUpdater") {
           bool ok = false;
           if (const auto* args =

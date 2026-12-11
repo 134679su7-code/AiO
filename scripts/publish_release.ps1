@@ -2,6 +2,7 @@ param(
     [string]$Notes = "AiO release update",
     [string]$NotesFile = "",
     [string]$WinSourceDir = "",
+    [string]$ApkSourcePath = "",
     [switch]$UploadToGitHub
 )
 
@@ -44,7 +45,34 @@ if (Test-Path $srcWin) {
 }
 
 $androidInfo = $null
+$defaultBuiltApk = Join-Path $repoRoot "aio\build\app\outputs\flutter-apk\app-release.apk"
+$srcApk = if ($ApkSourcePath -and (Test-Path $ApkSourcePath)) {
+    $ApkSourcePath
+} elseif (Test-Path $defaultBuiltApk) {
+    $defaultBuiltApk
+} else {
+    ""
+}
+if ($srcApk) {
+    New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+    Copy-Item -LiteralPath $srcApk -Destination $apkPath -Force
+    Write-Host "Synced fresh APK: $srcApk -> $apkPath" -ForegroundColor DarkCyan
+}
 if (Test-Path $apkPath) {
+    # Guard against ever uploading a stale APK whose embedded versionCode != pubspec versionCode
+    $sdkRoot = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { "D:\DevTools\Android\Sdk" }
+    $aapt2 = Get-ChildItem -Path (Join-Path $sdkRoot "build-tools") -Recurse -Filter "aapt2.exe" -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending | Select-Object -First 1
+    if ($aapt2) {
+        $badging = & $aapt2.FullName dump badging $apkPath 2>$null | Select-Object -First 1
+        if ($badging -match "versionCode='(\d+)'") {
+            $apkCode = [int]$Matches[1]
+            if ($apkCode -ne $versionCode) {
+                throw "APK versionCode ($apkCode) does NOT match pubspec.yaml versionCode ($versionCode)! Aborting release."
+            }
+            Write-Host "Verified APK embedded versionCode=$apkCode matches pubspec" -ForegroundColor Green
+        }
+    }
     $apkFile = Get-Item $apkPath
     $apkHash = (Get-FileHash -Algorithm SHA256 $apkPath).Hash.ToLowerInvariant()
     $androidInfo = @{

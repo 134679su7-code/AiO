@@ -12,7 +12,7 @@ import 'package:aio/src/rust/api/sync.dart' as rust_sync;
 
 class AioAppVersion {
   static const String fallbackVersionName = '1.0.0';
-  static const int fallbackVersionCode = 10;
+  static const int fallbackVersionCode = 12;
 }
 
 class AvailableUpdateInfo {
@@ -63,6 +63,7 @@ class UpdateController extends ChangeNotifier {
   int downloadedBytes = 0;
   int totalBytes = 0;
   int speedBps = 0;
+  bool _versionLoaded = false;
 
   UpdateController(this.appState);
 
@@ -90,9 +91,17 @@ class UpdateController extends ChangeNotifier {
   }
 
   Future<void> _loadInstalledVersion() async {
-    if (!Platform.isAndroid) return;
+    if (_versionLoaded) return;
+    _versionLoaded = true;
     try {
-      final map = await _channel.invokeMapMethod<String, dynamic>('getAppVersion');
+      final Map<String, dynamic>? map;
+      if (Platform.isAndroid) {
+        map = await _channel.invokeMapMethod<String, dynamic>('getAppVersion');
+      } else if (Platform.isWindows) {
+        map = await WindowChrome.getAppVersion();
+      } else {
+        map = null;
+      }
       if (map != null) {
         currentVersionName =
             (map['versionName'] as String?) ?? currentVersionName;
@@ -107,6 +116,7 @@ class UpdateController extends ChangeNotifier {
     bool silent = false,
     bool forceRefresh = false,
   }) async {
+    await _loadInstalledVersion();
     final d = appState.device;
     if (!d.syncEnabled || !d.hasCloudConfig) {
       if (!silent) {
@@ -187,8 +197,11 @@ class UpdateController extends ChangeNotifier {
           sizeBytes: (assetMap['size_bytes'] as num?)?.toInt() ?? 0,
           sha256: assetMap['sha256'] as String?,
         );
+        final sizeMb = availableUpdate!.sizeBytes > 0
+            ? ' · ${(availableUpdate!.sizeBytes / (1024 * 1024)).toStringAsFixed(1)} MB'
+            : '';
         phase = UpdatePhase.available;
-        statusMessage = '发现新版本 ${availableUpdate!.displayVersion}';
+        statusMessage = '当前 $currentVersionDisplay$sizeMb';
         notifyListeners();
       } else {
         availableUpdate = null;

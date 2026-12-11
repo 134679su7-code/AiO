@@ -45,6 +45,15 @@ class WindowChrome {
     } catch (_) {}
   }
 
+  static Future<Map<String, dynamic>?> getAppVersion() async {
+    if (!Platform.isWindows) return null;
+    try {
+      return await _channel.invokeMapMethod<String, dynamic>('getAppVersion');
+    } catch (_) {
+      return null;
+    }
+  }
+
   static Future<bool> launchWindowsUpdater({
     required String scriptPath,
     required String jobFile,
