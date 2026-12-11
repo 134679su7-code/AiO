@@ -1,7 +1,6 @@
 #ifndef RUNNER_WIN32_WINDOW_H_
 #define RUNNER_WIN32_WINDOW_H_
 
-#include <winsock2.h>
 #include <windows.h>
 #include <shellapi.h>
 
@@ -98,7 +97,7 @@ class Win32Window {
   // Called when Destroy is called.
   virtual void OnDestroy();
 
-  // Called when the user selects "退出 AiO" from the system tray menu.
+  // Called when the user selects exit from the system tray menu.
   virtual void OnTrayExitRequested();
 
  private:

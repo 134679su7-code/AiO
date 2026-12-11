@@ -110,7 +110,8 @@ class MainActivity : AudioServiceActivity() {
                                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
                             )
                         // Android VPN over home Wi-Fi often flags activeNetwork as metered; check underlying Wi-Fi too
-                        val anyUnmeteredWifi = if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        val anyUnmeteredWifi = if (cm != null && caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                            @Suppress("DEPRECATION")
                             cm.allNetworks.any { net ->
                                 val c = cm.getNetworkCapabilities(net)
                                 c != null && c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
