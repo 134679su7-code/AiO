@@ -113,6 +113,13 @@ pub fn get_novel_cover(
     novel::get_novel_cover_bytes(&abs_path, &format, cover_path)
 }
 
+pub fn get_novel_epub_image(
+    abs_path: String,
+    image_href: String,
+) -> Result<Option<Vec<u8>>> {
+    novel::get_epub_image_bytes(&abs_path, &image_href)
+}
+
 pub fn search_novel_text(
     abs_path: String,
     format: String,

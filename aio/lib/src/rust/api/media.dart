@@ -62,6 +62,14 @@ Future<Uint8List?> getNovelCover({
   coverPath: coverPath,
 );
 
+Future<Uint8List?> getNovelEpubImage({
+  required String absPath,
+  required String imageHref,
+}) => RustLib.instance.api.crateApiMediaGetNovelEpubImage(
+  absPath: absPath,
+  imageHref: imageHref,
+);
+
 Future<List<NovelSearchMatch>> searchNovelText({
   required String absPath,
   required String format,

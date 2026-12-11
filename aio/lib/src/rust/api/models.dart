@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 class ComicPageInfo {
   final int index;
@@ -354,15 +354,18 @@ class NovelChapterContent {
   final int index;
   final String title;
   final List<String> paragraphs;
+  final List<NovelContentBlock> blocks;
 
   const NovelChapterContent({
     required this.index,
     required this.title,
     required this.paragraphs,
+    required this.blocks,
   });
 
   @override
-  int get hashCode => index.hashCode ^ title.hashCode ^ paragraphs.hashCode;
+  int get hashCode =>
+      index.hashCode ^ title.hashCode ^ paragraphs.hashCode ^ blocks.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -371,7 +374,8 @@ class NovelChapterContent {
           runtimeType == other.runtimeType &&
           index == other.index &&
           title == other.title &&
-          paragraphs == other.paragraphs;
+          paragraphs == other.paragraphs &&
+          blocks == other.blocks;
 }
 
 class NovelChapterMeta {
@@ -396,6 +400,35 @@ class NovelChapterMeta {
           index == other.index &&
           title == other.title &&
           charCount == other.charCount;
+}
+
+class NovelContentBlock {
+  /// "text" | "image" | "heading"
+  final String kind;
+
+  /// Paragraph text (when kind == "text"/"heading") or resolved EPUB zip image href (when kind == "image")
+  final String value;
+
+  /// Optional image alt caption
+  final String alt;
+
+  const NovelContentBlock({
+    required this.kind,
+    required this.value,
+    required this.alt,
+  });
+
+  @override
+  int get hashCode => kind.hashCode ^ value.hashCode ^ alt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is NovelContentBlock &&
+          runtimeType == other.runtimeType &&
+          kind == other.kind &&
+          value == other.value &&
+          alt == other.alt;
 }
 
 class NovelItem {
@@ -460,17 +493,22 @@ class NovelItem {
 class NovelSearchMatch {
   final int chapterIndex;
   final String chapterTitle;
+  final int paragraphIndex;
   final String snippet;
 
   const NovelSearchMatch({
     required this.chapterIndex,
     required this.chapterTitle,
+    required this.paragraphIndex,
     required this.snippet,
   });
 
   @override
   int get hashCode =>
-      chapterIndex.hashCode ^ chapterTitle.hashCode ^ snippet.hashCode;
+      chapterIndex.hashCode ^
+      chapterTitle.hashCode ^
+      paragraphIndex.hashCode ^
+      snippet.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -479,22 +517,32 @@ class NovelSearchMatch {
           runtimeType == other.runtimeType &&
           chapterIndex == other.chapterIndex &&
           chapterTitle == other.chapterTitle &&
+          paragraphIndex == other.paragraphIndex &&
           snippet == other.snippet;
 }
 
 class NovelTocResult {
   final String title;
   final String author;
+  final String description;
+  final BigInt totalChars;
   final List<NovelChapterMeta> chapters;
 
   const NovelTocResult({
     required this.title,
     required this.author,
+    required this.description,
+    required this.totalChars,
     required this.chapters,
   });
 
   @override
-  int get hashCode => title.hashCode ^ author.hashCode ^ chapters.hashCode;
+  int get hashCode =>
+      title.hashCode ^
+      author.hashCode ^
+      description.hashCode ^
+      totalChars.hashCode ^
+      chapters.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -503,6 +551,8 @@ class NovelTocResult {
           runtimeType == other.runtimeType &&
           title == other.title &&
           author == other.author &&
+          description == other.description &&
+          totalChars == other.totalChars &&
           chapters == other.chapters;
 }
 

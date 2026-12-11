@@ -1479,6 +1479,17 @@ async fn perform_sync_cycle(
             None => false,
         };
         if already_have {
+            // Sync local revision upward if coordinator bumped revision (e.g. resurrection over old tombstone)
+            if let Some(local) = &local_entry_opt {
+                if item.revision > local.revision {
+                    if let Ok(mut mf) = session.manifest_lock.lock() {
+                        if let Some(e) = mf.entries.get_mut(&item.item_id) {
+                            e.revision = item.revision;
+                        }
+                        save_local_manifest(&cfg.config_dir, &mf);
+                    }
+                }
+            }
             continue;
         }
 

@@ -25,6 +25,10 @@ class GlobalSettings {
   final double novelFontSize;
   final double novelLineHeight;
   final double novelHorizontalPadding;
+  final double novelParagraphSpacing; // multiplier of fontSize (0.3 .. 1.4)
+  final bool novelFirstLineIndent;
+  final String novelPageMode; // 'scroll' | 'paged'
+  final bool novelShowStatusBar;
   final bool novelDualColumnWide;
   final String novelScriptMode; // 'original' | 'simplified' | 'traditional'
   final String comicDefaultMode; // 'webtoon' | 'single' | 'double'
@@ -38,6 +42,10 @@ class GlobalSettings {
     this.novelFontSize = 18.0,
     this.novelLineHeight = 1.85,
     this.novelHorizontalPadding = 22.0,
+    this.novelParagraphSpacing = 0.72,
+    this.novelFirstLineIndent = true,
+    this.novelPageMode = 'scroll',
+    this.novelShowStatusBar = true,
     this.novelDualColumnWide = false,
     this.novelScriptMode = 'original',
     this.comicDefaultMode = 'webtoon',
@@ -52,6 +60,10 @@ class GlobalSettings {
     double? novelFontSize,
     double? novelLineHeight,
     double? novelHorizontalPadding,
+    double? novelParagraphSpacing,
+    bool? novelFirstLineIndent,
+    String? novelPageMode,
+    bool? novelShowStatusBar,
     bool? novelDualColumnWide,
     String? novelScriptMode,
     String? comicDefaultMode,
@@ -65,6 +77,10 @@ class GlobalSettings {
       novelFontSize: novelFontSize ?? this.novelFontSize,
       novelLineHeight: novelLineHeight ?? this.novelLineHeight,
       novelHorizontalPadding: novelHorizontalPadding ?? this.novelHorizontalPadding,
+      novelParagraphSpacing: novelParagraphSpacing ?? this.novelParagraphSpacing,
+      novelFirstLineIndent: novelFirstLineIndent ?? this.novelFirstLineIndent,
+      novelPageMode: novelPageMode ?? this.novelPageMode,
+      novelShowStatusBar: novelShowStatusBar ?? this.novelShowStatusBar,
       novelDualColumnWide: novelDualColumnWide ?? this.novelDualColumnWide,
       novelScriptMode: novelScriptMode ?? this.novelScriptMode,
       comicDefaultMode: comicDefaultMode ?? this.comicDefaultMode,
@@ -80,6 +96,10 @@ class GlobalSettings {
         'novelFontSize': novelFontSize,
         'novelLineHeight': novelLineHeight,
         'novelHorizontalPadding': novelHorizontalPadding,
+        'novelParagraphSpacing': novelParagraphSpacing,
+        'novelFirstLineIndent': novelFirstLineIndent,
+        'novelPageMode': novelPageMode,
+        'novelShowStatusBar': novelShowStatusBar,
         'novelDualColumnWide': novelDualColumnWide,
         'novelScriptMode': novelScriptMode,
         'comicDefaultMode': comicDefaultMode,
@@ -97,6 +117,11 @@ class GlobalSettings {
       novelLineHeight: (json['novelLineHeight'] as num?)?.toDouble() ?? 1.85,
       novelHorizontalPadding:
           (json['novelHorizontalPadding'] as num?)?.toDouble() ?? 22.0,
+      novelParagraphSpacing:
+          (json['novelParagraphSpacing'] as num?)?.toDouble() ?? 0.72,
+      novelFirstLineIndent: (json['novelFirstLineIndent'] as bool?) ?? true,
+      novelPageMode: (json['novelPageMode'] as String?) ?? 'scroll',
+      novelShowStatusBar: (json['novelShowStatusBar'] as bool?) ?? true,
       novelDualColumnWide: (json['novelDualColumnWide'] as bool?) ?? false,
       novelScriptMode: (json['novelScriptMode'] as String?) ?? 'original',
       comicDefaultMode: (json['comicDefaultMode'] as String?) ?? 'webtoon',

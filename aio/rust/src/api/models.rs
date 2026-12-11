@@ -60,7 +60,19 @@ pub struct NovelChapterMeta {
 pub struct NovelTocResult {
     pub title: String,
     pub author: String,
+    pub description: String,
+    pub total_chars: u64,
     pub chapters: Vec<NovelChapterMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NovelContentBlock {
+    /// "text" | "image" | "heading"
+    pub kind: String,
+    /// Paragraph text (when kind == "text"/"heading") or resolved EPUB zip image href (when kind == "image")
+    pub value: String,
+    /// Optional image alt caption
+    pub alt: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,12 +80,14 @@ pub struct NovelChapterContent {
     pub index: u32,
     pub title: String,
     pub paragraphs: Vec<String>,
+    pub blocks: Vec<NovelContentBlock>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NovelSearchMatch {
     pub chapter_index: u32,
     pub chapter_title: String,
+    pub paragraph_index: u32,
     pub snippet: String,
 }
 

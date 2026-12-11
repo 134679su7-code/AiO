@@ -364,7 +364,7 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
         "service": "aio-coordinator",
-        "version": "0.3.4",
+        "version": "0.3.5",
         "update_proxy_enabled": state.github_repo.is_some(),
         "time_ms": now_ms(),
     }))
@@ -900,6 +900,94 @@ struct PushManifestReq {
     acked_deleted_item_ids: Vec<String>,
 }
 
+fn merge_manifest_mutation(room: &mut RoomData, device_id: &str, m: IncomingManifestItem) -> bool {
+    match room.items.get_mut(&m.item_id) {
+        Some(existing) => {
+            // A brand-new file placed at a previously deleted path (different content hash)
+            // MUST resurrect cleanly instead of being eaten by an older deletion tombstone!
+            let resurrect_new_content = existing.deleted
+                && !m.deleted
+                && !m.content_hash.is_empty()
+                && m.content_hash != existing.content_hash;
+            if m.revision > existing.revision
+                || (m.revision == existing.revision && m.deleted && !existing.deleted)
+                || resurrect_new_content
+            {
+                let next_rev = if resurrect_new_content {
+                    existing.revision.max(m.revision) + 1
+                } else {
+                    m.revision
+                };
+                let hash_changed = existing.content_hash != m.content_hash;
+                existing.category = m.category;
+                existing.content_hash = m.content_hash;
+                existing.size_bytes = m.size_bytes;
+                existing.is_dir = m.is_dir;
+                existing.revision = next_rev;
+                existing.deleted = m.deleted;
+                existing.enc_meta = m.enc_meta;
+                existing.updated_at_ms = now_ms();
+                if m.deleted {
+                    existing.deleted_by = Some(device_id.to_string());
+                    existing.holders.clear();
+                    existing.delete_acked_by = vec![device_id.to_string()];
+                } else {
+                    existing.deleted_by = None;
+                    existing.delete_acked_by.clear();
+                    if hash_changed || resurrect_new_content {
+                        existing.holders = vec![device_id.to_string()];
+                    } else if !existing.holders.iter().any(|h| h == device_id) {
+                        existing.holders.push(device_id.to_string());
+                    }
+                }
+                true
+            } else if !existing.deleted
+                && existing.content_hash == m.content_hash
+                && !existing.holders.iter().any(|h| h == device_id)
+            {
+                existing.holders.push(device_id.to_string());
+                true
+            } else {
+                false
+            }
+        }
+        None => {
+            let holders = if m.deleted {
+                Vec::new()
+            } else {
+                vec![device_id.to_string()]
+            };
+            let delete_acked_by = if m.deleted {
+                vec![device_id.to_string()]
+            } else {
+                Vec::new()
+            };
+            room.items.insert(
+                m.item_id.clone(),
+                CatalogItem {
+                    item_id: m.item_id,
+                    category: m.category,
+                    content_hash: m.content_hash,
+                    size_bytes: m.size_bytes,
+                    is_dir: m.is_dir,
+                    revision: m.revision.max(1),
+                    deleted: m.deleted,
+                    deleted_by: if m.deleted {
+                        Some(device_id.to_string())
+                    } else {
+                        None
+                    },
+                    enc_meta: m.enc_meta,
+                    holders,
+                    delete_acked_by,
+                    updated_at_ms: now_ms(),
+                },
+            );
+            true
+        }
+    }
+}
+
 async fn push_manifest(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -922,75 +1010,10 @@ async fn push_manifest(
             dev.last_seen_ms = now_ms();
         }
 
-        // Merge mutations using monotonic revision
+        // Merge mutations using monotonic revision + new-content resurrection
         for m in req.mutations {
-            match room.items.get_mut(&m.item_id) {
-                Some(existing) => {
-                    if m.revision > existing.revision
-                        || (m.revision == existing.revision && m.deleted && !existing.deleted)
-                    {
-                        existing.category = m.category;
-                        existing.content_hash = m.content_hash;
-                        existing.size_bytes = m.size_bytes;
-                        existing.is_dir = m.is_dir;
-                        existing.revision = m.revision;
-                        existing.deleted = m.deleted;
-                        existing.enc_meta = m.enc_meta;
-                        existing.updated_at_ms = now_ms();
-                        if m.deleted {
-                            existing.deleted_by = Some(req.device_id.clone());
-                            existing.holders.clear();
-                            existing.delete_acked_by = vec![req.device_id.clone()];
-                        } else {
-                            existing.deleted_by = None;
-                            existing.delete_acked_by.clear();
-                            if !existing.holders.contains(&req.device_id) {
-                                existing.holders.push(req.device_id.clone());
-                            }
-                        }
-                        changed = true;
-                    } else if !existing.deleted
-                        && existing.content_hash == m.content_hash
-                        && !existing.holders.contains(&req.device_id)
-                    {
-                        existing.holders.push(req.device_id.clone());
-                        changed = true;
-                    }
-                }
-                None => {
-                    let holders = if m.deleted {
-                        Vec::new()
-                    } else {
-                        vec![req.device_id.clone()]
-                    };
-                    let delete_acked_by = if m.deleted {
-                        vec![req.device_id.clone()]
-                    } else {
-                        Vec::new()
-                    };
-                    room.items.insert(
-                        m.item_id.clone(),
-                        CatalogItem {
-                            item_id: m.item_id,
-                            category: m.category,
-                            content_hash: m.content_hash,
-                            size_bytes: m.size_bytes,
-                            is_dir: m.is_dir,
-                            revision: m.revision.max(1),
-                            deleted: m.deleted,
-                            deleted_by: if m.deleted {
-                                Some(req.device_id.clone())
-                            } else {
-                                None
-                            },
-                            enc_meta: m.enc_meta,
-                            holders,
-                            delete_acked_by,
-                            updated_at_ms: now_ms(),
-                        },
-                    );
-                    changed = true;
-                }
+            if merge_manifest_mutation(room, &req.device_id, m) {
+                changed = true;
             }
         }
 
@@ -1539,5 +1562,67 @@ mod tests {
             .push("dev_b".into());
         assert!(purge_acked_tombstones(&mut room));
         assert!(!room.items.contains_key("song1"));
+    }
+
+    #[test]
+    fn resurrects_new_file_with_different_hash_over_stale_tombstone() {
+        let mut room = RoomData::default();
+        room.items.insert(
+            "book1".into(),
+            CatalogItem {
+                item_id: "book1".into(),
+                category: "novel".into(),
+                content_hash: "old_hash".into(),
+                size_bytes: 1000,
+                is_dir: false,
+                revision: 2,
+                deleted: true,
+                deleted_by: Some("dev_old".into()),
+                enc_meta: String::new(),
+                holders: vec![],
+                delete_acked_by: vec!["dev_old".into()],
+                updated_at_ms: 100,
+            },
+        );
+
+        // Stale peer with exact same old_hash at rev 1 must NOT resurrect it
+        let changed_same = merge_manifest_mutation(
+            &mut room,
+            "dev_stale",
+            IncomingManifestItem {
+                item_id: "book1".into(),
+                category: "novel".into(),
+                content_hash: "old_hash".into(),
+                size_bytes: 1000,
+                is_dir: false,
+                revision: 1,
+                deleted: false,
+                enc_meta: String::new(),
+            },
+        );
+        assert!(!changed_same);
+        assert!(room.items["book1"].deleted);
+
+        // Brand-new file with new_hash at rev 1 MUST resurrect at rev 3!
+        let changed_new = merge_manifest_mutation(
+            &mut room,
+            "dev_pc",
+            IncomingManifestItem {
+                item_id: "book1".into(),
+                category: "novel".into(),
+                content_hash: "new_hash".into(),
+                size_bytes: 2000,
+                is_dir: false,
+                revision: 1,
+                deleted: false,
+                enc_meta: "new_meta".into(),
+            },
+        );
+        assert!(changed_new);
+        let item = &room.items["book1"];
+        assert!(!item.deleted);
+        assert_eq!(item.revision, 3);
+        assert_eq!(item.content_hash, "new_hash");
+        assert_eq!(item.holders, vec!["dev_pc".to_string()]);
     }
 }

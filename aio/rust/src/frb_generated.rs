@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 439556449;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -634262849;
 
 // Section: executor
 
@@ -408,6 +408,43 @@ fn wire__crate__api__media__get_novel_cover_impl(
                             api_format,
                             api_cover_path,
                         )?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__media__get_novel_epub_image_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "get_novel_epub_image",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_abs_path = <String>::sse_decode(&mut deserializer);
+            let api_image_href = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok =
+                            crate::api::media::get_novel_epub_image(api_abs_path, api_image_href)?;
                         std::result::Result::Ok(output_ok)
                     })(),
                 )
@@ -1696,6 +1733,20 @@ impl SseDecode for Vec<crate::api::models::NovelChapterMeta> {
     }
 }
 
+impl SseDecode for Vec<crate::api::models::NovelContentBlock> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::models::NovelContentBlock>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<crate::api::models::NovelItem> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1842,10 +1893,12 @@ impl SseDecode for crate::api::models::NovelChapterContent {
         let mut var_index = <u32>::sse_decode(deserializer);
         let mut var_title = <String>::sse_decode(deserializer);
         let mut var_paragraphs = <Vec<String>>::sse_decode(deserializer);
+        let mut var_blocks = <Vec<crate::api::models::NovelContentBlock>>::sse_decode(deserializer);
         return crate::api::models::NovelChapterContent {
             index: var_index,
             title: var_title,
             paragraphs: var_paragraphs,
+            blocks: var_blocks,
         };
     }
 }
@@ -1860,6 +1913,20 @@ impl SseDecode for crate::api::models::NovelChapterMeta {
             index: var_index,
             title: var_title,
             char_count: var_charCount,
+        };
+    }
+}
+
+impl SseDecode for crate::api::models::NovelContentBlock {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_kind = <String>::sse_decode(deserializer);
+        let mut var_value = <String>::sse_decode(deserializer);
+        let mut var_alt = <String>::sse_decode(deserializer);
+        return crate::api::models::NovelContentBlock {
+            kind: var_kind,
+            value: var_value,
+            alt: var_alt,
         };
     }
 }
@@ -1899,10 +1966,12 @@ impl SseDecode for crate::api::models::NovelSearchMatch {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_chapterIndex = <u32>::sse_decode(deserializer);
         let mut var_chapterTitle = <String>::sse_decode(deserializer);
+        let mut var_paragraphIndex = <u32>::sse_decode(deserializer);
         let mut var_snippet = <String>::sse_decode(deserializer);
         return crate::api::models::NovelSearchMatch {
             chapter_index: var_chapterIndex,
             chapter_title: var_chapterTitle,
+            paragraph_index: var_paragraphIndex,
             snippet: var_snippet,
         };
     }
@@ -1913,11 +1982,15 @@ impl SseDecode for crate::api::models::NovelTocResult {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_title = <String>::sse_decode(deserializer);
         let mut var_author = <String>::sse_decode(deserializer);
+        let mut var_description = <String>::sse_decode(deserializer);
+        let mut var_totalChars = <u64>::sse_decode(deserializer);
         let mut var_chapters =
             <Vec<crate::api::models::NovelChapterMeta>>::sse_decode(deserializer);
         return crate::api::models::NovelTocResult {
             title: var_title,
             author: var_author,
+            description: var_description,
+            total_chars: var_totalChars,
             chapters: var_chapters,
         };
     }
@@ -2231,34 +2304,35 @@ fn pde_ffi_dispatcher_primary_impl(
         8 => wire__crate__api__media__empty_trash_impl(port, ptr, rust_vec_len, data_len),
         9 => wire__crate__api__media__get_novel_chapter_impl(port, ptr, rust_vec_len, data_len),
         10 => wire__crate__api__media__get_novel_cover_impl(port, ptr, rust_vec_len, data_len),
-        11 => wire__crate__api__media__get_novel_toc_impl(port, ptr, rust_vec_len, data_len),
-        12 => wire__crate__api__media__get_track_cover_impl(port, ptr, rust_vec_len, data_len),
-        13 => wire__crate__api__media__import_dropped_paths_impl(port, ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__media__init_app_impl(port, ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__media__init_library_root_impl(port, ptr, rust_vec_len, data_len),
-        16 => wire__crate__api__media__list_comic_pages_impl(port, ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__media__list_trash_items_impl(port, ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__media__load_track_lyrics_impl(port, ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__media__read_comic_cover_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__media__read_comic_page_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__media__restore_trash_item_impl(port, ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__media__scan_library_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__media__search_novel_text_impl(port, ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__sync__sync_emit_delete_impl(port, ptr, rust_vec_len, data_len),
-        32 => {
+        11 => wire__crate__api__media__get_novel_epub_image_impl(port, ptr, rust_vec_len, data_len),
+        12 => wire__crate__api__media__get_novel_toc_impl(port, ptr, rust_vec_len, data_len),
+        13 => wire__crate__api__media__get_track_cover_impl(port, ptr, rust_vec_len, data_len),
+        14 => wire__crate__api__media__import_dropped_paths_impl(port, ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__media__init_app_impl(port, ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__media__init_library_root_impl(port, ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__media__list_comic_pages_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__media__list_trash_items_impl(port, ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__media__load_track_lyrics_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__media__read_comic_cover_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__media__read_comic_page_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__media__restore_trash_item_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__media__scan_library_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__media__search_novel_text_impl(port, ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__sync__sync_emit_delete_impl(port, ptr, rust_vec_len, data_len),
+        33 => {
             wire__crate__api__sync__sync_push_global_state_impl(port, ptr, rust_vec_len, data_len)
         }
-        33 => wire__crate__api__sync__sync_remove_device_impl(port, ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__sync__sync_start_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__sync__sync_status_snapshot_default_impl(
+        34 => wire__crate__api__sync__sync_remove_device_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__sync__sync_start_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__sync__sync_status_snapshot_default_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        36 => wire__crate__api__sync__sync_stop_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__sync__sync_test_server_impl(port, ptr, rust_vec_len, data_len),
-        39 => {
+        37 => wire__crate__api__sync__sync_stop_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__sync__sync_test_server_impl(port, ptr, rust_vec_len, data_len),
+        40 => {
             wire__crate__api__sync__sync_update_device_name_impl(port, ptr, rust_vec_len, data_len)
         }
         _ => unreachable!(),
@@ -2274,14 +2348,14 @@ fn pde_ffi_dispatcher_sync_impl(
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
         4 => wire__crate__api__media__convert_chinese_script_impl(ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__sync__sync_build_pairing_uri_impl(ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__sync__sync_clear_completed_impl(ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__sync__sync_derive_auth_token_impl(ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__sync__sync_generate_family_key_impl(ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__sync__sync_get_status_impl(ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__sync__sync_network_changed_impl(ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__sync__sync_parse_pairing_uri_impl(ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__sync__sync_trigger_now_impl(ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__sync__sync_build_pairing_uri_impl(ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__sync__sync_clear_completed_impl(ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__sync__sync_derive_auth_token_impl(ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__sync__sync_generate_family_key_impl(ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__sync__sync_get_status_impl(ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__sync__sync_network_changed_impl(ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__sync__sync_parse_pairing_uri_impl(ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__sync__sync_trigger_now_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2517,6 +2591,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::models::NovelChapterContent {
             self.index.into_into_dart().into_dart(),
             self.title.into_into_dart().into_dart(),
             self.paragraphs.into_into_dart().into_dart(),
+            self.blocks.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2555,6 +2630,28 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::models::NovelChapterMeta>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::models::NovelContentBlock {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.kind.into_into_dart().into_dart(),
+            self.value.into_into_dart().into_dart(),
+            self.alt.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::models::NovelContentBlock
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::models::NovelContentBlock>
+    for crate::api::models::NovelContentBlock
+{
+    fn into_into_dart(self) -> crate::api::models::NovelContentBlock {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::models::NovelItem {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -2587,6 +2684,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::models::NovelSearchMatch {
         [
             self.chapter_index.into_into_dart().into_dart(),
             self.chapter_title.into_into_dart().into_dart(),
+            self.paragraph_index.into_into_dart().into_dart(),
             self.snippet.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -2609,6 +2707,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::models::NovelTocResult {
         [
             self.title.into_into_dart().into_dart(),
             self.author.into_into_dart().into_dart(),
+            self.description.into_into_dart().into_dart(),
+            self.total_chars.into_into_dart().into_dart(),
             self.chapters.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -3046,6 +3146,16 @@ impl SseEncode for Vec<crate::api::models::NovelChapterMeta> {
     }
 }
 
+impl SseEncode for Vec<crate::api::models::NovelContentBlock> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::models::NovelContentBlock>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Vec<crate::api::models::NovelItem> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -3150,6 +3260,7 @@ impl SseEncode for crate::api::models::NovelChapterContent {
         <u32>::sse_encode(self.index, serializer);
         <String>::sse_encode(self.title, serializer);
         <Vec<String>>::sse_encode(self.paragraphs, serializer);
+        <Vec<crate::api::models::NovelContentBlock>>::sse_encode(self.blocks, serializer);
     }
 }
 
@@ -3159,6 +3270,15 @@ impl SseEncode for crate::api::models::NovelChapterMeta {
         <u32>::sse_encode(self.index, serializer);
         <String>::sse_encode(self.title, serializer);
         <u32>::sse_encode(self.char_count, serializer);
+    }
+}
+
+impl SseEncode for crate::api::models::NovelContentBlock {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.kind, serializer);
+        <String>::sse_encode(self.value, serializer);
+        <String>::sse_encode(self.alt, serializer);
     }
 }
 
@@ -3184,6 +3304,7 @@ impl SseEncode for crate::api::models::NovelSearchMatch {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <u32>::sse_encode(self.chapter_index, serializer);
         <String>::sse_encode(self.chapter_title, serializer);
+        <u32>::sse_encode(self.paragraph_index, serializer);
         <String>::sse_encode(self.snippet, serializer);
     }
 }
@@ -3193,6 +3314,8 @@ impl SseEncode for crate::api::models::NovelTocResult {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <String>::sse_encode(self.title, serializer);
         <String>::sse_encode(self.author, serializer);
+        <String>::sse_encode(self.description, serializer);
+        <u64>::sse_encode(self.total_chars, serializer);
         <Vec<crate::api::models::NovelChapterMeta>>::sse_encode(self.chapters, serializer);
     }
 }

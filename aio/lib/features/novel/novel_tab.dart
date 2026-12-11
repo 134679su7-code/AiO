@@ -7,6 +7,7 @@ import 'package:aio/core/widgets/async_cover.dart';
 import 'package:aio/core/widgets/hover_card.dart';
 import 'package:aio/core/widgets/library_welcome_card.dart';
 import 'package:aio/features/music/music_controller.dart';
+import 'package:aio/features/novel/novel_detail_page.dart';
 import 'package:aio/features/novel/novel_reader_page.dart';
 import 'package:aio/features/sync/pending_offline_section.dart';
 import 'package:aio/features/sync/sync_controller.dart';
@@ -39,7 +40,19 @@ class _NovelTabState extends State<NovelTab> {
   String _query = '';
   String? _selectedFolder;
 
-  void _openNovel(NovelItem novel) {
+  void _openNovelDetail(NovelItem novel) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => NovelDetailPage(
+          novel: novel,
+          appState: widget.appState,
+          music: widget.music,
+        ),
+      ),
+    );
+  }
+
+  void _openNovelReader(NovelItem novel) {
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => NovelReaderPage(
@@ -80,14 +93,17 @@ class _NovelTabState extends State<NovelTab> {
       context: context,
       position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx + 1, pos.dy + 1),
       items: [
-        const PopupMenuItem(value: 'open', child: Text('打开阅读')),
+        const PopupMenuItem(value: 'detail', child: Text('查看详情')),
+        const PopupMenuItem(value: 'open', child: Text('直接阅读')),
         if (Platform.isWindows)
           const PopupMenuItem(value: 'reveal', child: Text('在资源管理器中显示')),
         const PopupMenuItem(value: 'delete', child: Text('删除本地文件')),
       ],
     );
-    if (choice == 'open') {
-      _openNovel(novel);
+    if (choice == 'detail') {
+      _openNovelDetail(novel);
+    } else if (choice == 'open') {
+      _openNovelReader(novel);
     } else if (choice == 'reveal') {
       await widget.appState.revealInExplorer(novel.absPath);
     } else if (choice == 'delete') {
@@ -135,7 +151,7 @@ class _NovelTabState extends State<NovelTab> {
 
         return HoverMediaCard(
           borderRadius: BorderRadius.circular(14),
-          onTap: () => _openNovel(novel),
+          onTap: () => _openNovelDetail(novel),
           onLongPress: () => _confirmDelete(novel),
           onSecondaryTap: (pos) => _showContextMenu(novel, pos),
           child: Column(

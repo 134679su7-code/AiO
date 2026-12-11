@@ -11,6 +11,10 @@ void main() {
     const settings = GlobalSettings();
     final json = settings.toJson();
     expect(settings.comicDefaultMode, 'webtoon');
+    expect(settings.novelPageMode, 'scroll');
+    expect(settings.novelFirstLineIndent, true);
+    expect(settings.novelShowStatusBar, true);
+    expect(settings.novelParagraphSpacing, 0.72);
     expect(settings.syncDeleteEnabled, true);
     expect(settings.useLocalTrash, true);
     expect(json.containsKey('desktopDropBehavior'), false);

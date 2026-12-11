@@ -87,6 +87,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<NovelChapterMeta> dco_decode_list_novel_chapter_meta(dynamic raw);
 
   @protected
+  List<NovelContentBlock> dco_decode_list_novel_content_block(dynamic raw);
+
+  @protected
   List<NovelItem> dco_decode_list_novel_item(dynamic raw);
 
   @protected
@@ -118,6 +121,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   NovelChapterMeta dco_decode_novel_chapter_meta(dynamic raw);
+
+  @protected
+  NovelContentBlock dco_decode_novel_content_block(dynamic raw);
 
   @protected
   NovelItem dco_decode_novel_item(dynamic raw);
@@ -251,6 +257,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<NovelContentBlock> sse_decode_list_novel_content_block(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<NovelItem> sse_decode_list_novel_item(SseDeserializer deserializer);
 
   @protected
@@ -294,6 +305,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   NovelChapterMeta sse_decode_novel_chapter_meta(SseDeserializer deserializer);
+
+  @protected
+  NovelContentBlock sse_decode_novel_content_block(
+    SseDeserializer deserializer,
+  );
 
   @protected
   NovelItem sse_decode_novel_item(SseDeserializer deserializer);
@@ -456,6 +472,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_novel_content_block(
+    List<NovelContentBlock> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_novel_item(
     List<NovelItem> self,
     SseSerializer serializer,
@@ -512,6 +534,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_novel_chapter_meta(
     NovelChapterMeta self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_novel_content_block(
+    NovelContentBlock self,
     SseSerializer serializer,
   );
 
