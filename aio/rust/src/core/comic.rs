@@ -318,7 +318,6 @@ fn collect_series_from_dir(
         return;
     };
     let mut direct_non_cover_images = 0u32;
-    let mut direct_all_images = 0u32;
     let mut direct_cbzs = Vec::new();
     let mut subdirs = Vec::new();
 
@@ -330,7 +329,6 @@ fn collect_series_from_dir(
         let p = entry.path();
         if p.is_file() {
             if is_image_ext(&p) {
-                direct_all_images += 1;
                 if !is_series_cover_filename(&name) {
                     direct_non_cover_images += 1;
                 }
@@ -348,8 +346,9 @@ fn collect_series_from_dir(
     let dir_meta = read_dir_comic_info(dir);
     let explicit_cover = find_series_cover_image(dir);
 
-    // Case 1: Folder directly contains images and no child cbz/subdirs -> single-volume image-folder comic
-    if direct_all_images > 0 && direct_cbzs.is_empty() && subdirs.is_empty() {
+    // Case 1: Folder directly contains non-cover page images and no child cbz/subdirs -> single-volume image-folder comic
+    // (A folder containing ONLY cover.* + ComicInfo.xml has 0 readable chapters and must NOT fabricate a 1-page comic!)
+    if direct_non_cover_images > 0 && direct_cbzs.is_empty() && subdirs.is_empty() {
         if let Ok((vol, ch_meta)) = make_dir_volume(library_root, dir) {
             let meta = merge_series_meta(dir_meta, ch_meta);
             let rel_path = vol.rel_path.clone();
@@ -757,6 +756,19 @@ mod tests {
         assert_eq!(s.volumes[0].title, "第1话 启程");
         assert_eq!(s.volumes[1].title, "第2话 星港");
         assert!(read_cover_bytes(&s.cover_volume_path, &s.cover_volume_kind).unwrap().is_some());
+
+        // Regression test: a folder containing ONLY cover.png + ComicInfo.xml (0 chapters)
+        // must NOT fabricate a bogus 1-page comic out of cover.png.
+        let orphan_dir = comics_root.join("仅有封面");
+        fs::create_dir_all(&orphan_dir).unwrap();
+        fs::write(orphan_dir.join("cover.png"), tiny_png).unwrap();
+        fs::write(
+            orphan_dir.join("ComicInfo.xml"),
+            "<ComicInfo><Series>仅有封面</Series></ComicInfo>",
+        )
+        .unwrap();
+        let after = scan_comics_dir(&root, &comics_root);
+        assert_eq!(after.len(), 1);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -21,8 +21,8 @@ import 'package:aio/src/rust/api/models.dart';
 const Color _kComicCanvasBg = Color(0xFF0A0B0E);
 const Color _kComicHudBg = Color(0xF015171F);
 const Color _kComicHudBorder = Color(0x28FFFFFF);
-const double _kChapterBannerHeight = 76.0;
-const double _kChapterFooterHeight = 64.0;
+const double _kChapterBannerHeight = 34.0;
+const double _kChapterFooterHeight = 36.0;
 const double _kDefaultPageAspect = 0.70; // width / height fallback before header decode
 
 class ComicReaderPage extends StatefulWidget {
@@ -55,13 +55,14 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   bool _initialLoading = true;
   String? _error;
 
-  // Multi-chapter page index & bounded LRU byte cache
+  // Multi-chapter page index & distance-aware bounded byte cache
   final Map<int, List<ComicPageInfo>> _volumePages = {};
   final Set<int> _loadingVolumes = {};
   final LinkedHashMap<String, Uint8List> _pageBytesCache = LinkedHashMap();
   final Map<String, Size> _pageSizes = {};
   final Set<String> _inFlightPages = {};
-  static const int _maxCachedPages = 36;
+  final Set<String> _failedPages = {};
+  static const int _maxCachedPages = 64;
 
   // Webtoon seamless multi-chapter sliding window
   int _anchorVol = 0;
@@ -405,19 +406,53 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   void _prefetchAround(int volIdx, int centerPage) {
     final pages = _volumePages[volIdx];
     if (pages == null || pages.isEmpty) return;
-    for (int p = centerPage - 1; p <= centerPage + 4; p++) {
+    // Prefetch symmetrically both upward (scrolling back) and downward (reading ahead)
+    for (int p = centerPage - 3; p <= centerPage + 4; p++) {
       if (p >= 0 && p < pages.length) {
         _ensurePageLoaded(volIdx, p);
       }
     }
-    // Prefetch start of next chapter if near the end
+    // Prefetch tail of previous chapter when near the top of current chapter
+    if (centerPage <= 2 && volIdx > 0) {
+      _ensureVolumeListed(volIdx - 1).then((prevPages) {
+        if (!mounted || prevPages.isEmpty) return;
+        final start = math.max(0, prevPages.length - 3);
+        for (int p = prevPages.length - 1; p >= start; p--) {
+          _ensurePageLoaded(volIdx - 1, p);
+        }
+      }).catchError((_) {});
+    }
+    // Prefetch start of next chapter when near the end of current chapter
     if (centerPage >= pages.length - 3 && volIdx + 1 < _series.volumes.length) {
       _ensureVolumeListed(volIdx + 1).then((nextPages) {
         if (!mounted || nextPages.isEmpty) return;
-        for (int p = 0; p < math.min(2, nextPages.length); p++) {
+        for (int p = 0; p < math.min(3, nextPages.length); p++) {
           _ensurePageLoaded(volIdx + 1, p);
         }
       }).catchError((_) {});
+    }
+  }
+
+  void _evictCacheIfNeeded() {
+    while (_pageBytesCache.length > _maxCachedPages) {
+      String? worstKey;
+      int worstDist = -1;
+      for (final k in _pageBytesCache.keys) {
+        final sep = k.indexOf(':');
+        if (sep <= 0) {
+          worstKey = k;
+          break;
+        }
+        final v = int.tryParse(k.substring(0, sep)) ?? 0;
+        final p = int.tryParse(k.substring(sep + 1)) ?? 0;
+        final dist = (v - _volumeIndex).abs() * 1000 + (p - _currentPage).abs();
+        if (dist > worstDist) {
+          worstDist = dist;
+          worstKey = k;
+        }
+      }
+      if (worstKey == null) break;
+      _pageBytesCache.remove(worstKey);
     }
   }
 
@@ -425,12 +460,17 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     int volIdx,
     int pageIdx, {
     bool notify = true,
+    bool forceRetry = false,
   }) async {
     if (volIdx < 0 || volIdx >= _series.volumes.length) return;
     final key = _pageKey(volIdx, pageIdx);
     if (_pageBytesCache.containsKey(key) || _inFlightPages.contains(key)) {
       return;
     }
+    if (!forceRetry && _failedPages.contains(key)) {
+      return;
+    }
+    _failedPages.remove(key);
     _inFlightPages.add(key);
     final vol = _series.volumes[volIdx];
     try {
@@ -442,9 +482,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
       if (!mounted) return;
       _pageBytesCache.remove(key);
       _pageBytesCache[key] = bytes;
-      while (_pageBytesCache.length > _maxCachedPages) {
-        _pageBytesCache.remove(_pageBytesCache.keys.first);
-      }
+      _evictCacheIfNeeded();
 
       final prevSize = _pageSizes[key];
       final decodedSize = decodeComicImageHeaderSize(bytes);
@@ -473,7 +511,10 @@ class _ComicReaderPageState extends State<ComicReaderPage>
         setState(() {});
       }
     } catch (_) {
-      // Ignore single-page decode error gracefully
+      _failedPages.add(key);
+      if (notify && mounted) {
+        setState(() {});
+      }
     } finally {
       _inFlightPages.remove(key);
     }
@@ -654,7 +695,10 @@ class _ComicReaderPageState extends State<ComicReaderPage>
       if (!_loadingVolumes.contains(next)) {
         _ensureVolumeListed(next).then((pages) {
           if (!mounted || pages.isEmpty) return;
-          if (_streamTailVol < next && next - _volumeIndex <= 1) {
+          for (int p = 0; p < math.min(3, pages.length); p++) {
+            _ensurePageLoaded(next, p);
+          }
+          if (_streamTailVol < next && next - _volumeIndex <= 2) {
             setState(() => _streamTailVol = next);
           }
         }).catchError((_) {});
@@ -662,12 +706,16 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     }
 
     // Auto-prepend previous chapter when approaching top
-    if (_streamHeadVol > 0 && (pos.pixels - pos.minScrollExtent) < vp * 1.8) {
+    if (_streamHeadVol > 0 && (pos.pixels - pos.minScrollExtent) < vp * 2.0) {
       final prev = _streamHeadVol - 1;
       if (!_loadingVolumes.contains(prev)) {
         _ensureVolumeListed(prev).then((pages) {
           if (!mounted || pages.isEmpty) return;
-          if (_streamHeadVol > prev && _volumeIndex - prev <= 1) {
+          final start = math.max(0, pages.length - 3);
+          for (int p = pages.length - 1; p >= start; p--) {
+            _ensurePageLoaded(prev, p);
+          }
+          if (_streamHeadVol > prev && _volumeIndex - prev <= 2) {
             setState(() => _streamHeadVol = prev);
           }
         }).catchError((_) {});
@@ -732,13 +780,13 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   void _pruneAndReanchorWebtoonOnIdle() {
     if (!mounted || _mode != 'webtoon' || !_webtoonScroll.hasClients) return;
 
-    // 1. Cheap tail/head pruning when far from active volume (zero pixel jump)
+    // 1. Cheap tail/head pruning when >= 3 chapters away from active volume (zero pixel jump)
     bool pruned = false;
-    while (_volumeIndex - _streamHeadVol >= 2 && _streamHeadVol < _anchorVol) {
+    while (_volumeIndex - _streamHeadVol >= 3 && _streamHeadVol < _anchorVol) {
       _streamHeadVol++;
       pruned = true;
     }
-    while (_streamTailVol - _volumeIndex >= 2 && _streamTailVol > _anchorVol) {
+    while (_streamTailVol - _volumeIndex >= 3 && _streamTailVol > _anchorVol) {
       _streamTailVol--;
       pruned = true;
     }
@@ -746,8 +794,9 @@ class _ComicReaderPageState extends State<ComicReaderPage>
       setState(() {});
     }
 
-    // 2. If anchor drifted >= 2 chapters away from current chapter, re-anchor at 0px visual drift
-    if ((_volumeIndex - _anchorVol).abs() >= 2) {
+    // 2. If anchor drifted >= 4 chapters away from current chapter, re-anchor at 0px visual drift
+    // (Using a fresh CustomScrollView ValueKey guarantees initialScrollOffset is applied accurately.)
+    if ((_volumeIndex - _anchorVol).abs() >= 4) {
       final vpCtx = _viewportKey.currentContext;
       final vpBox = vpCtx?.findRenderObject() as RenderBox?;
       if (vpBox == null || !vpBox.hasSize) return;
@@ -1444,9 +1493,12 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   // --- Page Image Widgets ---
 
   Widget _buildWebtoonPageWidget(int volIdx, int pageIdx, double colW) {
-    _ensurePageLoaded(volIdx, pageIdx);
     final key = _pageKey(volIdx, pageIdx);
     final bytes = _pageBytesCache[key];
+    final failed = _failedPages.contains(key);
+    if (bytes == null && !failed) {
+      _ensurePageLoaded(volIdx, pageIdx);
+    }
     final estH = _estimatedPageHeight(volIdx, pageIdx, colW);
     final gap = widget.appState.global.comicPageGap;
 
@@ -1457,72 +1509,116 @@ class _ComicReaderPageState extends State<ComicReaderPage>
         child: SizedBox(
           width: colW,
           height: estH,
-          child: bytes == null
-              ? Container(
-                  color: const Color(0xFF12141B),
-                  alignment: Alignment.center,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const SizedBox(
-                        width: 22,
-                        height: 22,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Colors.white38,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        '${pageIdx + 1}',
-                        style: const TextStyle(
-                          color: Colors.white24,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ],
-                  ),
-                )
-              : Image.memory(
+          child: bytes != null
+              ? Image.memory(
                   bytes,
                   width: colW,
                   height: estH,
                   fit: BoxFit.fill,
                   gaplessPlayback: true,
                   filterQuality: FilterQuality.medium,
-                ),
+                )
+              : failed
+                  ? Container(
+                      color: const Color(0xFF12141B),
+                      alignment: Alignment.center,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(
+                            Icons.broken_image_outlined,
+                            color: Colors.white38,
+                            size: 26,
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            '第 ${pageIdx + 1} 页读取失败',
+                            style: const TextStyle(
+                              color: Colors.white54,
+                              fontSize: 12.5,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          TextButton(
+                            onPressed: () => _ensurePageLoaded(
+                              volIdx,
+                              pageIdx,
+                              forceRetry: true,
+                            ),
+                            child: const Text('点击重试'),
+                          ),
+                        ],
+                      ),
+                    )
+                  : Container(
+                      color: const Color(0xFF12141B),
+                      alignment: Alignment.center,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const SizedBox(
+                            width: 22,
+                            height: 22,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white38,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            '${pageIdx + 1}',
+                            style: const TextStyle(
+                              color: Colors.white24,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
         ),
       ),
     );
   }
 
   Widget _buildChapterBanner(int volIdx) {
+    if (volIdx < 0 || volIdx >= _series.volumes.length) {
+      return const SizedBox(height: _kChapterBannerHeight);
+    }
     final vol = _series.volumes[volIdx];
     return SizedBox(
       key: _keyForChapterHeader(volIdx),
       height: _kChapterBannerHeight,
       child: Center(
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
+          padding: const EdgeInsets.symmetric(horizontal: 20),
+          child: Row(
             children: [
-              Text(
-                vol.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: Colors.white70,
-                  fontSize: 14.5,
-                  fontWeight: FontWeight.w600,
+              const Expanded(
+                child: Divider(
+                  height: 1,
+                  thickness: 0.6,
+                  color: Color(0x24FFFFFF),
                 ),
               ),
-              const SizedBox(height: 4),
-              Text(
-                '第 ${volIdx + 1}/${_series.volumes.length} 话 · ${vol.pageCount} 页',
-                style: const TextStyle(
-                  color: Colors.white38,
-                  fontSize: 11.5,
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                child: Text(
+                  '${vol.title} · ${vol.pageCount}页',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.white54,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w500,
+                    letterSpacing: 0.2,
+                  ),
+                ),
+              ),
+              const Expanded(
+                child: Divider(
+                  height: 1,
+                  thickness: 0.6,
+                  color: Color(0x24FFFFFF),
                 ),
               ),
             ],
@@ -1533,19 +1629,19 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   }
 
   Widget _buildChapterEndDivider(int volIdx) {
-    final isLast = volIdx >= _series.volumes.length - 1;
+    if (volIdx < 0 || volIdx >= _series.volumes.length) {
+      return const SizedBox.shrink();
+    }
     final pages = _volumePages[volIdx];
     return SizedBox(
       height: _kChapterFooterHeight,
       child: Center(
         child: Text(
-          isLast
-              ? '— 全篇完（共 ${pages?.length ?? _series.volumes[volIdx].pageCount} 页）—'
-              : '— 本话完 · 继续下滑进入下一话 —',
+          '— 全篇完（共 ${pages?.length ?? _series.volumes[volIdx].pageCount} 页）—',
           style: const TextStyle(
             color: Colors.white38,
-            fontSize: 12,
-            letterSpacing: 0.4,
+            fontSize: 11.5,
+            letterSpacing: 0.3,
           ),
         ),
       ),
@@ -1559,7 +1655,9 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     Key? sliverKey,
   }) {
     final pages = _volumePages[volIdx] ?? const <ComicPageInfo>[];
-    final totalChildren = pages.length + 2; // banner + pages + footer
+    final isLast = volIdx >= _series.volumes.length - 1;
+    // Keep inter-chapter spacing ultra-tight: only the final chapter has an end footer
+    final totalChildren = pages.length + 1 + (isLast ? 1 : 0);
 
     return SliverList(
       key: sliverKey,
@@ -1573,7 +1671,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
           if (logicalIdx == 0) {
             return _buildChapterBanner(volIdx);
           }
-          if (logicalIdx == totalChildren - 1) {
+          if (isLast && logicalIdx == totalChildren - 1) {
             return _buildChapterEndDivider(volIdx);
           }
           final pageIdx = logicalIdx - 1;
@@ -1586,21 +1684,27 @@ class _ComicReaderPageState extends State<ComicReaderPage>
 
   Widget _buildWebtoonView(Size contentSize) {
     final colW = _webtoonColumnWidth(contentSize.width);
-    final centerKey = ValueKey('comic_anchor_${_scrollGeneration}_$_anchorVol');
+    final maxVol = math.max(0, _series.volumes.length - 1);
+    final safeAnchor = _anchorVol.clamp(0, maxVol);
+    final safeHead = _streamHeadVol.clamp(0, safeAnchor);
+    final safeTail = _streamTailVol.clamp(safeAnchor, maxVol);
+    final centerKey = ValueKey('comic_anchor_${_scrollGeneration}_$safeAnchor');
 
     final slivers = <Widget>[
-      // Earlier chapters grow upwards before center
-      for (int v = _anchorVol - 1; v >= _streamHeadVol; v--)
+      // Flutter lays out slivers BEFORE `center` backwards starting from `center` toward index 0,
+      // so `v = safeAnchor - 1` MUST be placed immediately before `center` (last in this loop),
+      // and `v = safeHead` at index 0 (furthest up).
+      for (int v = safeHead; v < safeAnchor; v++)
         _buildWebtoonChapterSliver(v, colW, reverseOrder: true),
       // Anchor chapter (center sliver)
       _buildWebtoonChapterSliver(
-        _anchorVol,
+        safeAnchor,
         colW,
         reverseOrder: false,
         sliverKey: centerKey,
       ),
       // Subsequent chapters grow downwards after center
-      for (int v = _anchorVol + 1; v <= _streamTailVol; v++)
+      for (int v = safeAnchor + 1; v <= safeTail; v++)
         _buildWebtoonChapterSliver(v, colW, reverseOrder: false),
     ];
 
@@ -1637,14 +1741,17 @@ class _ComicReaderPageState extends State<ComicReaderPage>
             }
             return false;
           },
-          child: CustomScrollView(
+          child: SizedBox.expand(
             key: _viewportKey,
-            controller: _webtoonScroll,
-            center: centerKey,
-            physics: const BouncingScrollPhysics(
-              parent: AlwaysScrollableScrollPhysics(),
+            child: CustomScrollView(
+              key: ValueKey('comic_sv_$_scrollGeneration'),
+              controller: _webtoonScroll,
+              center: centerKey,
+              physics: const BouncingScrollPhysics(
+                parent: AlwaysScrollableScrollPhysics(),
+              ),
+              slivers: slivers,
             ),
-            slivers: slivers,
           ),
         ),
       ),
@@ -1652,9 +1759,41 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   }
 
   Widget _buildPagedPageImage(int volIdx, int pageIdx) {
-    _ensurePageLoaded(volIdx, pageIdx);
-    final bytes = _pageBytesCache[_pageKey(volIdx, pageIdx)];
+    final key = _pageKey(volIdx, pageIdx);
+    final bytes = _pageBytesCache[key];
+    final failed = _failedPages.contains(key);
+    if (bytes == null && !failed) {
+      _ensurePageLoaded(volIdx, pageIdx);
+    }
     if (bytes == null) {
+      if (failed) {
+        return Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.broken_image_outlined,
+                color: Colors.white38,
+                size: 28,
+              ),
+              const SizedBox(height: 8),
+              Text(
+                '第 ${pageIdx + 1} 页读取失败',
+                style: const TextStyle(color: Colors.white54, fontSize: 12.5),
+              ),
+              const SizedBox(height: 8),
+              TextButton(
+                onPressed: () => _ensurePageLoaded(
+                  volIdx,
+                  pageIdx,
+                  forceRetry: true,
+                ),
+                child: const Text('点击重试'),
+              ),
+            ],
+          ),
+        );
+      }
       return const Center(
         child: SizedBox(
           width: 24,

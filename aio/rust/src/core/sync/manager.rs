@@ -1505,6 +1505,25 @@ async fn perform_sync_cycle(
             continue;
         }
 
+        // 5a-guard. Ignore legacy parent-directory comic items (e.g. old v25 `Comics/<Series>` with is_dir=true)
+        // when the local directory or catalog already holds individual child chapter files under it.
+        if item.is_dir && item.category == "comic" {
+            let target_abs_check = lib_root.join(&meta.rel_path);
+            let norm_parent = meta.rel_path.replace('\\', "/").trim_matches('/').to_string();
+            let prefix = format!("{}/", norm_parent);
+            let snapshot_has_children = snapshot.items.iter().any(|other| {
+                if other.deleted || other.item_id == item.item_id {
+                    return false;
+                }
+                crypto::decrypt_json::<DecryptedItemMeta>(&cfg.family_key, &other.enc_meta)
+                    .map(|m| m.rel_path.replace('\\', "/").starts_with(&prefix))
+                    .unwrap_or(false)
+            });
+            if snapshot_has_children || dir_contains_child_comic_volumes(&target_abs_check) {
+                continue;
+            }
+        }
+
         // 5b. Check if we already have this exact version locally
         let target_abs = lib_root.join(&meta.rel_path);
         let already_have = match &local_entry_opt {
@@ -2238,9 +2257,38 @@ fn scan_and_diff_local(
         .filter(|(_, e)| !e.deleted && subscribed.contains(&e.category))
         .map(|(k, _)| k.clone())
         .collect();
+
+    // Schema-upgrade safety: if a legacy `is_dir: true` entry (e.g. a comic series folder that previously
+    // got scanned as a directory volume due to `cover.*`) is now superseded by individual child volumes
+    // inside that same directory, silently retire the stale parent entry WITHOUT emitting a tombstone!
+    let mut superseded_dir_ids: Vec<String> = Vec::new();
+    for id in &prev_alive_ids {
+        if scanned_map.contains_key(id) {
+            continue;
+        }
+        if let Some(entry) = mf.entries.get(id) {
+            if entry.is_dir {
+                let norm = entry.rel_path.replace('\\', "/").trim_matches('/').to_string();
+                let prefix = format!("{}/", norm);
+                let has_alive_children = scanned_map
+                    .values()
+                    .any(|s| s.rel_path.replace('\\', "/").starts_with(&prefix));
+                if has_alive_children {
+                    superseded_dir_ids.push(id.clone());
+                }
+            }
+        }
+    }
+    if !superseded_dir_ids.is_empty() {
+        for id in &superseded_dir_ids {
+            mf.entries.remove(id);
+        }
+        dirty = true;
+    }
+
     let missing_ids: Vec<String> = prev_alive_ids
         .iter()
-        .filter(|id| !scanned_map.contains_key(*id))
+        .filter(|id| !scanned_map.contains_key(*id) && !superseded_dir_ids.contains(*id))
         .cloned()
         .collect();
 
@@ -2283,20 +2331,70 @@ fn scan_and_diff_local(
     Ok((present_ids, mutations, warning))
 }
 
+fn dir_contains_child_comic_volumes(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if util::is_hidden_or_junk(&name) {
+            continue;
+        }
+        let p = entry.path();
+        if p.is_file() && util::is_comic_archive_ext(&p) {
+            return true;
+        }
+        if p.is_dir() {
+            if let Ok(sub) = fs::read_dir(&p) {
+                for se in sub.flatten() {
+                    let sp = se.path();
+                    if sp.is_file() && (util::is_image_ext(&sp) || util::is_comic_archive_ext(&sp)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_shared_series_sidecar_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) else {
+        return false;
+    };
+    matches!(
+        name.as_str(),
+        "comicinfo.xml"
+            | "cover.jpg"
+            | "cover.jpeg"
+            | "cover.png"
+            | "cover.webp"
+            | "folder.jpg"
+            | "folder.jpeg"
+            | "folder.png"
+            | "folder.webp"
+    )
+}
+
 fn apply_remote_delete(
     library_root: &Path,
     meta: &DecryptedItemMeta,
     use_local_trash: bool,
 ) -> Result<()> {
-    let mut targets = vec![meta.rel_path.clone()];
-    for sc in &meta.sidecars {
-        targets.push(sc.clone());
+    let primary_abs = library_root.join(&meta.rel_path);
+
+    // Safety guard 1: NEVER wipe a multi-chapter comic series container folder via a single legacy dir tombstone.
+    // Genuine whole-series deletion emits individual chapter tombstones for every child volume.
+    if primary_abs.is_dir() && dir_contains_child_comic_volumes(&primary_abs) {
+        return Ok(());
     }
 
-    for rel in targets {
-        let abs = library_root.join(&rel);
-        if !abs.exists() || !util::is_inside_root(library_root, &abs) {
-            continue;
+    let delete_one = |abs: &Path, rel: &str| {
+        if !abs.exists() || !util::is_inside_root(library_root, abs) {
+            return;
         }
         if use_local_trash {
             let trash_dir = library_root.join(".trash");
@@ -2307,18 +2405,34 @@ fn apply_remote_delete(
                 .unwrap_or_else(|| "item".to_string());
             let trash_name = format!("{}_{}", util::now_ms(), name);
             let dest = trash_dir.join(&trash_name);
-            if fs::rename(&abs, &dest).is_ok() {
-                let _ = fs::write(trash_dir.join(format!("{}.aio_meta", trash_name)), &rel);
+            if fs::rename(abs, &dest).is_ok() {
+                let _ = fs::write(trash_dir.join(format!("{}.aio_meta", trash_name)), rel);
             } else if abs.is_dir() {
-                let _ = fs::remove_dir_all(&abs);
+                let _ = fs::remove_dir_all(abs);
             } else {
-                let _ = fs::remove_file(&abs);
+                let _ = fs::remove_file(abs);
             }
         } else if abs.is_dir() {
-            let _ = fs::remove_dir_all(&abs);
+            let _ = fs::remove_dir_all(abs);
         } else {
-            let _ = fs::remove_file(&abs);
+            let _ = fs::remove_file(abs);
         }
+    };
+
+    // Delete primary target first so remaining-chapter checks for shared sidecars are accurate
+    delete_one(&primary_abs, &meta.rel_path);
+
+    for sc in &meta.sidecars {
+        let sc_abs = library_root.join(sc);
+        // Safety guard 2: NEVER delete series-level ComicInfo.xml / cover.* if sibling chapters still exist!
+        if is_shared_series_sidecar_name(&sc_abs) {
+            if let Some(parent) = sc_abs.parent() {
+                if dir_contains_child_comic_volumes(parent) {
+                    continue;
+                }
+            }
+        }
+        delete_one(&sc_abs, sc);
     }
 
     Ok(())
@@ -2356,6 +2470,99 @@ mod tests {
         let k2 = crypto::generate_family_key();
         let ct = crypto::encrypt_str(&k1, "secret metadata").unwrap();
         assert!(crypto::decrypt_str(&k2, &ct).is_err());
+    }
+
+    #[test]
+    fn comic_series_delete_guards_preserve_chapters_and_shared_sidecars() {
+        let tmp = std::env::temp_dir().join(format!("aio_sync_comic_guard_{}", util::now_ms()));
+        let series_dir = tmp.join("Comics").join("星环快车");
+        fs::create_dir_all(&series_dir).unwrap();
+        fs::write(tmp.join(".sync-root"), "ok").unwrap();
+
+        // Build two tiny valid .cbz chapters + series cover.png + ComicInfo.xml
+        let tiny_png: [u8; 24] = [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        ];
+        fs::write(series_dir.join("cover.png"), &tiny_png).unwrap();
+        fs::write(
+            series_dir.join("ComicInfo.xml"),
+            "<ComicInfo><Series>星环快车</Series></ComicInfo>",
+        )
+        .unwrap();
+        for name in ["001.cbz", "002.cbz"] {
+            let f = File::create(series_dir.join(name)).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opt = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            z.start_file("001.png", opt).unwrap();
+            std::io::Write::write_all(&mut z, &tiny_png).unwrap();
+            z.finish().unwrap();
+        }
+
+        // Guard B: legacy parent-directory tombstone must NOT wipe a multi-chapter series folder
+        let legacy_dir_meta = DecryptedItemMeta {
+            rel_path: "Comics/星环快车".to_string(),
+            title: "星环快车".to_string(),
+            sidecars: vec![],
+        };
+        apply_remote_delete(&tmp, &legacy_dir_meta, true).unwrap();
+        assert!(series_dir.join("001.cbz").is_file());
+        assert!(series_dir.join("002.cbz").is_file());
+
+        // Guard C: deleting chapter 1 must keep series-level cover.png & ComicInfo.xml while chapter 2 exists
+        let ch1_meta = DecryptedItemMeta {
+            rel_path: "Comics/星环快车/001.cbz".to_string(),
+            title: "001".to_string(),
+            sidecars: vec![
+                "Comics/星环快车/ComicInfo.xml".to_string(),
+                "Comics/星环快车/cover.png".to_string(),
+            ],
+        };
+        apply_remote_delete(&tmp, &ch1_meta, true).unwrap();
+        assert!(!series_dir.join("001.cbz").exists());
+        assert!(series_dir.join("002.cbz").is_file());
+        assert!(series_dir.join("cover.png").is_file());
+        assert!(series_dir.join("ComicInfo.xml").is_file());
+
+        // Guard A: scan_and_diff_local must retire superseded legacy parent `is_dir` without emitting a tombstone
+        let cfg_dir = tmp.join("cfg");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let mut mf = LocalManifestFile::default();
+        let legacy_id = util::make_stable_id("sync_c", "Comics/星环快车");
+        mf.entries.insert(
+            legacy_id.clone(),
+            LocalManifestEntry {
+                item_id: legacy_id.clone(),
+                category: "comic".to_string(),
+                rel_path: "Comics/星环快车".to_string(),
+                title: "星环快车".to_string(),
+                content_hash: "old".to_string(),
+                size_bytes: 100,
+                modified_ms: 1,
+                is_dir: true,
+                sidecars: vec![],
+                revision: 1,
+                deleted: false,
+            },
+        );
+        let mf_lock = Arc::new(Mutex::new(mf));
+        let sub: HashSet<String> = ["comic".to_string()].into_iter().collect();
+        let (_, mutations, _) = scan_and_diff_local(
+            &tmp,
+            &cfg_dir.to_string_lossy(),
+            &sub,
+            true,
+            &mf_lock,
+        )
+        .unwrap();
+        assert!(
+            !mutations.iter().any(|m| m.item_id == legacy_id && m.deleted),
+            "Must NOT emit a deletion tombstone for superseded parent directory"
+        );
+        assert!(!mf_lock.lock().unwrap().entries.contains_key(&legacy_id));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
