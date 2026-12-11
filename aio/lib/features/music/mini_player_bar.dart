@@ -48,16 +48,15 @@ class MiniPlayerBar extends StatelessWidget {
                     music: music,
                   ),
                   transitionsBuilder: (_, anim, _, child) {
-                    final curved = CurvedAnimation(
-                      parent: anim,
-                      curve: AioMotion.smooth,
+                    final offset = anim.drive(
+                      Tween<Offset>(
+                        begin: const Offset(0, 1.0),
+                        end: Offset.zero,
+                      ).chain(CurveTween(curve: AioMotion.smooth)),
                     );
                     return SlideTransition(
-                      position: Tween<Offset>(
-                        begin: const Offset(0, 0.08),
-                        end: Offset.zero,
-                      ).animate(curved),
-                      child: FadeTransition(opacity: curved, child: child),
+                      position: offset,
+                      child: child,
                     );
                   },
                 ),

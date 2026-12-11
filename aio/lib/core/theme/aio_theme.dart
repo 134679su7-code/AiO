@@ -251,9 +251,161 @@ class AioTheme {
       ),
       pageTransitionsTheme: const PageTransitionsTheme(
         builders: {
-          TargetPlatform.android: FadeForwardsPageTransitionsBuilder(),
-          TargetPlatform.windows: FadeUpwardsPageTransitionsBuilder(),
+          TargetPlatform.android: AioSlidePageTransitionsBuilder(),
+          TargetPlatform.windows: AioFadeThroughPageTransitionsBuilder(),
         },
+      ),
+    );
+  }
+}
+
+/// Crisp opaque horizontal slide page transition for Android (phone & tablet):
+/// incoming page slides cleanly from the right at full opacity while the outgoing
+/// page shifts gently left with subtle parallax — zero semi-transparent overlap.
+class AioSlidePageTransitionsBuilder extends PageTransitionsBuilder {
+  const AioSlidePageTransitionsBuilder();
+
+  @override
+  Duration get transitionDuration => const Duration(milliseconds: 260);
+
+  @override
+  Duration get reverseTransitionDuration => const Duration(milliseconds: 230);
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    final enterSlide = animation.drive(
+      Tween<Offset>(
+        begin: const Offset(1.0, 0.0),
+        end: Offset.zero,
+      ).chain(CurveTween(curve: Curves.easeOutCubic)),
+    );
+    final exitSlide = secondaryAnimation.drive(
+      Tween<Offset>(
+        begin: Offset.zero,
+        end: const Offset(-0.24, 0.0),
+      ).chain(CurveTween(curve: Curves.easeOutCubic)),
+    );
+
+    return SlideTransition(
+      position: exitSlide,
+      child: SlideTransition(
+        position: enterSlide,
+        child: child,
+      ),
+    );
+  }
+}
+
+/// Strictly sequential fade-through page transition for desktop:
+/// outgoing page fades out to 0 BEFORE incoming page begins fading in,
+/// eliminating semi-transparent double-exposure overlap at every frame.
+class AioFadeThroughPageTransitionsBuilder extends PageTransitionsBuilder {
+  const AioFadeThroughPageTransitionsBuilder();
+
+  @override
+  Duration get transitionDuration => const Duration(milliseconds: 220);
+
+  @override
+  Duration get reverseTransitionDuration => const Duration(milliseconds: 200);
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    return _AioFadeThroughTransition(
+      animation: animation,
+      secondaryAnimation: secondaryAnimation,
+      child: child,
+    );
+  }
+}
+
+class _AioFadeThroughTransition extends StatefulWidget {
+  final Animation<double> animation;
+  final Animation<double> secondaryAnimation;
+  final Widget child;
+
+  const _AioFadeThroughTransition({
+    required this.animation,
+    required this.secondaryAnimation,
+    required this.child,
+  });
+
+  @override
+  State<_AioFadeThroughTransition> createState() =>
+      _AioFadeThroughTransitionState();
+}
+
+class _AioFadeThroughTransitionState extends State<_AioFadeThroughTransition> {
+  late CurvedAnimation _enterOpacity;
+  late Animation<Offset> _enterSlide;
+  late CurvedAnimation _exitProgress;
+  late Animation<double> _exitOpacity;
+
+  @override
+  void initState() {
+    super.initState();
+    _initAnimations();
+  }
+
+  void _initAnimations() {
+    _enterOpacity = CurvedAnimation(
+      parent: widget.animation,
+      curve: const Interval(0.32, 1.0, curve: Curves.easeOutCubic),
+      reverseCurve: const Interval(0.68, 1.0, curve: Curves.easeInCubic),
+    );
+    _enterSlide = Tween<Offset>(
+      begin: const Offset(0, 0.012),
+      end: Offset.zero,
+    ).animate(_enterOpacity);
+
+    _exitProgress = CurvedAnimation(
+      parent: widget.secondaryAnimation,
+      curve: const Interval(0.0, 0.32, curve: Curves.easeOut),
+      reverseCurve: const Interval(0.0, 0.68, curve: Curves.easeInCubic),
+    );
+    _exitOpacity =
+        Tween<double>(begin: 1.0, end: 0.0).animate(_exitProgress);
+  }
+
+  @override
+  void didUpdateWidget(covariant _AioFadeThroughTransition oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animation != widget.animation ||
+        oldWidget.secondaryAnimation != widget.secondaryAnimation) {
+      _enterOpacity.dispose();
+      _exitProgress.dispose();
+      _initAnimations();
+    }
+  }
+
+  @override
+  void dispose() {
+    _enterOpacity.dispose();
+    _exitProgress.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FadeTransition(
+      opacity: _exitOpacity,
+      child: FadeTransition(
+        opacity: _enterOpacity,
+        child: SlideTransition(
+          position: _enterSlide,
+          child: widget.child,
+        ),
       ),
     );
   }

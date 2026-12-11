@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/sync/sync_ring_button.dart';
@@ -303,5 +304,70 @@ void main() {
         expect(splitArcClear, closeTo(g.clearGapDeg, 1e-6));
       }
     }
+  });
+
+  testWidgets('AioFadeThroughPageTransitionsBuilder never overlaps outgoing and incoming routes',
+      (tester) async {
+    final navKey = GlobalKey<NavigatorState>();
+    const builder = AioFadeThroughPageTransitionsBuilder();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: navKey,
+        theme: ThemeData(
+          pageTransitionsTheme: const PageTransitionsTheme(
+            builders: {
+              TargetPlatform.windows: builder,
+              TargetPlatform.android: builder,
+              TargetPlatform.linux: builder,
+              TargetPlatform.macOS: builder,
+            },
+          ),
+        ),
+        home: const Scaffold(body: Center(child: Text('PAGE_A'))),
+      ),
+    );
+
+    double effectiveOpacity(String label) {
+      final finder = find.text(label);
+      if (finder.evaluate().isEmpty) return 0.0;
+      var op = 1.0;
+      for (final ancestor in tester.widgetList<FadeTransition>(
+        find.ancestor(of: finder, matching: find.byType(FadeTransition)),
+      )) {
+        op *= ancestor.opacity.value;
+      }
+      return op;
+    }
+
+    // Push PAGE_B and sample every 15ms: at NO point may both pages be visible simultaneously
+    navKey.currentState!.push(
+      MaterialPageRoute<void>(
+        builder: (_) => const Scaffold(body: Center(child: Text('PAGE_B'))),
+      ),
+    );
+    await tester.pump();
+    for (var ms = 0; ms <= 240; ms += 15) {
+      final opA = effectiveOpacity('PAGE_A');
+      final opB = effectiveOpacity('PAGE_B');
+      expect(opA > 0.001 && opB > 0.001, isFalse,
+          reason: 'Push overlap at ${ms}ms: opA=$opA opB=$opB');
+      await tester.pump(const Duration(milliseconds: 15));
+    }
+    await tester.pumpAndSettle();
+    expect(effectiveOpacity('PAGE_B'), closeTo(1.0, 1e-6));
+
+    // Pop back to PAGE_A and sample every 15ms: strictly zero overlap on reverse too
+    navKey.currentState!.pop();
+    await tester.pump();
+    for (var ms = 0; ms <= 240; ms += 15) {
+      final opA = effectiveOpacity('PAGE_A');
+      final opB = effectiveOpacity('PAGE_B');
+      expect(opA > 0.001 && opB > 0.001, isFalse,
+          reason: 'Pop overlap at ${ms}ms: opA=$opA opB=$opB');
+      await tester.pump(const Duration(milliseconds: 15));
+    }
+    await tester.pumpAndSettle();
+    expect(effectiveOpacity('PAGE_A'), closeTo(1.0, 1e-6));
   });
 }

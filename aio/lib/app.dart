@@ -34,6 +34,10 @@ class AioApp extends StatelessWidget {
           theme: AioTheme.light(customFont: customFont),
           darkTheme: AioTheme.dark(customFont: customFont),
           themeMode: appState.themeMode,
+          builder: (context, child) => ColoredBox(
+            color: Theme.of(context).scaffoldBackgroundColor,
+            child: child ?? const SizedBox.shrink(),
+          ),
           home: AioShell(
             appState: appState,
             music: music,

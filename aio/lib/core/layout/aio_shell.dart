@@ -4,7 +4,6 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
-import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/aio_brand_icon.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
@@ -242,9 +241,28 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
         final content = Stack(
           children: [
             AnimatedSwitcher(
-              duration: AioMotion.fast,
-              switchInCurve: AioMotion.smooth,
-              switchOutCurve: AioMotion.smooth,
+              duration: const Duration(milliseconds: 210),
+              reverseDuration: const Duration(milliseconds: 210),
+              switchInCurve:
+                  const Interval(0.32, 1.0, curve: Curves.easeOutCubic),
+              switchOutCurve:
+                  const Interval(0.68, 1.0, curve: Curves.easeInCubic),
+              transitionBuilder: (child, animation) {
+                final isIncoming = child.key == ValueKey(_tabIndex);
+                if (!isIncoming) {
+                  return FadeTransition(opacity: animation, child: child);
+                }
+                return FadeTransition(
+                  opacity: animation,
+                  child: SlideTransition(
+                    position: Tween<Offset>(
+                      begin: const Offset(0, 0.012),
+                      end: Offset.zero,
+                    ).animate(animation),
+                    child: child,
+                  ),
+                );
+              },
               child: KeyedSubtree(
                 key: ValueKey(_tabIndex),
                 child: pages[_tabIndex],
