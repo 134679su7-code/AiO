@@ -385,7 +385,7 @@ class SyncQueueSheet extends StatelessWidget {
             ),
             const SizedBox(height: 6),
             Text(
-              '其他设备新增小说、漫画或音乐时，会自动出现在此列表并静默加密同步。',
+              '其他设备新增图书、漫画或音乐时，会自动出现在此列表并静默加密同步。',
               textAlign: TextAlign.center,
               style: TextStyle(
                 fontSize: 12.5,

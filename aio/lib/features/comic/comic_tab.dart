@@ -7,11 +7,15 @@ import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/async_cover.dart';
 import 'package:aio/core/widgets/hover_card.dart';
 import 'package:aio/core/widgets/library_welcome_card.dart';
+import 'package:aio/features/comic/comic_category_dialogs.dart';
+import 'package:aio/features/comic/comic_detail_page.dart';
 import 'package:aio/features/comic/comic_reader_page.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/sync/pending_offline_section.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/src/rust/api/models.dart';
+
+enum _ComicView { recent, collection, folders }
 
 class ComicTab extends StatefulWidget {
   final AioAppState appState;
@@ -34,7 +38,10 @@ class ComicTab extends StatefulWidget {
 }
 
 class _ComicTabState extends State<ComicTab> {
+  _ComicView _view = _ComicView.recent;
+  String? _selectedCollectionId;
   String _query = '';
+  String? _selectedFolder;
 
   String _seriesRootAbsPath(ComicSeries series) {
     if (series.volumes.length <= 1) {
@@ -47,172 +54,62 @@ class _ComicTabState extends State<ComicTab> {
     return '$root${Platform.pathSeparator}$sub';
   }
 
-  void _openSeries(ComicSeries series, {bool focusDeleteMode = false}) {
-    if (!focusDeleteMode && series.volumes.length == 1) {
-      _openVolume(series, 0);
-      return;
-    }
+  /// Unified ordering: read comics first by most recently read, then unread
+  /// comics by most recently imported/modified (newest first).
+  List<ComicSeries> _sortByRecent(List<ComicSeries> list) {
+    final sorted = List<ComicSeries>.from(list);
+    sorted.sort((a, b) {
+      final pa = widget.appState.comicProgress[a.id];
+      final pb = widget.appState.comicProgress[b.id];
+      if (pa != null && pb != null) {
+        final cmp = pb.updatedAtMs.compareTo(pa.updatedAtMs);
+        if (cmp != 0) return cmp;
+      } else if (pa != null) {
+        return -1;
+      } else if (pb != null) {
+        return 1;
+      }
+      final mCmp = b.modifiedMs.compareTo(a.modifiedMs);
+      if (mCmp != 0) return mCmp;
+      return a.title.compareTo(b.title);
+    });
+    return sorted;
+  }
 
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (ctx) => ListenableBuilder(
-        listenable: widget.appState,
-        builder: (_, _) {
-          final latestSeries = widget.appState.comics
-              .where((c) => c.id == series.id)
-              .firstOrNull;
-          if (latestSeries == null || latestSeries.volumes.isEmpty) {
-            return const SizedBox(
-              height: 160,
-              child: Center(child: Text('该漫画已从本地移除')),
-            );
-          }
-          final saved = widget.appState.comicProgress[latestSeries.id];
-          return DraggableScrollableSheet(
-            expand: false,
-            initialChildSize: 0.6,
-            maxChildSize: 0.9,
-            builder: (_, scrollCtrl) => Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 0, 12, 10),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              latestSeries.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 17,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            Text(
-                              focusDeleteMode
-                                  ? '选择要单独删除的章节/卷（便于替换损坏章节）'
-                                  : '共 ${latestSeries.volumes.length} 卷/话 · ${latestSeries.totalPagesHint} 页',
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                color: Theme.of(context)
-                                    .colorScheme
-                                    .onSurfaceVariant,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      if (!focusDeleteMode && saved != null)
-                        FilledButton.tonal(
-                          onPressed: () {
-                            final idx = latestSeries.volumes
-                                .indexWhere((v) => v.id == saved.volumeId);
-                            Navigator.pop(ctx);
-                            _openVolume(latestSeries, idx >= 0 ? idx : 0);
-                          },
-                          child: const Text('继续阅读'),
-                        ),
-                      IconButton(
-                        tooltip: '删除整部漫画',
-                        icon: Icon(
-                          Icons.delete_sweep_outlined,
-                          color: Theme.of(context).colorScheme.error,
-                        ),
-                        onPressed: () async {
-                          final deleted =
-                              await _confirmDeleteWholeSeries(latestSeries);
-                          if (deleted && ctx.mounted) {
-                            Navigator.pop(ctx);
-                          }
-                        },
-                      ),
-                    ],
-                  ),
-                ),
-                const Divider(),
-                Expanded(
-                  child: ListView.builder(
-                    controller: scrollCtrl,
-                    itemCount: latestSeries.volumes.length,
-                    itemBuilder: (_, i) {
-                      final v = latestSeries.volumes[i];
-                      final isCurrent = saved?.volumeId == v.id;
-                      return ListTile(
-                        leading: Icon(
-                          v.kind == 'cbz'
-                              ? Icons.folder_zip_outlined
-                              : Icons.photo_library_outlined,
-                          color: isCurrent
-                              ? Theme.of(context).colorScheme.primary
-                              : null,
-                        ),
-                        title: Text(
-                          v.title,
-                          style: TextStyle(
-                            fontWeight:
-                                isCurrent ? FontWeight.w600 : FontWeight.w400,
-                            color: isCurrent
-                                ? Theme.of(context).colorScheme.primary
-                                : null,
-                          ),
-                        ),
-                        subtitle: Text(
-                          isCurrent
-                              ? '看到第 ${(saved!.pageIndex + 1)} / ${v.pageCount} 页'
-                              : '${v.pageCount} 页',
-                        ),
-                        trailing: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            IconButton(
-                              tooltip: '仅删除这一话/卷',
-                              icon: Icon(
-                                Icons.delete_outline_rounded,
-                                size: 20,
-                                color: focusDeleteMode
-                                    ? Theme.of(context).colorScheme.error
-                                    : Theme.of(context)
-                                        .colorScheme
-                                        .onSurfaceVariant,
-                              ),
-                              onPressed: () =>
-                                  _confirmDeleteVolume(latestSeries, v),
-                            ),
-                            if (!focusDeleteMode)
-                              const Icon(Icons.chevron_right_rounded),
-                          ],
-                        ),
-                        onTap: () {
-                          if (focusDeleteMode) {
-                            _confirmDeleteVolume(latestSeries, v);
-                          } else {
-                            Navigator.pop(ctx);
-                            _openVolume(latestSeries, i);
-                          }
-                        },
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
-          );
-        },
+  void _openComicDetail(
+    ComicSeries series, {
+    bool manageChapters = false,
+  }) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => ComicDetailPage(
+          series: series,
+          appState: widget.appState,
+          music: widget.music,
+          initialManageChapters: manageChapters,
+        ),
       ),
     );
   }
 
-  void _openVolume(ComicSeries series, int volumeIndex) {
+  void _openComicReader(ComicSeries series) {
+    if (series.volumes.isEmpty) return;
+    final prog = widget.appState.comicProgress[series.id];
+    int volIdx = 0;
+    int? pageIdx;
+    if (prog != null) {
+      final idx = series.volumes.indexWhere((v) => v.id == prog.volumeId);
+      if (idx >= 0) {
+        volIdx = idx;
+        pageIdx = prog.pageIndex;
+      }
+    }
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => ComicReaderPage(
           series: series,
-          initialVolumeIndex: volumeIndex,
+          initialVolumeIndex: volIdx,
+          initialPageIndex: pageIdx,
           appState: widget.appState,
           music: widget.music,
         ),
@@ -220,40 +117,13 @@ class _ComicTabState extends State<ComicTab> {
     );
   }
 
-  Future<bool> _confirmDeleteVolume(ComicSeries series, ComicVolume vol) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('仅删除这一话/卷？'),
-        content: Text(
-          widget.appState.global.useLocalTrash
-              ? '将把《${series.title}》的「${vol.title}」移入本地 .trash 缓冲，其余章节不受影响（方便你重新放入替换）。'
-              : '将永久删除「${vol.relPath}」，其余章节不受影响。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('删除此话'),
-          ),
-        ],
-      ),
-    );
-    if (ok == true) {
-      final res = await widget.appState.deleteItem(vol.absPath);
-      if (res && mounted) {
-        AioToast.show(
-          context,
-          '已删除章节「${vol.title}」',
-          tone: AioToastTone.success,
-        );
-      }
-      return res;
+  void _handleComicTap(ComicSeries series) {
+    final hasProgress = widget.appState.comicProgress.containsKey(series.id);
+    if (hasProgress) {
+      _openComicReader(series);
+    } else {
+      _openComicDetail(series);
     }
-    return false;
   }
 
   Future<bool> _confirmDeleteWholeSeries(ComicSeries series) async {
@@ -266,8 +136,8 @@ class _ComicTabState extends State<ComicTab> {
         content: Text(
           widget.appState.global.useLocalTrash
               ? (isMulti
-                  ? '将把《${series.title}》整部目录（共 ${series.volumes.length} 话/卷）移入本地 .trash 回收缓冲。'
-                  : '将把《${series.title}》移入本地 .trash 回收缓冲。')
+                  ? '将把《${series.title}》整部目录（共 ${series.volumes.length} 话）移入本地回收站。'
+                  : '将把《${series.title}》移入本地回收站。')
               : '将永久删除本地文件「$targetPath」。',
         ),
         actions: [
@@ -300,43 +170,74 @@ class _ComicTabState extends State<ComicTab> {
     return false;
   }
 
-  Future<void> _confirmDeleteSeries(ComicSeries series) async {
-    if (series.volumes.length <= 1) {
-      await _confirmDeleteWholeSeries(series);
-      return;
-    }
-
-    final choice = await showDialog<String>(
+  Future<void> _showMobileActionSheet(ComicSeries series) async {
+    final isMulti = series.volumes.length > 1;
+    final choice = await showModalBottomSheet<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('删除《${series.title}》'),
-        content: Text(
-          '这部漫画包含 ${series.volumes.length} 个章节/卷。你想只删除其中某一话（方便替换），还是删除整部漫画？',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton.tonal(
-            onPressed: () => Navigator.pop(ctx, 'chapter'),
-            child: const Text('按章节删除'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(ctx).colorScheme.error,
-              foregroundColor: Theme.of(ctx).colorScheme.onError,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.label_outline_rounded),
+              title: const Text('加入分类'),
+              onTap: () => Navigator.pop(ctx, 'category'),
             ),
-            onPressed: () => Navigator.pop(ctx, 'whole'),
-            child: const Text('删除整部'),
-          ),
-        ],
+            ListTile(
+              leading: const Icon(Icons.info_outline_rounded),
+              title: const Text('查看详情'),
+              onTap: () => Navigator.pop(ctx, 'detail'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.auto_stories_rounded),
+              title: const Text('直接阅读'),
+              onTap: () => Navigator.pop(ctx, 'open'),
+            ),
+            if (Platform.isWindows)
+              ListTile(
+                leading: const Icon(Icons.folder_open_rounded),
+                title: const Text('在资源管理器中显示'),
+                onTap: () => Navigator.pop(ctx, 'reveal'),
+              ),
+            if (isMulti)
+              ListTile(
+                leading: const Icon(Icons.delete_sweep_outlined),
+                title: const Text('按话删除…'),
+                onTap: () => Navigator.pop(ctx, 'delete_chapter'),
+              ),
+            ListTile(
+              leading: Icon(
+                Icons.delete_outline_rounded,
+                color: Theme.of(ctx).colorScheme.error,
+              ),
+              title: Text(
+                isMulti ? '删除整部漫画' : '删除本地文件',
+                style: TextStyle(color: Theme.of(ctx).colorScheme.error),
+              ),
+              onTap: () => Navigator.pop(ctx, 'delete_whole'),
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
       ),
     );
-
-    if (choice == 'chapter') {
-      _openSeries(series, focusDeleteMode: true);
-    } else if (choice == 'whole') {
+    if (!mounted || choice == null) return;
+    if (choice == 'category') {
+      await ComicCategoryDialogs.pickCategoriesForSeries(
+        context,
+        widget.appState,
+        series,
+      );
+    } else if (choice == 'detail') {
+      _openComicDetail(series);
+    } else if (choice == 'open') {
+      _openComicReader(series);
+    } else if (choice == 'reveal') {
+      await widget.appState.revealInExplorer(_seriesRootAbsPath(series));
+    } else if (choice == 'delete_chapter') {
+      _openComicDetail(series, manageChapters: true);
+    } else if (choice == 'delete_whole') {
       await _confirmDeleteWholeSeries(series);
     }
   }
@@ -347,26 +248,426 @@ class _ComicTabState extends State<ComicTab> {
       context: context,
       position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx + 1, pos.dy + 1),
       items: [
-        const PopupMenuItem(value: 'open', child: Text('打开阅读')),
+        const PopupMenuItem(value: 'category', child: Text('加入分类')),
+        const PopupMenuItem(value: 'detail', child: Text('查看详情')),
+        const PopupMenuItem(value: 'open', child: Text('直接阅读')),
         if (Platform.isWindows)
           const PopupMenuItem(value: 'reveal', child: Text('在资源管理器中显示')),
         if (isMulti)
-          const PopupMenuItem(value: 'delete_chapter', child: Text('按章节删除…')),
+          const PopupMenuItem(value: 'delete_chapter', child: Text('按话删除…')),
         PopupMenuItem(
           value: 'delete_whole',
           child: Text(isMulti ? '删除整部漫画' : '删除本地文件'),
         ),
       ],
     );
-    if (choice == 'open') {
-      _openSeries(series);
+    if (!mounted || choice == null) return;
+    if (choice == 'category') {
+      await ComicCategoryDialogs.pickCategoriesForSeries(
+        context,
+        widget.appState,
+        series,
+      );
+    } else if (choice == 'detail') {
+      _openComicDetail(series);
+    } else if (choice == 'open') {
+      _openComicReader(series);
     } else if (choice == 'reveal') {
       await widget.appState.revealInExplorer(_seriesRootAbsPath(series));
     } else if (choice == 'delete_chapter') {
-      _openSeries(series, focusDeleteMode: true);
+      _openComicDetail(series, manageChapters: true);
     } else if (choice == 'delete_whole') {
       await _confirmDeleteWholeSeries(series);
     }
+  }
+
+  Future<void> _showCollectionMenu(
+    ComicCollection col, {
+    Offset? globalPos,
+  }) async {
+    String? choice;
+    if (globalPos != null) {
+      choice = await showMenu<String>(
+        context: context,
+        position: RelativeRect.fromLTRB(
+          globalPos.dx,
+          globalPos.dy,
+          globalPos.dx + 1,
+          globalPos.dy + 1,
+        ),
+        items: const [
+          PopupMenuItem(value: 'items', child: Text('管理漫画')),
+          PopupMenuItem(value: 'rename', child: Text('重命名分类')),
+          PopupMenuItem(value: 'delete', child: Text('删除分类')),
+        ],
+      );
+    } else {
+      choice = await showModalBottomSheet<String>(
+        context: context,
+        showDragHandle: true,
+        builder: (ctx) => SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                title: Text(
+                  col.name,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                subtitle: Text('${col.comicIds.length} 部漫画'),
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.playlist_add_check_rounded),
+                title: const Text('管理漫画'),
+                onTap: () => Navigator.pop(ctx, 'items'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.edit_outlined),
+                title: const Text('重命名分类'),
+                onTap: () => Navigator.pop(ctx, 'rename'),
+              ),
+              ListTile(
+                leading: Icon(
+                  Icons.delete_outline_rounded,
+                  color: Theme.of(ctx).colorScheme.error,
+                ),
+                title: Text(
+                  '删除分类',
+                  style: TextStyle(color: Theme.of(ctx).colorScheme.error),
+                ),
+                onTap: () => Navigator.pop(ctx, 'delete'),
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        ),
+      );
+    }
+    if (!mounted || choice == null) return;
+    if (choice == 'items') {
+      await ComicCategoryDialogs.manageSeriesInCategory(
+        context,
+        widget.appState,
+        col,
+      );
+    } else if (choice == 'rename') {
+      await ComicCategoryDialogs.showRename(context, widget.appState, col);
+    } else if (choice == 'delete') {
+      final deleted =
+          await ComicCategoryDialogs.confirmDelete(context, widget.appState, col);
+      if (deleted && mounted && _selectedCollectionId == col.id) {
+        setState(() {
+          _view = _ComicView.recent;
+          _selectedCollectionId = null;
+        });
+      }
+    }
+  }
+
+  Future<void> _handleCreateCategory() async {
+    final created =
+        await ComicCategoryDialogs.showCreate(context, widget.appState);
+    if (created != null && mounted) {
+      setState(() {
+        _view = _ComicView.collection;
+        _selectedCollectionId = created.id;
+        _selectedFolder = null;
+      });
+    }
+  }
+
+  Widget _buildGrid(List<ComicSeries> list) {
+    final scheme = Theme.of(context).colorScheme;
+    final filtered = _query.isEmpty
+        ? list
+        : list.where((c) {
+            final q = _query.toLowerCase();
+            if (c.title.toLowerCase().contains(q)) return true;
+            if (c.author.toLowerCase().contains(q)) return true;
+            for (final t in c.tags) {
+              if (t.toLowerCase().contains(q)) return true;
+            }
+            return false;
+          }).toList();
+
+    if (filtered.isEmpty) {
+      return Center(
+        child: Text(
+          '没有匹配的漫画',
+          style: TextStyle(color: scheme.onSurfaceVariant),
+        ),
+      );
+    }
+
+    final width = MediaQuery.sizeOf(context).width;
+    final cols =
+        width >= 1150 ? 6 : (width >= 820 ? 4 : (width >= 560 ? 3 : 2));
+
+    return GridView.builder(
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 110),
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: cols,
+        mainAxisSpacing: 18,
+        crossAxisSpacing: 16,
+        childAspectRatio: 0.62,
+      ),
+      itemCount: filtered.length,
+      itemBuilder: (_, i) {
+        final series = filtered[i];
+        final prog = widget.appState.comicProgress[series.id];
+        final overallRatio = computeComicSeriesProgress(series, prog);
+        final pct = (overallRatio * 100).round();
+        final coverKey = comicCoverCacheKey(series);
+
+        final subtitle = () {
+          if (prog != null) {
+            final volIdx =
+                series.volumes.indexWhere((v) => v.id == prog.volumeId);
+            if (series.volumes.length > 1 && volIdx >= 0) {
+              return '第 ${volIdx + 1}/${series.volumes.length} 话 · $pct%';
+            }
+            return '第 ${prog.pageIndex + 1}/${prog.totalPages} 页 · $pct%';
+          }
+          if (series.author.isNotEmpty) {
+            return series.author;
+          }
+          return '${series.totalPagesHint} 页';
+        }();
+
+        return HoverMediaCard(
+          borderRadius: BorderRadius.circular(14),
+          onTap: () => _handleComicTap(series),
+          onLongPress: () => _showMobileActionSheet(series),
+          onSecondaryTap: (pos) => _showContextMenu(series, pos),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Stack(
+                  children: [
+                    Positioned.fill(
+                      child: AsyncCover(
+                        cacheKey: coverKey,
+                        initialBytes: widget.appState.peekCover(coverKey),
+                        loader: () => widget.appState.loadComicCover(series),
+                        fallbackLabel: series.title,
+                        fallbackIcon: Icons.auto_stories_rounded,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                    ),
+                    Positioned(
+                      top: 8,
+                      right: 8,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 2.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.58),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          series.volumes.length > 1
+                              ? '${series.volumes.length} 话'
+                              : '${series.totalPagesHint} 页',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ),
+                    if (prog != null)
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        child: ClipRRect(
+                          borderRadius: const BorderRadius.vertical(
+                            bottom: Radius.circular(14),
+                          ),
+                          child: LinearProgressIndicator(
+                            value: overallRatio,
+                            minHeight: 3.5,
+                            backgroundColor: Colors.black26,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                series.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontWeight: FontWeight.w600,
+                  fontSize: 13.5,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                subtitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildCollectionView(
+    ComicCollection col,
+    List<ComicSeries> allSortedComics,
+  ) {
+    final scheme = Theme.of(context).colorScheme;
+    final idSet = col.comicIds.toSet();
+    final items = allSortedComics.where((c) => idSet.contains(c.id)).toList();
+
+    if (items.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.bookmarks_outlined,
+                size: 38,
+                color: scheme.onSurfaceVariant.withValues(alpha: 0.55),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                '「${col.name}」里还没有漫画',
+                style: TextStyle(
+                  fontSize: 14,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 14),
+              FilledButton.icon(
+                onPressed: () => ComicCategoryDialogs.manageSeriesInCategory(
+                  context,
+                  widget.appState,
+                  col,
+                ),
+                icon: const Icon(Icons.playlist_add_rounded, size: 18),
+                label: const Text('选择漫画加入'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 2, 16, 2),
+          child: Row(
+            children: [
+              Text(
+                '${items.length} 部',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+              const Spacer(),
+              TextButton.icon(
+                onPressed: () => ComicCategoryDialogs.manageSeriesInCategory(
+                  context,
+                  widget.appState,
+                  col,
+                ),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                ),
+                icon: const Icon(Icons.playlist_add_check_rounded, size: 17),
+                label: const Text('管理漫画', style: TextStyle(fontSize: 12.5)),
+              ),
+              IconButton(
+                tooltip: '分类选项',
+                visualDensity: VisualDensity.compact,
+                icon: Icon(
+                  Icons.more_horiz_rounded,
+                  size: 19,
+                  color: scheme.onSurfaceVariant,
+                ),
+                onPressed: () => _showCollectionMenu(col),
+              ),
+            ],
+          ),
+        ),
+        Expanded(child: _buildGrid(items)),
+      ],
+    );
+  }
+
+  Widget _buildFoldersView(List<ComicSeries> comics) {
+    final Map<String, List<ComicSeries>> byFolder = {};
+    for (final c in comics) {
+      final k = c.folder.isEmpty ? '根目录' : c.folder;
+      byFolder.putIfAbsent(k, () => []).add(c);
+    }
+
+    if (_selectedFolder != null && byFolder.containsKey(_selectedFolder)) {
+      return Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 4, 20, 4),
+            child: Row(
+              children: [
+                IconButton(
+                  icon: const Icon(Icons.arrow_back_rounded),
+                  onPressed: () => setState(() => _selectedFolder = null),
+                ),
+                Text(
+                  _selectedFolder!,
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(child: _buildGrid(_sortByRecent(byFolder[_selectedFolder]!))),
+        ],
+      );
+    }
+
+    final folders = byFolder.keys.toList()..sort();
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 110),
+      itemCount: folders.length,
+      separatorBuilder: (_, _) => const SizedBox(height: 10),
+      itemBuilder: (_, i) {
+        final f = folders[i];
+        return Card(
+          child: ListTile(
+            leading: Icon(
+              Icons.folder_outlined,
+              color: Theme.of(context).colorScheme.primary,
+            ),
+            title: Text(f, style: const TextStyle(fontWeight: FontWeight.w500)),
+            subtitle: Text('${byFolder[f]!.length} 部漫画'),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: () => setState(() => _selectedFolder = f),
+          ),
+        );
+      },
+    );
   }
 
   @override
@@ -375,8 +676,24 @@ class _ComicTabState extends State<ComicTab> {
       listenable: Listenable.merge([widget.appState, widget.sync]),
       builder: (context, _) {
         final comics = widget.appState.comics;
+        final sortedComics = _sortByRecent(comics);
         final pendingOffline = widget.sync.pendingForCategory('comic');
         final scheme = Theme.of(context).colorScheme;
+        final collections = widget.appState.comicCollections;
+
+        ComicCollection? activeCollection;
+        if (_view == _ComicView.collection && _selectedCollectionId != null) {
+          for (final c in collections) {
+            if (c.id == _selectedCollectionId) {
+              activeCollection = c;
+              break;
+            }
+          }
+          if (activeCollection == null) {
+            _view = _ComicView.recent;
+            _selectedCollectionId = null;
+          }
+        }
 
         if (comics.isEmpty) {
           return Column(
@@ -419,19 +736,10 @@ class _ComicTabState extends State<ComicTab> {
           );
         }
 
-        final filtered = _query.isEmpty
-            ? comics
-            : comics
-                .where((c) => c.title.toLowerCase().contains(_query.toLowerCase()))
-                .toList();
-
-        final width = MediaQuery.sizeOf(context).width;
-        final cols = width >= 1150 ? 6 : (width >= 820 ? 4 : (width >= 560 ? 3 : 2));
-
         return Column(
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(20, 12, 20, 10),
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 8),
               child: Row(
                 children: [
                   Text(
@@ -447,7 +755,7 @@ class _ComicTabState extends State<ComicTab> {
                       child: TextField(
                         onChanged: (v) => setState(() => _query = v.trim()),
                         decoration: InputDecoration(
-                          hintText: '搜索漫画名称',
+                          hintText: '搜索漫画名称、作者或标签',
                           prefixIcon: const Icon(Icons.search_rounded, size: 18),
                           isDense: true,
                           filled: true,
@@ -472,120 +780,87 @@ class _ComicTabState extends State<ComicTab> {
                 ],
               ),
             ),
+            SizedBox(
+              height: 44,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                      label: const Text('最近'),
+                      selected: _view == _ComicView.recent,
+                      onSelected: (_) => setState(() {
+                        _view = _ComicView.recent;
+                        _selectedCollectionId = null;
+                        _selectedFolder = null;
+                      }),
+                    ),
+                  ),
+                  for (final col in collections)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: GestureDetector(
+                        onLongPress: () => _showCollectionMenu(col),
+                        onSecondaryTapDown: (d) => _showCollectionMenu(
+                          col,
+                          globalPos: d.globalPosition,
+                        ),
+                        child: ChoiceChip(
+                          label: Text(col.name),
+                          selected: _view == _ComicView.collection &&
+                              _selectedCollectionId == col.id,
+                          onSelected: (_) => setState(() {
+                            _view = _ComicView.collection;
+                            _selectedCollectionId = col.id;
+                            _selectedFolder = null;
+                          }),
+                        ),
+                      ),
+                    ),
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                      label: const Text('文件夹'),
+                      selected: _view == _ComicView.folders,
+                      onSelected: (_) => setState(() {
+                        _view = _ComicView.folders;
+                        _selectedCollectionId = null;
+                        _selectedFolder = null;
+                      }),
+                    ),
+                  ),
+                  ActionChip(
+                    tooltip: '新建分类',
+                    avatar: Icon(
+                      Icons.add_rounded,
+                      size: 16,
+                      color: scheme.primary,
+                    ),
+                    label: Text(
+                      '分类',
+                      style: TextStyle(color: scheme.primary, fontSize: 13),
+                    ),
+                    onPressed: _handleCreateCategory,
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 4),
             PendingOfflineBanner(
               sync: widget.sync,
               category: 'comic',
               categoryLabel: '漫画',
             ),
             Expanded(
-              child: GridView.builder(
-                padding: const EdgeInsets.fromLTRB(20, 4, 20, 110),
-                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: cols,
-                  mainAxisSpacing: 18,
-                  crossAxisSpacing: 16,
-                  childAspectRatio: 0.62,
-                ),
-                itemCount: filtered.length,
-                itemBuilder: (_, i) {
-                  final series = filtered[i];
-                  final prog = widget.appState.comicProgress[series.id];
-                  final stamp = series.volumes.isNotEmpty
-                      ? series.volumes.first.modifiedMs
-                      : 0;
-                  final coverKey = 'cms_${series.id}_$stamp';
-                  return HoverMediaCard(
-                    borderRadius: BorderRadius.circular(14),
-                    onTap: () => _openSeries(series),
-                    onLongPress: () => _confirmDeleteSeries(series),
-                    onSecondaryTap: (pos) => _showContextMenu(series, pos),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Expanded(
-                          child: Stack(
-                            children: [
-                              Positioned.fill(
-                                child: AsyncCover(
-                                  cacheKey: coverKey,
-                                  initialBytes: widget.appState.peekCover(coverKey),
-                                  loader: () =>
-                                      widget.appState.loadComicCover(series),
-                                  fallbackLabel: series.title,
-                                  fallbackIcon: Icons.auto_stories_rounded,
-                                  borderRadius: BorderRadius.circular(14),
-                                ),
-                              ),
-                              Positioned(
-                                top: 8,
-                                right: 8,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 7,
-                                    vertical: 2.5,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: Colors.black.withValues(alpha: 0.58),
-                                    borderRadius: BorderRadius.circular(8),
-                                  ),
-                                  child: Text(
-                                    series.volumes.length > 1
-                                        ? '${series.volumes.length} 话'
-                                        : '${series.totalPagesHint} 页',
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 10.5,
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              if (prog != null)
-                                Positioned(
-                                  left: 0,
-                                  right: 0,
-                                  bottom: 0,
-                                  child: ClipRRect(
-                                    borderRadius: const BorderRadius.vertical(
-                                      bottom: Radius.circular(14),
-                                    ),
-                                    child: LinearProgressIndicator(
-                                      value: prog.ratio,
-                                      minHeight: 3.5,
-                                      backgroundColor: Colors.black26,
-                                    ),
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          series.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontWeight: FontWeight.w600,
-                            fontSize: 13.5,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          prog != null
-                              ? '第 ${prog.pageIndex + 1}/${prog.totalPages} 页'
-                              : '${series.totalPagesHint} 页',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: scheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
-                    ),
-                  );
-                },
-              ),
+              child: switch (_view) {
+                _ComicView.recent => _buildGrid(sortedComics),
+                _ComicView.collection => activeCollection != null
+                    ? _buildCollectionView(activeCollection, sortedComics)
+                    : _buildGrid(sortedComics),
+                _ComicView.folders => _buildFoldersView(sortedComics),
+              },
             ),
           ],
         );

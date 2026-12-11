@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -5,8 +7,11 @@ import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/stable_safe_area.dart';
+import 'package:aio/features/comic/comic_detail_page.dart';
+import 'package:aio/features/comic/comic_image_header.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/sync/sync_ring_button.dart';
+import 'package:aio/src/rust/api/models.dart';
 import 'package:aio/src/rust/api/sync.dart';
 
 void main() {
@@ -461,5 +466,121 @@ void main() {
     expect(phone.collectionIdsForNovel('nvl_2'), isEmpty);
     await phone.deleteNovelCollection(col.id);
     expect(phone.novelCollections, isEmpty);
+  });
+
+  test('ComicCollection, per-series hints/overrides, and multi-chapter progress sync cleanly', () async {
+    final series = ComicSeries(
+      id: 'cms_1',
+      title: '星环快车',
+      author: '林澈',
+      description: '测试漫画',
+      tags: const ['科幻', '日漫'],
+      mangaRtlHint: true,
+      webtoonHint: false,
+      folder: '',
+      relPath: 'Comics/星环快车',
+      coverVolumePath: '/tmp/cover.png',
+      coverVolumeKind: 'file',
+      totalPagesHint: 14,
+      modifiedMs: 1000,
+      volumes: [
+        ComicVolume(
+          id: 'v1',
+          title: '第1话',
+          relPath: 'Comics/星环快车/001.cbz',
+          absPath: '/tmp/001.cbz',
+          kind: 'cbz',
+          pageCount: 5,
+          sizeBytes: BigInt.from(100),
+          modifiedMs: 1000,
+          numberSort: 1.0,
+        ),
+        ComicVolume(
+          id: 'v2',
+          title: '第2话',
+          relPath: 'Comics/星环快车/002.cbz',
+          absPath: '/tmp/002.cbz',
+          kind: 'cbz',
+          pageCount: 5,
+          sizeBytes: BigInt.from(100),
+          modifiedMs: 1000,
+          numberSort: 2.0,
+        ),
+      ],
+    );
+
+    final pc = AioAppState();
+    // ComicInfo.xml <Manga>YesAndRightToLeft</Manga> auto-hints RTL when no manual override exists
+    expect(pc.effectiveComicRtl(series), true);
+    expect(pc.effectiveComicModeForSeries(series), 'webtoon');
+    expect(pc.effectiveComicCoverOffset(series.id), true);
+
+    await pc.setComicModeOverride(series.id, 'double');
+    await pc.setComicRtlOverride(series.id, false);
+    await pc.setComicCoverOffsetOverride(series.id, false);
+    final col = await pc.createComicCollection('连载追更');
+    await pc.setSeriesForComicCollection(col.id, {series.id});
+
+    final bundle = pc.exportGlobalSyncBundleJson();
+    final tablet = AioAppState();
+    await tablet.mergeRemoteGlobalSyncBundleJson(bundle, 7);
+
+    expect(tablet.effectiveComicModeForSeries(series), 'double');
+    expect(tablet.effectiveComicRtl(series), false);
+    expect(tablet.effectiveComicCoverOffset(series.id), false);
+    expect(tablet.comicCollections.length, 1);
+    expect(tablet.collectionIdsForComic(series.id), {col.id});
+
+    // Multi-chapter progress: chapter 2 page index 2 (3rd page of 5) => (5 + 3) / 10 = 0.8
+    const prog = ComicProgress(
+      volumeId: 'v2',
+      pageIndex: 2,
+      totalPages: 5,
+      updatedAtMs: 2000,
+    );
+    expect(computeComicSeriesProgress(series, prog), closeTo(0.8, 1e-6));
+  });
+
+  test('decodeComicImageHeaderSize parses PNG, JPEG, WebP VP8X/VP8L, and GIF dimensions', () {
+    // PNG 1800x1280
+    final png = Uint8List(24)
+      ..setAll(0, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+      ..[18] = (1800 >> 8) & 0xFF
+      ..[19] = 1800 & 0xFF
+      ..[22] = (1280 >> 8) & 0xFF
+      ..[23] = 1280 & 0xFF;
+    expect(decodeComicImageHeaderSize(png), const Size(1800, 1280));
+
+    // GIF89a 900x1200
+    final gif = Uint8List.fromList([
+      0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+      900 & 0xFF, (900 >> 8) & 0xFF,
+      1200 & 0xFF, (1200 >> 8) & 0xFF,
+    ]);
+    expect(decodeComicImageHeaderSize(gif), const Size(900, 1200));
+
+    // WebP VP8X 1600x900 (width-1=1599, height-1=899)
+    final webpX = Uint8List(30);
+    webpX.setAll(0, 'RIFF'.codeUnits);
+    webpX.setAll(8, 'WEBPVP8X'.codeUnits);
+    webpX[24] = 1599 & 0xFF;
+    webpX[25] = (1599 >> 8) & 0xFF;
+    webpX[26] = (1599 >> 16) & 0xFF;
+    webpX[27] = 899 & 0xFF;
+    webpX[28] = (899 >> 8) & 0xFF;
+    webpX[29] = (899 >> 16) & 0xFF;
+    expect(decodeComicImageHeaderSize(webpX), const Size(1600, 900));
+
+    // JPEG SOF0 800x1150
+    final jpeg = Uint8List.fromList([
+      0xFF, 0xD8,
+      0xFF, 0xC0, 0x00, 0x0B, 0x08,
+      (1150 >> 8) & 0xFF, 1150 & 0xFF,
+      (800 >> 8) & 0xFF, 800 & 0xFF,
+      0x03, 0x01, 0x11, 0x00,
+    ]);
+    expect(decodeComicImageHeaderSize(jpeg), const Size(800, 1150));
+
+    expect(decodeComicImageHeaderSize(Uint8List.fromList([1, 2, 3])), isNull);
   });
 }

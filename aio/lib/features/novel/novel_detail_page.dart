@@ -176,7 +176,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('删除小说？'),
+        title: const Text('删除图书？'),
         content: Text(
           widget.appState.global.useLocalTrash
               ? '将把「${widget.novel.title}」移入本地回收站。'

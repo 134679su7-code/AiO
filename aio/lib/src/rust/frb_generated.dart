@@ -1559,6 +1559,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  double dco_decode_box_autoadd_f_64(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as double;
+  }
+
+  @protected
   SyncStartConfig dco_decode_box_autoadd_sync_start_config(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_sync_start_config(raw);
@@ -1586,17 +1592,23 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ComicSeries dco_decode_comic_series(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 8)
-      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
+    if (arr.length != 14)
+      throw Exception('unexpected arr length: expect 14 but see ${arr.length}');
     return ComicSeries(
       id: dco_decode_String(arr[0]),
       title: dco_decode_String(arr[1]),
-      folder: dco_decode_String(arr[2]),
-      relPath: dco_decode_String(arr[3]),
-      coverVolumePath: dco_decode_String(arr[4]),
-      coverVolumeKind: dco_decode_String(arr[5]),
-      volumes: dco_decode_list_comic_volume(arr[6]),
-      totalPagesHint: dco_decode_u_32(arr[7]),
+      author: dco_decode_String(arr[2]),
+      description: dco_decode_String(arr[3]),
+      tags: dco_decode_list_String(arr[4]),
+      mangaRtlHint: dco_decode_bool(arr[5]),
+      webtoonHint: dco_decode_bool(arr[6]),
+      folder: dco_decode_String(arr[7]),
+      relPath: dco_decode_String(arr[8]),
+      coverVolumePath: dco_decode_String(arr[9]),
+      coverVolumeKind: dco_decode_String(arr[10]),
+      volumes: dco_decode_list_comic_volume(arr[11]),
+      totalPagesHint: dco_decode_u_32(arr[12]),
+      modifiedMs: dco_decode_i_64(arr[13]),
     );
   }
 
@@ -1604,8 +1616,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ComicVolume dco_decode_comic_volume(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 8)
-      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
+    if (arr.length != 9)
+      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
     return ComicVolume(
       id: dco_decode_String(arr[0]),
       title: dco_decode_String(arr[1]),
@@ -1615,6 +1627,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       pageCount: dco_decode_u_32(arr[5]),
       sizeBytes: dco_decode_u_64(arr[6]),
       modifiedMs: dco_decode_i_64(arr[7]),
+      numberSort: dco_decode_opt_box_autoadd_f_64(arr[8]),
     );
   }
 
@@ -1660,6 +1673,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       category: dco_decode_String(arr[2]),
       isDir: dco_decode_bool(arr[3]),
     );
+  }
+
+  @protected
+  double dco_decode_f_64(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as double;
   }
 
   @protected
@@ -1914,6 +1933,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  double? dco_decode_opt_box_autoadd_f_64(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_f_64(raw);
+  }
+
+  @protected
   int? dco_decode_opt_box_autoadd_u_32(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_u_32(raw);
@@ -2128,6 +2153,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  double sse_decode_box_autoadd_f_64(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_f_64(deserializer));
+  }
+
+  @protected
   SyncStartConfig sse_decode_box_autoadd_sync_start_config(
     SseDeserializer deserializer,
   ) {
@@ -2154,21 +2185,33 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_id = sse_decode_String(deserializer);
     var var_title = sse_decode_String(deserializer);
+    var var_author = sse_decode_String(deserializer);
+    var var_description = sse_decode_String(deserializer);
+    var var_tags = sse_decode_list_String(deserializer);
+    var var_mangaRtlHint = sse_decode_bool(deserializer);
+    var var_webtoonHint = sse_decode_bool(deserializer);
     var var_folder = sse_decode_String(deserializer);
     var var_relPath = sse_decode_String(deserializer);
     var var_coverVolumePath = sse_decode_String(deserializer);
     var var_coverVolumeKind = sse_decode_String(deserializer);
     var var_volumes = sse_decode_list_comic_volume(deserializer);
     var var_totalPagesHint = sse_decode_u_32(deserializer);
+    var var_modifiedMs = sse_decode_i_64(deserializer);
     return ComicSeries(
       id: var_id,
       title: var_title,
+      author: var_author,
+      description: var_description,
+      tags: var_tags,
+      mangaRtlHint: var_mangaRtlHint,
+      webtoonHint: var_webtoonHint,
       folder: var_folder,
       relPath: var_relPath,
       coverVolumePath: var_coverVolumePath,
       coverVolumeKind: var_coverVolumeKind,
       volumes: var_volumes,
       totalPagesHint: var_totalPagesHint,
+      modifiedMs: var_modifiedMs,
     );
   }
 
@@ -2183,6 +2226,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_pageCount = sse_decode_u_32(deserializer);
     var var_sizeBytes = sse_decode_u_64(deserializer);
     var var_modifiedMs = sse_decode_i_64(deserializer);
+    var var_numberSort = sse_decode_opt_box_autoadd_f_64(deserializer);
     return ComicVolume(
       id: var_id,
       title: var_title,
@@ -2192,6 +2236,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       pageCount: var_pageCount,
       sizeBytes: var_sizeBytes,
       modifiedMs: var_modifiedMs,
+      numberSort: var_numberSort,
     );
   }
 
@@ -2246,6 +2291,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       category: var_category,
       isDir: var_isDir,
     );
+  }
+
+  @protected
+  double sse_decode_f_64(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return deserializer.buffer.getFloat64();
   }
 
   @protected
@@ -2639,6 +2690,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  double? sse_decode_opt_box_autoadd_f_64(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_f_64(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
   int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -2929,6 +2991,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_box_autoadd_f_64(double self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_f_64(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_sync_start_config(
     SyncStartConfig self,
     SseSerializer serializer,
@@ -2958,12 +3026,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.id, serializer);
     sse_encode_String(self.title, serializer);
+    sse_encode_String(self.author, serializer);
+    sse_encode_String(self.description, serializer);
+    sse_encode_list_String(self.tags, serializer);
+    sse_encode_bool(self.mangaRtlHint, serializer);
+    sse_encode_bool(self.webtoonHint, serializer);
     sse_encode_String(self.folder, serializer);
     sse_encode_String(self.relPath, serializer);
     sse_encode_String(self.coverVolumePath, serializer);
     sse_encode_String(self.coverVolumeKind, serializer);
     sse_encode_list_comic_volume(self.volumes, serializer);
     sse_encode_u_32(self.totalPagesHint, serializer);
+    sse_encode_i_64(self.modifiedMs, serializer);
   }
 
   @protected
@@ -2977,6 +3051,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_32(self.pageCount, serializer);
     sse_encode_u_64(self.sizeBytes, serializer);
     sse_encode_i_64(self.modifiedMs, serializer);
+    sse_encode_opt_box_autoadd_f_64(self.numberSort, serializer);
   }
 
   @protected
@@ -3015,6 +3090,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_String(self.displayName, serializer);
     sse_encode_String(self.category, serializer);
     sse_encode_bool(self.isDir, serializer);
+  }
+
+  @protected
+  void sse_encode_f_64(double self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    serializer.buffer.putFloat64(self);
   }
 
   @protected
@@ -3330,6 +3411,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_String(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_f_64(double? self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_f_64(self, serializer);
     }
   }
 

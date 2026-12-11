@@ -40,6 +40,10 @@ class GlobalSettings {
   final bool pdfNightInvert;
   final String comicDefaultMode; // 'webtoon' | 'single' | 'double'
   final bool comicRtl;
+  final bool comicShowStatusBar;
+  final double comicPageGap; // px between webtoon pages (0..24)
+  final double comicWebtoonMaxWidth; // desktop/tablet max column width (560..1280)
+  final double comicAutoScrollSpeed; // px/sec in webtoon auto-scroll (15..180)
   final bool syncDeleteEnabled;
   final bool useLocalTrash;
 
@@ -63,6 +67,10 @@ class GlobalSettings {
     this.pdfNightInvert = false,
     this.comicDefaultMode = 'webtoon',
     this.comicRtl = false,
+    this.comicShowStatusBar = true,
+    this.comicPageGap = 0.0,
+    this.comicWebtoonMaxWidth = 860.0,
+    this.comicAutoScrollSpeed = 55.0,
     this.syncDeleteEnabled = true,
     this.useLocalTrash = true,
   });
@@ -87,6 +95,10 @@ class GlobalSettings {
     bool? pdfNightInvert,
     String? comicDefaultMode,
     bool? comicRtl,
+    bool? comicShowStatusBar,
+    double? comicPageGap,
+    double? comicWebtoonMaxWidth,
+    double? comicAutoScrollSpeed,
     bool? syncDeleteEnabled,
     bool? useLocalTrash,
   }) {
@@ -111,6 +123,10 @@ class GlobalSettings {
       pdfNightInvert: pdfNightInvert ?? this.pdfNightInvert,
       comicDefaultMode: comicDefaultMode ?? this.comicDefaultMode,
       comicRtl: comicRtl ?? this.comicRtl,
+      comicShowStatusBar: comicShowStatusBar ?? this.comicShowStatusBar,
+      comicPageGap: comicPageGap ?? this.comicPageGap,
+      comicWebtoonMaxWidth: comicWebtoonMaxWidth ?? this.comicWebtoonMaxWidth,
+      comicAutoScrollSpeed: comicAutoScrollSpeed ?? this.comicAutoScrollSpeed,
       syncDeleteEnabled: syncDeleteEnabled ?? this.syncDeleteEnabled,
       useLocalTrash: useLocalTrash ?? this.useLocalTrash,
     );
@@ -136,6 +152,10 @@ class GlobalSettings {
         'pdfNightInvert': pdfNightInvert,
         'comicDefaultMode': comicDefaultMode,
         'comicRtl': comicRtl,
+        'comicShowStatusBar': comicShowStatusBar,
+        'comicPageGap': comicPageGap,
+        'comicWebtoonMaxWidth': comicWebtoonMaxWidth,
+        'comicAutoScrollSpeed': comicAutoScrollSpeed,
         'syncDeleteEnabled': syncDeleteEnabled,
         'useLocalTrash': useLocalTrash,
       };
@@ -161,7 +181,8 @@ class GlobalSettings {
       novelEyeCare: (json['novelEyeCare'] as bool?) ?? false,
       novelAutoScrollSpeed:
           ((json['novelAutoScrollSpeed'] as num?)?.toDouble() ?? 42.0)
-              .clamp(15.0, 140.0),
+              .clamp(15.0, 140.0)
+              .toDouble(),
       novelShowStatusBar: (json['novelShowStatusBar'] as bool?) ?? true,
       novelDualColumnWide: (json['novelDualColumnWide'] as bool?) ?? false,
       novelScriptMode: (json['novelScriptMode'] as String?) ?? 'original',
@@ -169,6 +190,18 @@ class GlobalSettings {
       pdfNightInvert: (json['pdfNightInvert'] as bool?) ?? false,
       comicDefaultMode: (json['comicDefaultMode'] as String?) ?? 'webtoon',
       comicRtl: (json['comicRtl'] as bool?) ?? false,
+      comicShowStatusBar: (json['comicShowStatusBar'] as bool?) ?? true,
+      comicPageGap: ((json['comicPageGap'] as num?)?.toDouble() ?? 0.0)
+          .clamp(0.0, 24.0)
+          .toDouble(),
+      comicWebtoonMaxWidth:
+          ((json['comicWebtoonMaxWidth'] as num?)?.toDouble() ?? 860.0)
+              .clamp(560.0, 1280.0)
+              .toDouble(),
+      comicAutoScrollSpeed:
+          ((json['comicAutoScrollSpeed'] as num?)?.toDouble() ?? 55.0)
+              .clamp(15.0, 180.0)
+              .toDouble(),
       syncDeleteEnabled: (json['syncDeleteEnabled'] as bool?) ?? true,
       useLocalTrash: (json['useLocalTrash'] as bool?) ?? true,
     );
@@ -615,6 +648,44 @@ class NovelCollection {
       );
 }
 
+class ComicCollection {
+  final String id;
+  final String name;
+  final List<String> comicIds;
+  final int createdAtMs;
+
+  const ComicCollection({
+    required this.id,
+    required this.name,
+    required this.comicIds,
+    required this.createdAtMs,
+  });
+
+  ComicCollection copyWith({String? name, List<String>? comicIds}) =>
+      ComicCollection(
+        id: id,
+        name: name ?? this.name,
+        comicIds: comicIds ?? this.comicIds,
+        createdAtMs: createdAtMs,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'comicIds': comicIds,
+        'createdAtMs': createdAtMs,
+      };
+
+  factory ComicCollection.fromJson(Map<String, dynamic> j) => ComicCollection(
+        id: (j['id'] as String?) ?? '',
+        name: (j['name'] as String?) ?? '未命名分类',
+        comicIds:
+            (j['comicIds'] as List<dynamic>?)?.map((e) => e.toString()).toList() ??
+                [],
+        createdAtMs: (j['createdAtMs'] as num?)?.toInt() ?? 0,
+      );
+}
+
 class AioAppState extends ChangeNotifier {
   GlobalSettings global = const GlobalSettings();
   DeviceSettings device = const DeviceSettings();
@@ -627,7 +698,10 @@ class AioAppState extends ChangeNotifier {
   final Map<String, List<NovelBookmark>> novelBookmarks = {};
   final List<NovelCollection> novelCollections = [];
   final Map<String, ComicProgress> comicProgress = {};
+  final List<ComicCollection> comicCollections = [];
   final Map<String, String> comicModeOverrides = {};
+  final Map<String, bool> comicRtlOverrides = {};
+  final Map<String, bool> comicCoverOffsetOverrides = {};
   final Set<String> favoriteTrackIds = {};
   final List<MusicPlaylist> playlists = [];
   final Map<String, int> lyricOffsetsMs = {};
@@ -648,6 +722,8 @@ class AioAppState extends ChangeNotifier {
 
   int _globalUpdatedAtMs = 0;
   int _novelCollectionsUpdatedAtMs = 0;
+  int _comicCollectionsUpdatedAtMs = 0;
+  int _comicOverridesUpdatedAtMs = 0;
   int _playlistsUpdatedAtMs = 0;
   int _favoritesUpdatedAtMs = 0;
   int _lyricOffsetsUpdatedAtMs = 0;
@@ -835,6 +911,10 @@ class AioAppState extends ChangeNotifier {
       _globalUpdatedAtMs = (map['globalUpdatedAtMs'] as num?)?.toInt() ?? 0;
       _novelCollectionsUpdatedAtMs =
           (map['novelCollectionsUpdatedAtMs'] as num?)?.toInt() ?? 0;
+      _comicCollectionsUpdatedAtMs =
+          (map['comicCollectionsUpdatedAtMs'] as num?)?.toInt() ?? 0;
+      _comicOverridesUpdatedAtMs =
+          (map['comicOverridesUpdatedAtMs'] as num?)?.toInt() ?? 0;
       _playlistsUpdatedAtMs = (map['playlistsUpdatedAtMs'] as num?)?.toInt() ?? 0;
       _favoritesUpdatedAtMs = (map['favoritesUpdatedAtMs'] as num?)?.toInt() ?? 0;
       _lyricOffsetsUpdatedAtMs =
@@ -865,18 +945,6 @@ class AioAppState extends ChangeNotifier {
               .map(NovelCollection.fromJson),
         );
       }
-      final rNcTs = (map['novelCollectionsUpdatedAtMs'] as num?)?.toInt() ?? 0;
-      final rNc = map['novelCollections'] as List<dynamic>?;
-      if (rNc != null && rNcTs >= _novelCollectionsUpdatedAtMs) {
-        novelCollections
-          ..clear()
-          ..addAll(
-            rNc
-                .whereType<Map<String, dynamic>>()
-                .map(NovelCollection.fromJson),
-          );
-        _novelCollectionsUpdatedAtMs = rNcTs;
-      }
 
       final cp = map['comicProgress'] as Map<String, dynamic>?;
       if (cp != null) {
@@ -885,10 +953,34 @@ class AioAppState extends ChangeNotifier {
               ComicProgress.fromJson(entry.value as Map<String, dynamic>);
         }
       }
+      final cc = map['comicCollections'] as List<dynamic>?;
+      if (cc != null) {
+        comicCollections.addAll(
+          cc
+              .whereType<Map<String, dynamic>>()
+              .map(ComicCollection.fromJson),
+        );
+      }
       final cm = map['comicModeOverrides'] as Map<String, dynamic>?;
       if (cm != null) {
         for (final entry in cm.entries) {
           comicModeOverrides[entry.key] = entry.value.toString();
+        }
+      }
+      final crtl = map['comicRtlOverrides'] as Map<String, dynamic>?;
+      if (crtl != null) {
+        for (final entry in crtl.entries) {
+          if (entry.value is bool) {
+            comicRtlOverrides[entry.key] = entry.value as bool;
+          }
+        }
+      }
+      final cco = map['comicCoverOffsetOverrides'] as Map<String, dynamic>?;
+      if (cco != null) {
+        for (final entry in cco.entries) {
+          if (entry.value is bool) {
+            comicCoverOffsetOverrides[entry.key] = entry.value as bool;
+          }
         }
       }
       final favs = map['favoriteTrackIds'] as List<dynamic>?;
@@ -983,11 +1075,17 @@ class AioAppState extends ChangeNotifier {
             .map((c) => {
                   'id': c.id,
                   'title': c.title,
+                  'author': c.author,
+                  'description': c.description,
+                  'tags': c.tags,
+                  'mangaRtlHint': c.mangaRtlHint,
+                  'webtoonHint': c.webtoonHint,
                   'folder': c.folder,
                   'relPath': c.relPath,
                   'coverVolumePath': c.coverVolumePath,
                   'coverVolumeKind': c.coverVolumeKind,
                   'totalPagesHint': c.totalPagesHint,
+                  'modifiedMs': c.modifiedMs,
                   'volumes': c.volumes
                       .map((v) => {
                             'id': v.id,
@@ -998,6 +1096,7 @@ class AioAppState extends ChangeNotifier {
                             'pageCount': v.pageCount,
                             'sizeBytes': v.sizeBytes.toString(),
                             'modifiedMs': v.modifiedMs,
+                            'numberSort': v.numberSort,
                           })
                       .toList(),
                 })
@@ -1046,29 +1145,45 @@ class AioAppState extends ChangeNotifier {
           .toList(),
       comics: (m['comics'] as List<dynamic>? ?? const [])
           .map((e) => e as Map<String, dynamic>)
-          .map((c) => ComicSeries(
-                id: c['id'] as String,
-                title: c['title'] as String,
-                folder: c['folder'] as String? ?? '',
-                relPath: c['relPath'] as String,
-                coverVolumePath: c['coverVolumePath'] as String,
-                coverVolumeKind: c['coverVolumeKind'] as String? ?? 'cbz',
-                totalPagesHint: (c['totalPagesHint'] as num?)?.toInt() ?? 0,
-                volumes: (c['volumes'] as List<dynamic>? ?? const [])
-                    .map((v) => v as Map<String, dynamic>)
-                    .map((v) => ComicVolume(
-                          id: v['id'] as String,
-                          title: v['title'] as String,
-                          relPath: v['relPath'] as String,
-                          absPath: v['absPath'] as String,
-                          kind: v['kind'] as String? ?? 'cbz',
-                          pageCount: (v['pageCount'] as num?)?.toInt() ?? 0,
-                          sizeBytes:
-                              BigInt.tryParse('${v['sizeBytes']}') ?? BigInt.zero,
-                          modifiedMs: (v['modifiedMs'] as num?)?.toInt() ?? 0,
-                        ))
-                    .toList(),
-              ))
+          .map((c) {
+            final vols = (c['volumes'] as List<dynamic>? ?? const [])
+                .map((v) => v as Map<String, dynamic>)
+                .map((v) => ComicVolume(
+                      id: v['id'] as String,
+                      title: v['title'] as String,
+                      relPath: v['relPath'] as String,
+                      absPath: v['absPath'] as String,
+                      kind: v['kind'] as String? ?? 'cbz',
+                      pageCount: (v['pageCount'] as num?)?.toInt() ?? 0,
+                      sizeBytes:
+                          BigInt.tryParse('${v['sizeBytes']}') ?? BigInt.zero,
+                      modifiedMs: (v['modifiedMs'] as num?)?.toInt() ?? 0,
+                      numberSort: (v['numberSort'] as num?)?.toDouble(),
+                    ))
+                .toList();
+            final fallbackMod = vols.fold<int>(
+              0,
+              (prev, v) => v.modifiedMs > prev ? v.modifiedMs : prev,
+            );
+            return ComicSeries(
+              id: c['id'] as String,
+              title: c['title'] as String,
+              author: c['author'] as String? ?? '',
+              description: c['description'] as String? ?? '',
+              tags: (c['tags'] as List<dynamic>? ?? const [])
+                  .map((e) => e.toString())
+                  .toList(),
+              mangaRtlHint: c['mangaRtlHint'] as bool? ?? false,
+              webtoonHint: c['webtoonHint'] as bool? ?? false,
+              folder: c['folder'] as String? ?? '',
+              relPath: c['relPath'] as String,
+              coverVolumePath: c['coverVolumePath'] as String,
+              coverVolumeKind: c['coverVolumeKind'] as String? ?? 'cbz',
+              totalPagesHint: (c['totalPagesHint'] as num?)?.toInt() ?? 0,
+              modifiedMs: (c['modifiedMs'] as num?)?.toInt() ?? fallbackMod,
+              volumes: vols,
+            );
+          })
           .toList(),
     );
   }
@@ -1081,6 +1196,8 @@ class AioAppState extends ChangeNotifier {
       'global': global.toJson(),
       'globalUpdatedAtMs': _globalUpdatedAtMs,
       'novelCollectionsUpdatedAtMs': _novelCollectionsUpdatedAtMs,
+      'comicCollectionsUpdatedAtMs': _comicCollectionsUpdatedAtMs,
+      'comicOverridesUpdatedAtMs': _comicOverridesUpdatedAtMs,
       'playlistsUpdatedAtMs': _playlistsUpdatedAtMs,
       'favoritesUpdatedAtMs': _favoritesUpdatedAtMs,
       'lyricOffsetsUpdatedAtMs': _lyricOffsetsUpdatedAtMs,
@@ -1092,7 +1209,10 @@ class AioAppState extends ChangeNotifier {
       ),
       'novelCollections': novelCollections.map((c) => c.toJson()).toList(),
       'comicProgress': comicProgress.map((k, v) => MapEntry(k, v.toJson())),
+      'comicCollections': comicCollections.map((c) => c.toJson()).toList(),
       'comicModeOverrides': comicModeOverrides,
+      'comicRtlOverrides': comicRtlOverrides,
+      'comicCoverOffsetOverrides': comicCoverOffsetOverrides,
       'favoriteTrackIds': favoriteTrackIds.toList(),
       'playlists': playlists.map((p) => p.toJson()).toList(),
       'lyricOffsetsMs': lyricOffsetsMs,
@@ -1117,6 +1237,8 @@ class AioAppState extends ChangeNotifier {
       'global': global.toJson(),
       'globalUpdatedAtMs': _globalUpdatedAtMs,
       'novelCollectionsUpdatedAtMs': _novelCollectionsUpdatedAtMs,
+      'comicCollectionsUpdatedAtMs': _comicCollectionsUpdatedAtMs,
+      'comicOverridesUpdatedAtMs': _comicOverridesUpdatedAtMs,
       'playlistsUpdatedAtMs': _playlistsUpdatedAtMs,
       'favoritesUpdatedAtMs': _favoritesUpdatedAtMs,
       'lyricOffsetsUpdatedAtMs': _lyricOffsetsUpdatedAtMs,
@@ -1127,7 +1249,10 @@ class AioAppState extends ChangeNotifier {
       ),
       'novelCollections': novelCollections.map((c) => c.toJson()).toList(),
       'comicProgress': comicProgress.map((k, v) => MapEntry(k, v.toJson())),
+      'comicCollections': comicCollections.map((c) => c.toJson()).toList(),
       'comicModeOverrides': comicModeOverrides,
+      'comicRtlOverrides': comicRtlOverrides,
+      'comicCoverOffsetOverrides': comicCoverOffsetOverrides,
       'favoriteTrackIds': favoriteTrackIds.toList(),
       'playlists': playlists.map((p) => p.toJson()).toList(),
       'lyricOffsetsMs': lyricOffsetsMs,
@@ -1207,8 +1332,45 @@ class AioAppState extends ChangeNotifier {
         }
       }
 
+      final rCcTs = (map['comicCollectionsUpdatedAtMs'] as num?)?.toInt() ?? 0;
+      final rCc = map['comicCollections'] as List<dynamic>?;
+      if (rCc != null && rCcTs >= _comicCollectionsUpdatedAtMs) {
+        comicCollections
+          ..clear()
+          ..addAll(
+            rCc
+                .whereType<Map<String, dynamic>>()
+                .map(ComicCollection.fromJson),
+          );
+        _comicCollectionsUpdatedAtMs = rCcTs;
+      }
+
+      final rCoTs = (map['comicOverridesUpdatedAtMs'] as num?)?.toInt() ?? 0;
       final cm = map['comicModeOverrides'] as Map<String, dynamic>?;
-      if (cm != null) {
+      final crtl = map['comicRtlOverrides'] as Map<String, dynamic>?;
+      final cco = map['comicCoverOffsetOverrides'] as Map<String, dynamic>?;
+      if (rCoTs >= _comicOverridesUpdatedAtMs) {
+        if (cm != null) {
+          for (final entry in cm.entries) {
+            comicModeOverrides[entry.key] = entry.value.toString();
+          }
+        }
+        if (crtl != null) {
+          for (final entry in crtl.entries) {
+            if (entry.value is bool) {
+              comicRtlOverrides[entry.key] = entry.value as bool;
+            }
+          }
+        }
+        if (cco != null) {
+          for (final entry in cco.entries) {
+            if (entry.value is bool) {
+              comicCoverOffsetOverrides[entry.key] = entry.value as bool;
+            }
+          }
+        }
+        if (rCoTs > 0) _comicOverridesUpdatedAtMs = rCoTs;
+      } else if (cm != null && _comicOverridesUpdatedAtMs == 0) {
         for (final entry in cm.entries) {
           comicModeOverrides[entry.key] = entry.value.toString();
         }
@@ -1469,9 +1631,11 @@ class AioAppState extends ChangeNotifier {
   }
 
   Future<Uint8List?> loadComicCover(ComicSeries series) {
-    final stamp = series.volumes.isNotEmpty ? series.volumes.first.modifiedMs : 0;
+    final stamp = series.modifiedMs != 0
+        ? series.modifiedMs
+        : (series.volumes.isNotEmpty ? series.volumes.first.modifiedMs : 0);
     return _loadCoverCached(
-      'cms_${series.id}_$stamp',
+      'cms_${series.id}_${stamp}_${series.coverVolumeKind}_${series.coverVolumePath.hashCode}',
       () => rust.readComicCover(
         absPath: series.coverVolumePath,
         kind: series.coverVolumeKind,
@@ -1619,14 +1783,144 @@ class AioAppState extends ChangeNotifier {
     _emitGlobalChanged();
   }
 
-  // --- Comic Progress & Per-Series Reading Mode ---
+  // --- Comic Custom Categories / Collections (Cloud-Synced) ---
+
+  Set<String> collectionIdsForComic(String seriesId) {
+    return {
+      for (final c in comicCollections)
+        if (c.comicIds.contains(seriesId)) c.id,
+    };
+  }
+
+  Future<ComicCollection> createComicCollection(String name) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final col = ComicCollection(
+      id: 'cc_$now',
+      name: name.trim(),
+      comicIds: [],
+      createdAtMs: now,
+    );
+    comicCollections.add(col);
+    _comicCollectionsUpdatedAtMs = now;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+    return col;
+  }
+
+  Future<void> renameComicCollection(
+    String collectionId,
+    String newName,
+  ) async {
+    final clean = newName.trim();
+    if (clean.isEmpty) return;
+    final idx = comicCollections.indexWhere((c) => c.id == collectionId);
+    if (idx < 0) return;
+    comicCollections[idx] = comicCollections[idx].copyWith(name: clean);
+    _comicCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  Future<void> deleteComicCollection(String collectionId) async {
+    final before = comicCollections.length;
+    comicCollections.removeWhere((c) => c.id == collectionId);
+    if (comicCollections.length == before) return;
+    _comicCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  Future<void> setComicCollectionsForSeries(
+    String seriesId,
+    Set<String> selectedCollectionIds,
+  ) async {
+    var changed = false;
+    for (var i = 0; i < comicCollections.length; i++) {
+      final c = comicCollections[i];
+      final wants = selectedCollectionIds.contains(c.id);
+      final has = c.comicIds.contains(seriesId);
+      if (wants != has) {
+        final next = List<String>.from(c.comicIds);
+        if (wants) {
+          next.add(seriesId);
+        } else {
+          next.remove(seriesId);
+        }
+        comicCollections[i] = c.copyWith(comicIds: next);
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    _comicCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  Future<void> setSeriesForComicCollection(
+    String collectionId,
+    Set<String> selectedSeriesIds,
+  ) async {
+    final idx = comicCollections.indexWhere((c) => c.id == collectionId);
+    if (idx < 0) return;
+    comicCollections[idx] = comicCollections[idx].copyWith(
+      comicIds: selectedSeriesIds.toList(),
+    );
+    _comicCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  // --- Comic Progress & Per-Series Reading Overrides ---
 
   String effectiveComicMode(String seriesId) {
     return comicModeOverrides[seriesId] ?? global.comicDefaultMode;
   }
 
+  String effectiveComicModeForSeries(ComicSeries series) {
+    final override = comicModeOverrides[series.id];
+    if (override != null) return override;
+    if (series.webtoonHint) return 'webtoon';
+    return global.comicDefaultMode;
+  }
+
+  bool effectiveComicRtl(ComicSeries series) {
+    final override = comicRtlOverrides[series.id];
+    if (override != null) return override;
+    if (series.mangaRtlHint) return true;
+    return global.comicRtl;
+  }
+
+  bool effectiveComicCoverOffset(String seriesId) {
+    return comicCoverOffsetOverrides[seriesId] ?? true;
+  }
+
   Future<void> setComicModeOverride(String seriesId, String mode) async {
     comicModeOverrides[seriesId] = mode;
+    _comicOverridesUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  Future<void> setComicRtlOverride(String seriesId, bool rtl) async {
+    comicRtlOverrides[seriesId] = rtl;
+    _comicOverridesUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  Future<void> setComicCoverOffsetOverride(
+    String seriesId,
+    bool coverOffset,
+  ) async {
+    comicCoverOffsetOverrides[seriesId] = coverOffset;
+    _comicOverridesUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
     notifyListeners();
     await _saveToDisk();
     _emitGlobalChanged();

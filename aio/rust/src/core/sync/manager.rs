@@ -2047,7 +2047,17 @@ fn scan_local_sync_items(
             let series_list = comic::scan_comics_dir(library_root, &dir);
             for series in series_list {
                 let multi = series.volumes.len() > 1;
-                for vol in series.volumes {
+                let mut series_sidecars = Vec::new();
+                let series_dir = library_root.join(&series.rel_path);
+                if series_dir.is_dir() {
+                    if let Some(xml) = comic::find_series_comic_info_xml(&series_dir) {
+                        series_sidecars.push(util::normalize_rel_path(library_root, &xml));
+                    }
+                    if let Some(cov) = comic::find_series_cover_image(&series_dir) {
+                        series_sidecars.push(util::normalize_rel_path(library_root, &cov));
+                    }
+                }
+                for (vol_idx, vol) in series.volumes.into_iter().enumerate() {
                     let abs = PathBuf::from(&vol.abs_path);
                     let is_dir = vol.kind == "dir";
                     let (size_bytes, mod_ms) = if is_dir {
@@ -2071,7 +2081,11 @@ fn scan_local_sync_items(
                         size_bytes,
                         modified_ms: mod_ms,
                         is_dir,
-                        sidecars: Vec::new(),
+                        sidecars: if vol_idx == 0 {
+                            series_sidecars.clone()
+                        } else {
+                            Vec::new()
+                        },
                     });
                 }
             }

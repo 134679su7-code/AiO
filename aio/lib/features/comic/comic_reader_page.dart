@@ -1,21 +1,34 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:io';
+import 'dart:math' as math;
 
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
+import 'package:aio/features/comic/comic_detail_page.dart';
+import 'package:aio/features/comic/comic_image_header.dart';
 import 'package:aio/features/music/mini_player_bar.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
 
+const Color _kComicCanvasBg = Color(0xFF0A0B0E);
+const Color _kComicHudBg = Color(0xF015171F);
+const Color _kComicHudBorder = Color(0x28FFFFFF);
+const double _kChapterBannerHeight = 76.0;
+const double _kChapterFooterHeight = 64.0;
+const double _kDefaultPageAspect = 0.70; // width / height fallback before header decode
+
 class ComicReaderPage extends StatefulWidget {
   final ComicSeries series;
   final int initialVolumeIndex;
+  final int? initialPageIndex;
   final AioAppState appState;
   final MusicController music;
 
@@ -23,6 +36,7 @@ class ComicReaderPage extends StatefulWidget {
     super.key,
     required this.series,
     required this.initialVolumeIndex,
+    this.initialPageIndex,
     required this.appState,
     required this.music,
   });
@@ -31,59 +45,147 @@ class ComicReaderPage extends StatefulWidget {
   State<ComicReaderPage> createState() => _ComicReaderPageState();
 }
 
-class _ComicReaderPageState extends State<ComicReaderPage> {
+class _ComicReaderPageState extends State<ComicReaderPage>
+    with TickerProviderStateMixin {
+  static const _volChannel = MethodChannel('com.aio.media.aio/volume_keys');
+
+  // Active series/volume/page tracking
   late int _volumeIndex;
-  List<ComicPageInfo> _pages = [];
-  bool _loading = true;
+  int _currentPage = 0;
+  bool _initialLoading = true;
   String? _error;
 
-  int _currentPage = 0;
-  bool _showHud = false;
-  bool _coverOffset = true;
-  ThemeData? _parentTheme;
+  // Multi-chapter page index & bounded LRU byte cache
+  final Map<int, List<ComicPageInfo>> _volumePages = {};
+  final Set<int> _loadingVolumes = {};
+  final LinkedHashMap<String, Uint8List> _pageBytesCache = LinkedHashMap();
+  final Map<String, Size> _pageSizes = {};
+  final Set<String> _inFlightPages = {};
+  static const int _maxCachedPages = 36;
 
-  // Bounded LRU page byte cache (keeps RAM crisp while scrolling large CBZs)
-  final LinkedHashMap<int, Uint8List> _pageCache = LinkedHashMap();
-  final Set<int> _inFlight = {};
-  static const int _maxCachedPages = 24;
-
-  final ScrollController _webtoonScroll = ScrollController();
-  final TransformationController _webtoonTransform = TransformationController();
+  // Webtoon seamless multi-chapter sliding window
+  int _anchorVol = 0;
+  int _streamHeadVol = 0;
+  int _streamTailVol = 0;
+  int _scrollGeneration = 0;
+  ScrollController _webtoonScroll = ScrollController();
+  final List<ScrollController> _retiredScrollCtrls = [];
+  final GlobalKey _viewportKey = GlobalKey();
+  final Map<String, GlobalKey> _pageItemKeys = {};
+  final Map<int, GlobalKey> _chapterHeaderKeys = {};
+  final TransformationController _webtoonZoomCtrl = TransformationController();
   double _webtoonScale = 1.0;
-  int? _pendingWebtoonRestorePage;
-  double _webtoonOverscrollAccum = 0.0;
-  DateTime? _lastAutoNextVolAt;
-  bool? _lastEffectiveDouble;
-  PageController? _pageCtrl;
-  final FocusNode _focus = FocusNode();
 
-  // Remote progress conflict protection & non-intrusive jump prompt
+  // Paged (single / smart dual) mode
+  PageController? _pageCtrl;
+  List<List<int>> _spreads = [];
+  bool? _lastEffectiveDouble;
+  bool? _lastCoverOffset;
+  final Map<int, TransformationController> _pagedZoomCtrls = {};
+  double _pagedScale = 1.0;
+  DateTime? _lastSwipeChapterAt;
+
+  // Smooth zoom animation
+  AnimationController? _zoomAnimCtrl;
+  Animation<Matrix4>? _zoomMatrixAnim;
+  TransformationController? _zoomAnimTarget;
+  Offset _doubleTapLocalPos = Offset.zero;
+
+  // Auto-scroll ticker (webtoon mode)
+  bool _autoScrolling = false;
+  Ticker? _autoScrollTicker;
+  Duration? _lastAutoTick;
+
+  // HUD & panels
+  bool _showHud = false;
+  bool _showSettings = false;
+  bool _draggingSlider = false;
+  double _sliderValue = 0;
+
+  // Top status bar clock & battery
+  Timer? _clockTimer;
+  Timer? _batteryTimer;
+  Timer? _saveDebounce;
+  String _clockLabel = '';
+  ({int level, bool charging})? _batteryInfo;
+
+  // 0ms immersive exit padding freeze
+  EdgeInsets? _frozenMediaPadding;
+  EdgeInsets? _frozenMediaViewPadding;
+
+  // Remote progress conflict protection
   int _lastLocalSavedMs = 0;
   int _dismissedRemoteMs = 0;
   bool _localDirty = false;
   ComicProgress? _remoteAhead;
 
-  ComicVolume get _volume => widget.series.volumes[_volumeIndex];
-  String get _mode => widget.appState.effectiveComicMode(widget.series.id);
+  ThemeData? _parentTheme;
+  final FocusNode _focus = FocusNode();
+
+  ComicSeries get _series {
+    for (final c in widget.appState.comics) {
+      if (c.id == widget.series.id) return c;
+    }
+    return widget.series;
+  }
+
+  ComicVolume get _volume => _series.volumes[_volumeIndex.clamp(
+        0,
+        math.max(0, _series.volumes.length - 1),
+      )];
+
+  List<ComicPageInfo> get _currentVolPages =>
+      _volumePages[_volumeIndex] ?? const [];
+
+  String get _mode => widget.appState.effectiveComicModeForSeries(_series);
+  bool get _rtl => widget.appState.effectiveComicRtl(_series);
+  bool get _coverOffset =>
+      widget.appState.effectiveComicCoverOffset(_series.id);
 
   bool _isEffectiveDouble(Size size) =>
-      _mode == 'double' && size.width > size.height;
+      _mode == 'double' && size.width > size.height && size.width >= 600;
+
+  String _pageKey(int volIdx, int pageIdx) => '$volIdx:$pageIdx';
+
+  GlobalKey _keyForPage(int volIdx, int pageIdx) =>
+      _pageItemKeys.putIfAbsent(_pageKey(volIdx, pageIdx), GlobalKey.new);
+
+  GlobalKey _keyForChapterHeader(int volIdx) =>
+      _chapterHeaderKeys.putIfAbsent(volIdx, GlobalKey.new);
 
   @override
   void initState() {
     super.initState();
-    _syncSystemUi(immersive: true);
+    _clockLabel = _formatClock();
+    _clockTimer = Timer.periodic(const Duration(seconds: 20), (_) {
+      final next = _formatClock();
+      if (next != _clockLabel && mounted) {
+        setState(() => _clockLabel = next);
+      }
+    });
+    _refreshBattery();
+    _batteryTimer =
+        Timer.periodic(const Duration(seconds: 30), (_) => _refreshBattery());
+
+    _volumeIndex = widget.initialVolumeIndex.clamp(
+      0,
+      math.max(0, _series.volumes.length - 1),
+    );
+    _anchorVol = _volumeIndex;
+    _streamHeadVol = _volumeIndex;
+    _streamTailVol = _volumeIndex;
+    _lastLocalSavedMs =
+        widget.appState.comicProgress[_series.id]?.updatedAtMs ?? 0;
+
+    widget.appState.addListener(_onAppStateChanged);
+    _applyAndroidVolumeIntercept();
+    _applyReaderBrightness();
+    WindowChrome.setImmersive(true);
     if (widget.appState.device.keepScreenAwakeInReader) {
       WindowChrome.setKeepScreenOn(true);
     }
-    _volumeIndex = widget.initialVolumeIndex.clamp(
-      0,
-      widget.series.volumes.length - 1,
-    );
-    _lastLocalSavedMs =
-        widget.appState.comicProgress[widget.series.id]?.updatedAtMs ?? 0;
-    widget.appState.addListener(_onAppStateChanged);
-    _loadVolume(_volumeIndex, restoreSaved: true, markDirty: false);
+
+    _bootstrap();
   }
 
   @override
@@ -94,25 +196,96 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
 
   @override
   void dispose() {
+    _stopAutoScroll(notify: false);
+    _autoScrollTicker?.dispose();
+    _zoomAnimCtrl?.dispose();
+    _clockTimer?.cancel();
+    _batteryTimer?.cancel();
+    _saveDebounce?.cancel();
     widget.appState.removeListener(_onAppStateChanged);
+
+    if (Platform.isAndroid) {
+      _volChannel.setMethodCallHandler(null);
+      _volChannel.invokeMethod('setIntercept', false).catchError((_) {});
+    }
+
+    if (_localDirty ||
+        !widget.appState.comicProgress.containsKey(_series.id)) {
+      _persistProgressNow();
+    }
+
     if (_parentTheme != null) {
       WindowChrome.syncFromTheme(_parentTheme!);
     }
     WindowChrome.setKeepScreenOn(false);
-    _syncSystemUi(immersive: false);
-    if (_localDirty) {
-      _saveProgress();
-    }
+    WindowChrome.setScreenBrightness(null);
+    WindowChrome.setImmersive(false);
+
     _webtoonScroll.dispose();
-    _webtoonTransform.dispose();
+    for (final c in _retiredScrollCtrls) {
+      c.dispose();
+    }
+    _webtoonZoomCtrl.dispose();
     _pageCtrl?.dispose();
+    for (final c in _pagedZoomCtrls.values) {
+      c.dispose();
+    }
     _focus.dispose();
     super.dispose();
   }
 
+  String _formatClock() {
+    final now = DateTime.now();
+    return '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
+  }
+
+  Future<void> _refreshBattery() async {
+    final info = await WindowChrome.getBatteryInfo();
+    if (mounted) setState(() => _batteryInfo = info);
+  }
+
+  void _applyReaderBrightness() {
+    final b = widget.appState.device.novelBrightness;
+    if (Platform.isAndroid) {
+      WindowChrome.setScreenBrightness(b < 0 ? null : b);
+    }
+  }
+
+  void _applyAndroidVolumeIntercept() {
+    if (!Platform.isAndroid) return;
+    final enable = widget.appState.device.novelVolumeKeyTurn;
+    _volChannel.invokeMethod('setIntercept', enable).catchError((_) {});
+    _volChannel.setMethodCallHandler((call) async {
+      if (call.method == 'volumeKey' && mounted) {
+        if (call.arguments == 'up') {
+          _turnBackward();
+        } else if (call.arguments == 'down') {
+          _turnForward();
+        }
+      }
+    });
+  }
+
+  void _beginExitImmersive() {
+    if (_frozenMediaPadding == null && mounted) {
+      final mq = MediaQuery.of(context);
+      _frozenMediaPadding = mq.padding;
+      _frozenMediaViewPadding = mq.viewPadding;
+    }
+    WindowChrome.setImmersive(false);
+  }
+
+  void _exitReader() {
+    _stopAutoScroll(notify: false);
+    _beginExitImmersive();
+    if (mounted) {
+      Navigator.of(context).pop();
+    }
+  }
+
   void _onAppStateChanged() {
     if (!mounted) return;
-    final latest = widget.appState.comicProgress[widget.series.id];
+    final latest = widget.appState.comicProgress[_series.id];
     if (latest == null) return;
     if (latest.updatedAtMs > _lastLocalSavedMs &&
         latest.updatedAtMs != _dismissedRemoteMs) {
@@ -125,993 +298,2485 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
     }
   }
 
-  void _syncSystemUi({required bool immersive}) {
-    if (!Platform.isAndroid) return;
-    if (immersive) {
-      SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-    } else {
-      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  // --- Data Loading & Caching ---
+
+  Future<void> _bootstrap() async {
+    if (_series.volumes.isEmpty) {
+      setState(() {
+        _error = '该漫画暂无可读取的章节';
+        _initialLoading = false;
+      });
+      return;
     }
-  }
-
-  void _toggleHud([bool? show]) {
-    final next = show ?? !_showHud;
-    setState(() => _showHud = next);
-    _syncSystemUi(immersive: !next);
-  }
-
-  Future<void> _loadVolume(
-    int volIdx, {
-    bool restoreSaved = false,
-    int? initialPageOverride,
-    bool markDirty = true,
-  }) async {
-    setState(() {
-      _volumeIndex = volIdx;
-      _loading = true;
-      _error = null;
-      _pages = [];
-      _pageCache.clear();
-      _inFlight.clear();
-      _currentPage = 0;
-      _webtoonOverscrollAccum = 0.0;
-    });
-
     try {
-      final list = await rust.listComicPages(
-        absPath: _volume.absPath,
-        kind: _volume.kind,
-      );
+      final pages = await _ensureVolumeListed(_volumeIndex);
+      if (!mounted) return;
+
       int startPage = 0;
-      if (initialPageOverride != null) {
-        startPage =
-            initialPageOverride.clamp(0, list.isEmpty ? 0 : list.length - 1);
-      } else if (restoreSaved) {
-        final saved = widget.appState.comicProgress[widget.series.id];
+      if (widget.initialPageIndex != null) {
+        startPage = widget.initialPageIndex!.clamp(
+          0,
+          math.max(0, pages.length - 1),
+        );
+      } else {
+        final saved = widget.appState.comicProgress[_series.id];
         if (saved != null && saved.volumeId == _volume.id) {
-          startPage = saved.pageIndex.clamp(0, list.isEmpty ? 0 : list.length - 1);
+          startPage = saved.pageIndex.clamp(0, math.max(0, pages.length - 1));
         }
       }
+
+      // Preload first visible pages so initial aspect ratios & images are instant
+      await Future.wait([
+        for (int p = startPage;
+            p <= math.min(startPage + 2, pages.length - 1);
+            p++)
+          _ensurePageLoaded(_volumeIndex, p, notify: false),
+      ]);
       if (!mounted) return;
-      final effectiveDouble = _isEffectiveDouble(MediaQuery.sizeOf(context));
-      _lastEffectiveDouble = effectiveDouble;
-      _pageCtrl?.dispose();
-      _pageCtrl = PageController(
-        initialPage: _spreadIndexForPage(startPage, isDouble: effectiveDouble),
+
+      _currentPage = startPage;
+      _sliderValue = startPage.toDouble();
+      _anchorVol = _volumeIndex;
+      _streamHeadVol = _volumeIndex;
+      _streamTailVol = _volumeIndex;
+
+      final size = MediaQuery.sizeOf(context);
+      final isDouble = _isEffectiveDouble(size);
+      _lastEffectiveDouble = isDouble;
+      _lastCoverOffset = _coverOffset;
+      _rebuildSpreads(isDouble: isDouble);
+      _resetPageController(
+        initialSpread: _spreadIndexForPage(startPage),
       );
-      _webtoonTransform.value = Matrix4.identity();
-      _webtoonScale = 1.0;
-      _pendingWebtoonRestorePage =
-          (_mode == 'webtoon' && startPage > 0) ? startPage : null;
-      setState(() {
-        _pages = list;
-        _currentPage = startPage;
-        _loading = false;
-      });
-      _prefetchAround(startPage);
-      if (markDirty) {
-        _localDirty = true;
-        _saveProgress();
-      }
-      if (_pendingWebtoonRestorePage != null) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          _applyPendingWebtoonRestore();
-        });
+
+      final initialWebtoonOffset = _mode == 'webtoon' && startPage > 0
+          ? _estimateOffsetForPage(_volumeIndex, startPage, size.width)
+          : 0.0;
+      _replaceWebtoonController(initialOffset: initialWebtoonOffset);
+
+      setState(() => _initialLoading = false);
+
+      _prefetchAround(_volumeIndex, startPage);
+      // Pre-list adjacent chapters so seamless webtoon scrolling never pauses
+      if (_mode == 'webtoon') {
+        _maybeExpandWebtoonWindow();
+        if (startPage > 0) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            _refineWebtoonScrollToPage(_volumeIndex, startPage);
+          });
+        }
       }
     } catch (e) {
       if (mounted) {
         setState(() {
           _error = e.toString();
-          _loading = false;
+          _initialLoading = false;
         });
       }
     }
   }
 
-  int _spreadIndexForPage(int page, {required bool isDouble}) {
-    if (!isDouble) return page;
-    if (_coverOffset) {
-      return page == 0 ? 0 : ((page - 1) ~/ 2) + 1;
+  Future<List<ComicPageInfo>> _ensureVolumeListed(int volIdx) async {
+    if (volIdx < 0 || volIdx >= _series.volumes.length) return const [];
+    final existing = _volumePages[volIdx];
+    if (existing != null) return existing;
+    if (_loadingVolumes.contains(volIdx)) {
+      // Wait briefly until in-flight finishes
+      for (int i = 0; i < 40; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        if (_volumePages.containsKey(volIdx)) return _volumePages[volIdx]!;
+      }
+      return const [];
     }
-    return page ~/ 2;
-  }
-
-  int _spreadCount({required bool isDouble}) {
-    if (_pages.isEmpty) return 0;
-    if (!isDouble) return _pages.length;
-    if (_coverOffset) {
-      return 1 + ((_pages.length - 1 + 1) ~/ 2);
-    }
-    return (_pages.length + 1) ~/ 2;
-  }
-
-  List<int> _pagesInSpread(int spreadIdx, {required bool isDouble}) {
-    if (!isDouble) return [spreadIdx];
-    if (_coverOffset) {
-      if (spreadIdx == 0) return [0];
-      final first = 1 + (spreadIdx - 1) * 2;
-      final res = [first];
-      if (first + 1 < _pages.length) res.add(first + 1);
-      return res;
-    } else {
-      final first = spreadIdx * 2;
-      final res = [first];
-      if (first + 1 < _pages.length) res.add(first + 1);
-      return res;
+    _loadingVolumes.add(volIdx);
+    try {
+      final vol = _series.volumes[volIdx];
+      final list = await rust.listComicPages(
+        absPath: vol.absPath,
+        kind: vol.kind,
+      );
+      _volumePages[volIdx] = list;
+      return list;
+    } finally {
+      _loadingVolumes.remove(volIdx);
     }
   }
 
-  void _prefetchAround(int center) {
-    for (int p = center - 1; p <= center + 4; p++) {
-      if (p >= 0 && p < _pages.length) {
-        _ensurePageLoaded(p);
+  void _prefetchAround(int volIdx, int centerPage) {
+    final pages = _volumePages[volIdx];
+    if (pages == null || pages.isEmpty) return;
+    for (int p = centerPage - 1; p <= centerPage + 4; p++) {
+      if (p >= 0 && p < pages.length) {
+        _ensurePageLoaded(volIdx, p);
       }
     }
+    // Prefetch start of next chapter if near the end
+    if (centerPage >= pages.length - 3 && volIdx + 1 < _series.volumes.length) {
+      _ensureVolumeListed(volIdx + 1).then((nextPages) {
+        if (!mounted || nextPages.isEmpty) return;
+        for (int p = 0; p < math.min(2, nextPages.length); p++) {
+          _ensurePageLoaded(volIdx + 1, p);
+        }
+      }).catchError((_) {});
+    }
   }
 
-  Future<void> _ensurePageLoaded(int pageIdx) async {
-    if (_pageCache.containsKey(pageIdx) || _inFlight.contains(pageIdx)) return;
-    _inFlight.add(pageIdx);
-    final volPath = _volume.absPath;
-    final volKind = _volume.kind;
+  Future<void> _ensurePageLoaded(
+    int volIdx,
+    int pageIdx, {
+    bool notify = true,
+  }) async {
+    if (volIdx < 0 || volIdx >= _series.volumes.length) return;
+    final key = _pageKey(volIdx, pageIdx);
+    if (_pageBytesCache.containsKey(key) || _inFlightPages.contains(key)) {
+      return;
+    }
+    _inFlightPages.add(key);
+    final vol = _series.volumes[volIdx];
     try {
       final bytes = await rust.readComicPage(
-        absPath: volPath,
-        kind: volKind,
+        absPath: vol.absPath,
+        kind: vol.kind,
         pageIndex: pageIdx,
       );
-      if (!mounted || _volume.absPath != volPath) return;
-      _pageCache.remove(pageIdx);
-      _pageCache[pageIdx] = bytes;
-      while (_pageCache.length > _maxCachedPages) {
-        _pageCache.remove(_pageCache.keys.first);
+      if (!mounted) return;
+      _pageBytesCache.remove(key);
+      _pageBytesCache[key] = bytes;
+      while (_pageBytesCache.length > _maxCachedPages) {
+        _pageBytesCache.remove(_pageBytesCache.keys.first);
       }
-      setState(() {});
+
+      final prevSize = _pageSizes[key];
+      final decodedSize = decodeComicImageHeaderSize(bytes);
+      bool spreadGeometryChanged = false;
+      if (decodedSize != null) {
+        _pageSizes[key] = decodedSize;
+        if (volIdx == _volumeIndex &&
+            _mode == 'double' &&
+            prevSize == null &&
+            decodedSize.width > decodedSize.height * 1.05) {
+          spreadGeometryChanged = true;
+        }
+      }
+
+      if (notify && mounted) {
+        if (spreadGeometryChanged) {
+          final isDouble = _isEffectiveDouble(MediaQuery.sizeOf(context));
+          if (isDouble) {
+            _rebuildSpreads(isDouble: true);
+            final targetSpread = _spreadIndexForPage(_currentPage);
+            if (_pageCtrl != null && _pageCtrl!.hasClients) {
+              _pageCtrl!.jumpToPage(targetSpread);
+            }
+          }
+        }
+        setState(() {});
+      }
     } catch (_) {
-      // Ignore individual decode failure cleanly
+      // Ignore single-page decode error gracefully
     } finally {
-      _inFlight.remove(pageIdx);
+      _inFlightPages.remove(key);
     }
   }
 
-  void _saveProgress() {
-    if (_pages.isEmpty) return;
+  // --- Progress Persistence ---
+
+  void _scheduleSaveProgress() {
     _localDirty = true;
+    _saveDebounce?.cancel();
+    _saveDebounce = Timer(const Duration(milliseconds: 550), () {
+      if (mounted) _persistProgressNow();
+    });
+  }
+
+  void _persistProgressNow() {
+    final pages = _currentVolPages;
+    if (pages.isEmpty) return;
+    _localDirty = false;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     _lastLocalSavedMs = nowMs + 50;
     _remoteAhead = null;
     widget.appState.saveComicProgress(
-      widget.series.id,
+      _series.id,
       volumeId: _volume.id,
-      pageIndex: _currentPage,
-      totalPages: _pages.length,
+      pageIndex: _currentPage.clamp(0, pages.length - 1),
+      totalPages: pages.length,
     );
-    final persisted = widget.appState.comicProgress[widget.series.id];
+    final persisted = widget.appState.comicProgress[_series.id];
     if (persisted != null) {
       _lastLocalSavedMs = persisted.updatedAtMs;
     }
   }
 
-  void _jumpToPage(int page) {
-    if (_pages.isEmpty) return;
-    final clamped = page.clamp(0, _pages.length - 1);
-    setState(() => _currentPage = clamped);
-    _prefetchAround(clamped);
-    _saveProgress();
+  // --- Smart Dual-Page Spread Builder ---
 
-    if (_mode == 'webtoon') {
-      if (_webtoonScroll.hasClients && _pages.length > 1) {
-        final ratio = clamped / (_pages.length - 1);
-        _webtoonScroll.jumpTo(ratio * _webtoonScroll.position.maxScrollExtent);
+  bool _isWidePage(int volIdx, int pageIdx) {
+    final sz = _pageSizes[_pageKey(volIdx, pageIdx)];
+    return sz != null && sz.width > sz.height * 1.05;
+  }
+
+  void _rebuildSpreads({required bool isDouble}) {
+    final pages = _currentVolPages;
+    final res = <List<int>>[];
+    if (pages.isEmpty) {
+      _spreads = res;
+      return;
+    }
+    if (!isDouble) {
+      for (int i = 0; i < pages.length; i++) {
+        res.add([i]);
       }
-    } else {
-      final isDouble = _isEffectiveDouble(MediaQuery.sizeOf(context));
-      final spread = _spreadIndexForPage(clamped, isDouble: isDouble);
-      if (_pageCtrl?.hasClients == true) {
-        _pageCtrl!.jumpToPage(spread);
+      _spreads = res;
+      return;
+    }
+
+    int i = 0;
+    final coverOff = _coverOffset;
+    while (i < pages.length) {
+      if (i == 0 && coverOff) {
+        res.add([0]);
+        i++;
+      } else if (_isWidePage(_volumeIndex, i)) {
+        res.add([i]);
+        i++;
+      } else if (i + 1 < pages.length && !_isWidePage(_volumeIndex, i + 1)) {
+        res.add([i, i + 1]);
+        i += 2;
+      } else {
+        res.add([i]);
+        i++;
+      }
+    }
+    _spreads = res;
+  }
+
+  int _spreadIndexForPage(int page) {
+    for (int i = 0; i < _spreads.length; i++) {
+      if (_spreads[i].contains(page)) return i;
+    }
+    return 0;
+  }
+
+  void _resetPageController({required int initialSpread}) {
+    _pageCtrl?.dispose();
+    _pageCtrl = PageController(
+      initialPage: initialSpread.clamp(
+        0,
+        math.max(0, _spreads.length - 1),
+      ),
+    );
+    for (final c in _pagedZoomCtrls.values) {
+      c.dispose();
+    }
+    _pagedZoomCtrls.clear();
+    _pagedScale = 1.0;
+  }
+
+  // --- Webtoon Sliding Window Management ---
+
+  double _webtoonColumnWidth(double screenW) {
+    final maxW = widget.appState.global.comicWebtoonMaxWidth;
+    return screenW >= 720 ? math.min(screenW, maxW) : screenW;
+  }
+
+  double _estimatedPageHeight(int volIdx, int pageIdx, double colW) {
+    final sz = _pageSizes[_pageKey(volIdx, pageIdx)];
+    if (sz != null && sz.width > 0 && sz.height > 0) {
+      return colW * (sz.height / sz.width);
+    }
+    return colW / _kDefaultPageAspect;
+  }
+
+  double _estimateOffsetForPage(int volIdx, int pageIdx, double screenW) {
+    final colW = _webtoonColumnWidth(screenW);
+    final gap = widget.appState.global.comicPageGap;
+    double y = _kChapterBannerHeight;
+    for (int p = 0; p < pageIdx; p++) {
+      y += _estimatedPageHeight(volIdx, p, colW) + gap;
+    }
+    return y;
+  }
+
+  void _replaceWebtoonController({double initialOffset = 0.0}) {
+    final old = _webtoonScroll;
+    _retiredScrollCtrls.add(old);
+    if (_retiredScrollCtrls.length > 4) {
+      _retiredScrollCtrls.removeAt(0).dispose();
+    }
+    _scrollGeneration++;
+    _webtoonScroll = ScrollController(initialScrollOffset: initialOffset);
+    _webtoonZoomCtrl.value = Matrix4.identity();
+    _webtoonScale = 1.0;
+  }
+
+  void _refineWebtoonScrollToPage(int volIdx, int pageIdx) {
+    if (!mounted || _mode != 'webtoon' || !_webtoonScroll.hasClients) return;
+    final key = _pageItemKeys[_pageKey(volIdx, pageIdx)];
+    final ctx = key?.currentContext;
+    final vpCtx = _viewportKey.currentContext;
+    if (ctx == null || vpCtx == null) return;
+    final box = ctx.findRenderObject() as RenderBox?;
+    final vpBox = vpCtx.findRenderObject() as RenderBox?;
+    if (box == null || vpBox == null || !box.hasSize || !vpBox.hasSize) return;
+    final dy = box.localToGlobal(Offset.zero, ancestor: vpBox).dy;
+    final target = (_webtoonScroll.offset + dy).clamp(
+      _webtoonScroll.position.minScrollExtent,
+      _webtoonScroll.position.maxScrollExtent,
+    );
+    if ((target - _webtoonScroll.offset).abs() > 2.0) {
+      _webtoonScroll.jumpTo(target);
+    }
+  }
+
+  void _maybeExpandWebtoonWindow() {
+    if (_mode != 'webtoon' || _initialLoading) return;
+    if (!_webtoonScroll.hasClients) {
+      // Pre-list next chapter immediately after boot if only 1 chapter mounted
+      if (_streamTailVol + 1 < _series.volumes.length) {
+        final next = _streamTailVol + 1;
+        _ensureVolumeListed(next).then((pages) {
+          if (!mounted || pages.isEmpty) return;
+          if (_streamTailVol == next - 1) {
+            setState(() => _streamTailVol = next);
+          }
+        }).catchError((_) {});
+      }
+      return;
+    }
+
+    final pos = _webtoonScroll.position;
+    final vp = pos.viewportDimension > 0 ? pos.viewportDimension : 800.0;
+
+    // Auto-append next chapter when approaching bottom
+    if (_streamTailVol + 1 < _series.volumes.length &&
+        (pos.maxScrollExtent - pos.pixels) < vp * 2.2) {
+      final next = _streamTailVol + 1;
+      if (!_loadingVolumes.contains(next)) {
+        _ensureVolumeListed(next).then((pages) {
+          if (!mounted || pages.isEmpty) return;
+          if (_streamTailVol < next && next - _volumeIndex <= 1) {
+            setState(() => _streamTailVol = next);
+          }
+        }).catchError((_) {});
+      }
+    }
+
+    // Auto-prepend previous chapter when approaching top
+    if (_streamHeadVol > 0 && (pos.pixels - pos.minScrollExtent) < vp * 1.8) {
+      final prev = _streamHeadVol - 1;
+      if (!_loadingVolumes.contains(prev)) {
+        _ensureVolumeListed(prev).then((pages) {
+          if (!mounted || pages.isEmpty) return;
+          if (_streamHeadVol > prev && _volumeIndex - prev <= 1) {
+            setState(() => _streamHeadVol = prev);
+          }
+        }).catchError((_) {});
       }
     }
   }
 
-  void _applyPendingWebtoonRestore() {
-    final page = _pendingWebtoonRestorePage;
-    if (page == null || !_webtoonScroll.hasClients || _pages.length <= 1) return;
-    final maxExt = _webtoonScroll.position.maxScrollExtent;
-    if (maxExt > 0) {
-      final ratio = (page / (_pages.length - 1)).clamp(0.0, 1.0);
-      _webtoonScroll.jumpTo(ratio * maxExt);
-      _pendingWebtoonRestorePage = null;
+  void _syncWebtoonReadingPosition() {
+    if (!mounted || _mode != 'webtoon') return;
+    final vpCtx = _viewportKey.currentContext;
+    if (vpCtx == null) return;
+    final vpBox = vpCtx.findRenderObject() as RenderBox?;
+    if (vpBox == null || !vpBox.hasSize) return;
+
+    const probeY = 96.0;
+    int? bestVol;
+    int? bestPage;
+    double bestDist = double.infinity;
+
+    for (int v = _streamHeadVol; v <= _streamTailVol; v++) {
+      final pages = _volumePages[v];
+      if (pages == null) continue;
+      for (int p = 0; p < pages.length; p++) {
+        final ctx = _pageItemKeys[_pageKey(v, p)]?.currentContext;
+        if (ctx == null) continue;
+        final box = ctx.findRenderObject() as RenderBox?;
+        if (box == null || !box.hasSize) continue;
+        final top = box.localToGlobal(Offset.zero, ancestor: vpBox).dy;
+        final bottom = top + box.size.height;
+        if (top <= probeY && bottom >= probeY) {
+          bestVol = v;
+          bestPage = p;
+          bestDist = 0;
+          break;
+        }
+        final dist = top > probeY ? (top - probeY) : (probeY - bottom);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestVol = v;
+          bestPage = p;
+        }
+      }
+      if (bestDist == 0) break;
+    }
+
+    if (bestVol != null && bestPage != null) {
+      final changed = bestVol != _volumeIndex || bestPage != _currentPage;
+      if (changed) {
+        setState(() {
+          _volumeIndex = bestVol!;
+          _currentPage = bestPage!;
+          if (!_draggingSlider) {
+            _sliderValue = bestPage.toDouble();
+          }
+        });
+        _prefetchAround(bestVol, bestPage);
+        _scheduleSaveProgress();
+      }
+    }
+  }
+
+  void _pruneAndReanchorWebtoonOnIdle() {
+    if (!mounted || _mode != 'webtoon' || !_webtoonScroll.hasClients) return;
+
+    // 1. Cheap tail/head pruning when far from active volume (zero pixel jump)
+    bool pruned = false;
+    while (_volumeIndex - _streamHeadVol >= 2 && _streamHeadVol < _anchorVol) {
+      _streamHeadVol++;
+      pruned = true;
+    }
+    while (_streamTailVol - _volumeIndex >= 2 && _streamTailVol > _anchorVol) {
+      _streamTailVol--;
+      pruned = true;
+    }
+    if (pruned) {
+      setState(() {});
+    }
+
+    // 2. If anchor drifted >= 2 chapters away from current chapter, re-anchor at 0px visual drift
+    if ((_volumeIndex - _anchorVol).abs() >= 2) {
+      final vpCtx = _viewportKey.currentContext;
+      final vpBox = vpCtx?.findRenderObject() as RenderBox?;
+      if (vpBox == null || !vpBox.hasSize) return;
+
+      double? newInitialOffset;
+      final hdrCtx = _chapterHeaderKeys[_volumeIndex]?.currentContext;
+      final hdrBox = hdrCtx?.findRenderObject() as RenderBox?;
+      if (hdrBox != null && hdrBox.hasSize) {
+        final hdrDy = hdrBox.localToGlobal(Offset.zero, ancestor: vpBox).dy;
+        newInitialOffset = -hdrDy;
+      } else {
+        final pageCtx =
+            _pageItemKeys[_pageKey(_volumeIndex, _currentPage)]?.currentContext;
+        final pageBox = pageCtx?.findRenderObject() as RenderBox?;
+        if (pageBox != null && pageBox.hasSize) {
+          final pageDy =
+              pageBox.localToGlobal(Offset.zero, ancestor: vpBox).dy;
+          final before = _estimateOffsetForPage(
+            _volumeIndex,
+            _currentPage,
+            MediaQuery.sizeOf(context).width,
+          );
+          newInitialOffset = before - pageDy;
+        }
+      }
+
+      if (newInitialOffset != null) {
+        final clampedHead = math.max(0, _volumeIndex - 1);
+        final clampedTail =
+            math.min(_series.volumes.length - 1, _volumeIndex + 1);
+        setState(() {
+          _anchorVol = _volumeIndex;
+          _streamHeadVol =
+              _volumePages.containsKey(clampedHead) ? clampedHead : _volumeIndex;
+          _streamTailVol =
+              _volumePages.containsKey(clampedTail) ? clampedTail : _volumeIndex;
+          _replaceWebtoonController(
+            initialOffset: math.max(0.0, newInitialOffset!),
+          );
+        });
+      }
+    }
+  }
+
+  // --- Navigation & Switching ---
+
+  Future<void> _jumpToVolumeAndPage(
+    int volIdx, {
+    int pageIdx = 0,
+    bool save = true,
+  }) async {
+    if (_series.volumes.isEmpty) return;
+    _stopAutoScroll(notify: false);
+    final safeVol = volIdx.clamp(0, _series.volumes.length - 1);
+    final pages = await _ensureVolumeListed(safeVol);
+    if (!mounted) return;
+    final int safePage = pageIdx.clamp(0, math.max(0, pages.length - 1)).toInt();
+
+    await Future.wait([
+      for (int p = safePage;
+          p <= math.min(safePage + 1, pages.length - 1);
+          p++)
+        _ensurePageLoaded(safeVol, p, notify: false),
+    ]);
+    if (!mounted) return;
+
+    final size = MediaQuery.sizeOf(context);
+    final isDouble = _isEffectiveDouble(size);
+    _volumeIndex = safeVol;
+    _currentPage = safePage;
+    _sliderValue = safePage.toDouble();
+    _anchorVol = safeVol;
+    _streamHeadVol = safeVol;
+    _streamTailVol = safeVol;
+
+    _rebuildSpreads(isDouble: isDouble);
+    _resetPageController(initialSpread: _spreadIndexForPage(safePage));
+
+    final estOffset = _mode == 'webtoon' && safePage > 0
+        ? _estimateOffsetForPage(safeVol, safePage, size.width)
+        : 0.0;
+    _replaceWebtoonController(initialOffset: estOffset);
+
+    setState(() {});
+    _prefetchAround(safeVol, safePage);
+    if (_mode == 'webtoon') {
+      _maybeExpandWebtoonWindow();
+      if (safePage > 0) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _refineWebtoonScrollToPage(safeVol, safePage);
+        });
+      }
+    }
+    if (save) {
+      _persistProgressNow();
+    }
+  }
+
+  void _jumpToPageInCurrentVolume(int pageIdx, {bool save = true}) {
+    final pages = _currentVolPages;
+    if (pages.isEmpty) return;
+    final safePage = pageIdx.clamp(0, pages.length - 1);
+    setState(() {
+      _currentPage = safePage;
+      _sliderValue = safePage.toDouble();
+    });
+    _prefetchAround(_volumeIndex, safePage);
+
+    if (_mode == 'webtoon') {
+      if (_anchorVol == _volumeIndex && _webtoonScroll.hasClients) {
+        final target = _estimateOffsetForPage(
+          _volumeIndex,
+          safePage,
+          MediaQuery.sizeOf(context).width,
+        ).clamp(
+          _webtoonScroll.position.minScrollExtent,
+          _webtoonScroll.position.maxScrollExtent,
+        );
+        _webtoonScroll.jumpTo(target);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _refineWebtoonScrollToPage(_volumeIndex, safePage);
+        });
+      } else {
+        _jumpToVolumeAndPage(_volumeIndex, pageIdx: safePage, save: save);
+        return;
+      }
+    } else {
+      final spreadIdx = _spreadIndexForPage(safePage);
+      if (_pageCtrl != null && _pageCtrl!.hasClients) {
+        _pageCtrl!.jumpToPage(spreadIdx);
+      }
+    }
+
+    if (save) {
+      _scheduleSaveProgress();
+    }
+  }
+
+  Future<void> _goPreviousVolume({bool jumpToEnd = false}) async {
+    if (_volumeIndex <= 0) {
+      AioToast.show(context, '已经是第一话了');
+      return;
+    }
+    final prevVol = _volumeIndex - 1;
+    final pages = await _ensureVolumeListed(prevVol);
+    if (!mounted) return;
+    final targetPage = jumpToEnd && pages.isNotEmpty ? pages.length - 1 : 0;
+    await _jumpToVolumeAndPage(prevVol, pageIdx: targetPage);
+    if (mounted) {
+      AioToast.show(context, '已切换至：${_series.volumes[prevVol].title}');
+    }
+  }
+
+  Future<void> _goNextVolume() async {
+    if (_volumeIndex + 1 >= _series.volumes.length) {
+      AioToast.show(context, '已经是最后一话了');
+      return;
+    }
+    final nextVol = _volumeIndex + 1;
+    await _jumpToVolumeAndPage(nextVol, pageIdx: 0);
+    if (mounted) {
+      AioToast.show(context, '已切换至：${_series.volumes[nextVol].title}');
+    }
+  }
+
+  void _turnForward() {
+    if (_mode == 'webtoon') {
+      if (_webtoonScroll.hasClients) {
+        final vp = _webtoonScroll.position.viewportDimension;
+        final target = (_webtoonScroll.offset + vp * 0.68).clamp(
+          _webtoonScroll.position.minScrollExtent,
+          _webtoonScroll.position.maxScrollExtent,
+        );
+        _webtoonScroll.animateTo(
+          target,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        );
+      }
+      return;
+    }
+    if (_pageCtrl == null || !_pageCtrl!.hasClients) return;
+    final cur = _pageCtrl!.page?.round() ?? _spreadIndexForPage(_currentPage);
+    if (cur + 1 < _spreads.length) {
+      _pageCtrl!.nextPage(
+        duration: AioMotion.fast,
+        curve: AioMotion.smooth,
+      );
+    } else if (_volumeIndex + 1 < _series.volumes.length) {
+      _goNextVolume();
+    } else {
+      AioToast.show(context, '已经是最后一页');
+    }
+  }
+
+  void _turnBackward() {
+    if (_mode == 'webtoon') {
+      if (_webtoonScroll.hasClients) {
+        final vp = _webtoonScroll.position.viewportDimension;
+        final target = (_webtoonScroll.offset - vp * 0.68).clamp(
+          _webtoonScroll.position.minScrollExtent,
+          _webtoonScroll.position.maxScrollExtent,
+        );
+        _webtoonScroll.animateTo(
+          target,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        );
+      }
+      return;
+    }
+    if (_pageCtrl == null || !_pageCtrl!.hasClients) return;
+    final cur = _pageCtrl!.page?.round() ?? _spreadIndexForPage(_currentPage);
+    if (cur > 0) {
+      _pageCtrl!.previousPage(
+        duration: AioMotion.fast,
+        curve: AioMotion.smooth,
+      );
+    } else if (_volumeIndex > 0) {
+      _goPreviousVolume(jumpToEnd: true);
+    } else {
+      AioToast.show(context, '已经是第一页');
     }
   }
 
   void _switchMode(String newMode) {
-    widget.appState.setComicModeOverride(widget.series.id, newMode);
+    if (newMode == _mode) return;
+    _stopAutoScroll(notify: false);
+    widget.appState.setComicModeOverride(_series.id, newMode);
     final size = MediaQuery.sizeOf(context);
-    final nextDouble = newMode == 'double' && size.width > size.height;
+    final nextDouble =
+        newMode == 'double' && size.width > size.height && size.width >= 600;
     _lastEffectiveDouble = nextDouble;
-    _pageCtrl?.dispose();
-    _pageCtrl = PageController(
-      initialPage: _spreadIndexForPage(_currentPage, isDouble: nextDouble),
-    );
-    if (newMode == 'webtoon' && _currentPage > 0) {
-      _pendingWebtoonRestorePage = _currentPage;
+    _rebuildSpreads(isDouble: nextDouble);
+    _resetPageController(initialSpread: _spreadIndexForPage(_currentPage));
+
+    if (newMode == 'webtoon') {
+      _anchorVol = _volumeIndex;
+      _streamHeadVol = _volumeIndex;
+      _streamTailVol = _volumeIndex;
+      final estOffset = _currentPage > 0
+          ? _estimateOffsetForPage(_volumeIndex, _currentPage, size.width)
+          : 0.0;
+      _replaceWebtoonController(initialOffset: estOffset);
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        _applyPendingWebtoonRestore();
+        _maybeExpandWebtoonWindow();
+        if (_currentPage > 0) {
+          _refineWebtoonScrollToPage(_volumeIndex, _currentPage);
+        }
       });
     }
     setState(() {});
   }
 
+  void _toggleRtl() {
+    widget.appState.setComicRtlOverride(_series.id, !_rtl);
+    setState(() {});
+  }
+
   void _toggleCoverOffset() {
+    final next = !_coverOffset;
+    widget.appState.setComicCoverOffsetOverride(_series.id, next);
     final isDouble = _isEffectiveDouble(MediaQuery.sizeOf(context));
+    _lastCoverOffset = next;
+    _rebuildSpreads(isDouble: isDouble);
+    _resetPageController(initialSpread: _spreadIndexForPage(_currentPage));
+    setState(() {});
+  }
+
+  void _toggleHud([bool? show]) {
+    final next = show ?? !_showHud;
+    if (next) _stopAutoScroll(notify: false);
     setState(() {
-      _coverOffset = !_coverOffset;
-      _pageCtrl?.dispose();
-      _pageCtrl = PageController(
-        initialPage: _spreadIndexForPage(_currentPage, isDouble: isDouble),
-      );
+      _showHud = next;
+      if (!next) _showSettings = false;
     });
   }
 
-  void _trySeamlessNextVolume() {
-    if (_loading || _volumeIndex + 1 >= widget.series.volumes.length) return;
-    final now = DateTime.now();
-    if (_lastAutoNextVolAt != null &&
-        now.difference(_lastAutoNextVolAt!) < const Duration(milliseconds: 1100)) {
-      return;
+  // --- Auto-Scroll (Webtoon) ---
+
+  void _toggleAutoScroll() {
+    if (_autoScrolling) {
+      _stopAutoScroll();
+    } else {
+      _startAutoScroll();
     }
-    _lastAutoNextVolAt = now;
-    _webtoonOverscrollAccum = 0.0;
-    _loadVolume(_volumeIndex + 1);
   }
 
-  Future<void> _confirmDeleteCurrentChapter() async {
-    final vol = _volume;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('删除当前章节？'),
-        content: Text(
-          widget.appState.global.useLocalTrash
-              ? '将把当前章节「${vol.title}」移入本地 .trash 缓冲（便于替换为正常文件），不影响其他章节。'
-              : '将永久删除当前章节「${vol.relPath}」，不影响其他章节。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(ctx).colorScheme.error,
-              foregroundColor: Theme.of(ctx).colorScheme.onError,
-            ),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('删除此章'),
-          ),
-        ],
-      ),
-    );
-    if (ok == true) {
-      final deleted = await widget.appState.deleteItem(vol.absPath);
-      if (deleted && mounted) {
-        AioToast.show(
-          context,
-          '已删除章节「${vol.title}」',
-          tone: AioToastTone.success,
-        );
-        Navigator.pop(context);
+  void _startAutoScroll() {
+    if (_mode != 'webtoon') return;
+    _autoScrollTicker ??= createTicker(_onAutoScrollTick);
+    _lastAutoTick = null;
+    if (!_autoScrollTicker!.isActive) {
+      _autoScrollTicker!.start();
+    }
+    setState(() {
+      _autoScrolling = true;
+      _showHud = false;
+      _showSettings = false;
+    });
+  }
+
+  void _stopAutoScroll({bool notify = true}) {
+    _autoScrollTicker?.stop();
+    _lastAutoTick = null;
+    if (_autoScrolling) {
+      if (notify && mounted) {
+        setState(() => _autoScrolling = false);
+      } else {
+        _autoScrolling = false;
       }
     }
   }
 
-  Future<void> _openChapterPicker() async {
-    await showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      isScrollControlled: true,
-      builder: (ctx) => DraggableScrollableSheet(
-        expand: false,
-        initialChildSize: 0.55,
-        maxChildSize: 0.85,
-        builder: (_, scrollCtrl) => Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
-              child: Row(
-                children: [
-                  Text(
-                    '章节目录（共 ${widget.series.volumes.length} 话）',
-                    style: const TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const Divider(),
-            Expanded(
-              child: ListView.builder(
-                controller: scrollCtrl,
-                itemCount: widget.series.volumes.length,
-                itemBuilder: (_, i) {
-                  final v = widget.series.volumes[i];
-                  final active = i == _volumeIndex;
-                  return ListTile(
-                    dense: true,
-                    title: Text(
-                      v.title,
-                      style: TextStyle(
-                        fontWeight: active ? FontWeight.w600 : FontWeight.w400,
-                        color: active
-                            ? Theme.of(context).colorScheme.primary
-                            : null,
-                      ),
-                    ),
-                    subtitle: Text('${v.pageCount} 页'),
-                    onTap: () {
-                      Navigator.pop(ctx);
-                      if (i != _volumeIndex) {
-                        _loadVolume(i);
-                      }
-                    },
-                  );
-                },
-              ),
-            ),
-          ],
-        ),
-      ),
+  void _onAutoScrollTick(Duration elapsed) {
+    if (!mounted || !_autoScrolling || _mode != 'webtoon') {
+      _stopAutoScroll(notify: false);
+      return;
+    }
+    final prev = _lastAutoTick;
+    _lastAutoTick = elapsed;
+    if (prev == null || !_webtoonScroll.hasClients) return;
+    final dt = (elapsed - prev).inMicroseconds / 1000000.0;
+    if (dt <= 0 || dt > 0.25) return;
+    final speed = widget.appState.global.comicAutoScrollSpeed;
+    final next = _webtoonScroll.offset + speed * dt;
+    final maxExt = _webtoonScroll.position.maxScrollExtent;
+    if (next >= maxExt && _streamTailVol >= _series.volumes.length - 1) {
+      _webtoonScroll.jumpTo(maxExt);
+      _stopAutoScroll();
+      return;
+    }
+    _webtoonScroll.jumpTo(next.clamp(_webtoonScroll.position.minScrollExtent, maxExt));
+  }
+
+  // --- Centered Double-Tap Zoom ---
+
+  void _animateZoom(
+    TransformationController ctrl,
+    Matrix4 target, {
+    required VoidCallback onScaleUpdated,
+  }) {
+    _zoomAnimCtrl?.dispose();
+    _zoomAnimTarget = ctrl;
+    _zoomAnimCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 190),
     );
+    _zoomMatrixAnim = Matrix4Tween(begin: ctrl.value, end: target).animate(
+      CurvedAnimation(parent: _zoomAnimCtrl!, curve: Curves.easeOutCubic),
+    )..addListener(() {
+        _zoomAnimTarget?.value = _zoomMatrixAnim!.value;
+      });
+    _zoomAnimCtrl!.addStatusListener((status) {
+      if (status == AnimationStatus.completed ||
+          status == AnimationStatus.dismissed) {
+        onScaleUpdated();
+      }
+    });
+    _zoomAnimCtrl!.forward();
+  }
+
+  void _handleDoubleTapZoom(
+    TransformationController ctrl,
+    Size viewportSize, {
+    required void Function(double scale) onScaleChanged,
+  }) {
+    final currentScale = ctrl.value.getMaxScaleOnAxis();
+    if (currentScale > 1.05) {
+      _animateZoom(
+        ctrl,
+        Matrix4.identity(),
+        onScaleUpdated: () {
+          if (mounted) onScaleChanged(1.0);
+        },
+      );
+      onScaleChanged(1.0);
+    } else {
+      const targetScale = 2.25;
+      final fx = _doubleTapLocalPos.dx.clamp(0.0, viewportSize.width);
+      final fy = _doubleTapLocalPos.dy.clamp(0.0, viewportSize.height);
+      final rawTx = fx * (1.0 - targetScale);
+      final rawTy = fy * (1.0 - targetScale);
+      final minTx = viewportSize.width * (1.0 - targetScale);
+      final minTy = viewportSize.height * (1.0 - targetScale);
+      final tx = rawTx.clamp(minTx, 0.0);
+      final ty = rawTy.clamp(minTy, 0.0);
+      final mat = Matrix4.identity()
+        ..setEntry(0, 0, targetScale)
+        ..setEntry(1, 1, targetScale)
+        ..setEntry(0, 3, tx)
+        ..setEntry(1, 3, ty);
+      _animateZoom(
+        ctrl,
+        mat,
+        onScaleUpdated: () {
+          if (mounted) onScaleChanged(targetScale);
+        },
+      );
+      onScaleChanged(targetScale);
+    }
+  }
+
+  // --- 4-4-1 Tap Handling & Keyboard ---
+
+  void _handleReaderTap(TapUpDetails details, Size contentSize) {
+    if (_autoScrolling) {
+      _stopAutoScroll();
+      return;
+    }
+    if (_showHud) {
+      _toggleHud(false);
+      return;
+    }
+    final activeScale = _mode == 'webtoon' ? _webtoonScale : _pagedScale;
+    final x = details.localPosition.dx;
+    final y = details.localPosition.dy;
+    final col = x < contentSize.width / 3
+        ? 0
+        : (x < contentSize.width * 2 / 3 ? 1 : 2);
+    final row = y < contentSize.height / 3
+        ? 0
+        : (y < contentSize.height * 2 / 3 ? 1 : 2);
+
+    // Center cell ALWAYS toggles HUD
+    if (row == 1 && col == 1) {
+      _toggleHud();
+      return;
+    }
+
+    // While zoomed in, avoid accidental page flips on edge taps
+    if (activeScale > 1.03) {
+      return;
+    }
+
+    if (_mode == 'webtoon') {
+      // 4 upper cells (top row + mid-left) -> scroll up ~2/3
+      // 4 lower cells (bottom row + mid-right) -> scroll down ~2/3
+      if (row == 0 || (row == 1 && col == 0)) {
+        _turnBackward();
+      } else {
+        _turnForward();
+      }
+    } else {
+      // Horizontal paged mode: left 3 cells & right 3 cells respect RTL
+      if (col == 0) {
+        if (_rtl) {
+          _turnForward();
+        } else {
+          _turnBackward();
+        }
+      } else if (col == 2) {
+        if (_rtl) {
+          _turnBackward();
+        } else {
+          _turnForward();
+        }
+      } else if (row == 0) {
+        _turnBackward();
+      } else {
+        _turnForward();
+      }
+    }
   }
 
   void _handleKey(KeyEvent event) {
     if (event is! KeyDownEvent) return;
     final key = event.logicalKey;
-    if (_mode == 'webtoon') {
-      if (key == LogicalKeyboardKey.arrowDown || key == LogicalKeyboardKey.space) {
-        if (_webtoonScroll.hasClients) {
-          final target = (_webtoonScroll.offset + 520).clamp(
-            0.0,
-            _webtoonScroll.position.maxScrollExtent,
-          );
-          _webtoonScroll.animateTo(
-            target,
-            duration: AioMotion.fast,
-            curve: AioMotion.smooth,
-          );
-        }
-      } else if (key == LogicalKeyboardKey.arrowUp) {
-        if (_webtoonScroll.hasClients) {
-          final target = (_webtoonScroll.offset - 520).clamp(
-            0.0,
-            _webtoonScroll.position.maxScrollExtent,
-          );
-          _webtoonScroll.animateTo(
-            target,
-            duration: AioMotion.fast,
-            curve: AioMotion.smooth,
-          );
-        }
-      }
-    } else {
-      if (key == LogicalKeyboardKey.arrowRight || key == LogicalKeyboardKey.space) {
-        _pageCtrl?.nextPage(duration: AioMotion.fast, curve: AioMotion.smooth);
-      } else if (key == LogicalKeyboardKey.arrowLeft) {
-        _pageCtrl?.previousPage(duration: AioMotion.fast, curve: AioMotion.smooth);
-      }
-    }
-
     if (key == LogicalKeyboardKey.escape) {
-      if (_showHud) {
+      if (_showSettings) {
+        setState(() => _showSettings = false);
+      } else if (_showHud) {
         _toggleHud(false);
       } else {
-        Navigator.pop(context);
+        _exitReader();
+      }
+      return;
+    }
+    if (_mode == 'webtoon') {
+      if (key == LogicalKeyboardKey.arrowDown ||
+          key == LogicalKeyboardKey.space ||
+          key == LogicalKeyboardKey.pageDown) {
+        _turnForward();
+      } else if (key == LogicalKeyboardKey.arrowUp ||
+          key == LogicalKeyboardKey.pageUp) {
+        _turnBackward();
+      }
+    } else {
+      if (key == LogicalKeyboardKey.space ||
+          key == LogicalKeyboardKey.pageDown) {
+        _turnForward();
+      } else if (key == LogicalKeyboardKey.pageUp) {
+        _turnBackward();
+      } else if (key == LogicalKeyboardKey.arrowRight) {
+        if (_rtl) {
+          _turnBackward();
+        } else {
+          _turnForward();
+        }
+      } else if (key == LogicalKeyboardKey.arrowLeft) {
+        if (_rtl) {
+          _turnForward();
+        } else {
+          _turnBackward();
+        }
       }
     }
   }
 
-  Widget _buildPageImage(int pageIdx, {BoxFit fit = BoxFit.fitWidth}) {
-    _ensurePageLoaded(pageIdx);
-    final bytes = _pageCache[pageIdx];
-    if (bytes == null) {
-      return const SizedBox(
-        height: 420,
-        child: Center(
-          child: SizedBox(
-            width: 24,
-            height: 24,
-            child: CircularProgressIndicator(
-              strokeWidth: 2,
-              color: Colors.white54,
+  // --- Secondary Sheets / Detail Navigation ---
+
+  Future<void> _openDetailPage() async {
+    _toggleHud(false);
+    final res = await Navigator.of(context).push<ComicJumpResult>(
+      MaterialPageRoute(
+        builder: (_) => ComicDetailPage(
+          series: _series,
+          appState: widget.appState,
+          music: widget.music,
+          fromReader: true,
+        ),
+      ),
+    );
+    if (!mounted) return;
+    WindowChrome.setImmersive(true);
+    if (res != null) {
+      await _jumpToVolumeAndPage(res.volumeIndex, pageIdx: res.pageIndex);
+    }
+  }
+
+  Future<void> _openChapterDrawer() async {
+    bool reverse = false;
+    String query = '';
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF15171F),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) {
+          final vols = _series.volumes;
+          final indexed = List.generate(vols.length, (i) => (i, vols[i]));
+          var filtered = query.isEmpty
+              ? indexed
+              : indexed
+                  .where(
+                    (e) => e.$2.title.toLowerCase().contains(query.toLowerCase()),
+                  )
+                  .toList();
+          if (reverse) filtered = filtered.reversed.toList();
+
+          return SafeArea(
+            child: DraggableScrollableSheet(
+              expand: false,
+              initialChildSize: 0.62,
+              maxChildSize: 0.9,
+              builder: (_, scrollCtrl) => Column(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 0, 12, 8),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '目录（共 ${vols.length} 话）',
+                            style: const TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: () =>
+                              setModalState(() => reverse = !reverse),
+                          icon: Icon(
+                            reverse
+                                ? Icons.arrow_upward_rounded
+                                : Icons.arrow_downward_rounded,
+                            size: 16,
+                            color: Colors.white70,
+                          ),
+                          label: Text(
+                            reverse ? '倒序' : '正序',
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              color: Colors.white70,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (vols.length > 12)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
+                      child: SizedBox(
+                        height: 36,
+                        child: TextField(
+                          style: const TextStyle(color: Colors.white, fontSize: 13),
+                          onChanged: (v) =>
+                              setModalState(() => query = v.trim()),
+                          decoration: InputDecoration(
+                            hintText: '筛选话数或标题',
+                            hintStyle: const TextStyle(color: Colors.white38),
+                            prefixIcon: const Icon(
+                              Icons.search_rounded,
+                              size: 17,
+                              color: Colors.white54,
+                            ),
+                            isDense: true,
+                            filled: true,
+                            fillColor: Colors.white.withValues(alpha: 0.06),
+                            contentPadding:
+                                const EdgeInsets.symmetric(vertical: 6),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(18),
+                              borderSide: const BorderSide(color: _kComicHudBorder),
+                            ),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(18),
+                              borderSide: const BorderSide(color: _kComicHudBorder),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  const Divider(height: 1, color: Color(0x1FFFFFFF)),
+                  Expanded(
+                    child: ListView.separated(
+                      controller: scrollCtrl,
+                      itemCount: filtered.length,
+                      separatorBuilder: (_, _) => const Divider(
+                        height: 1,
+                        indent: 20,
+                        color: Color(0x14FFFFFF),
+                      ),
+                      itemBuilder: (_, idx) {
+                        final volIdx = filtered[idx].$1;
+                        final v = filtered[idx].$2;
+                        final active = volIdx == _volumeIndex;
+                        return ListTile(
+                          dense: true,
+                          leading: active
+                              ? Icon(
+                                  Icons.my_location_rounded,
+                                  size: 16,
+                                  color: Theme.of(context).colorScheme.primary,
+                                )
+                              : null,
+                          minLeadingWidth: 18,
+                          title: Text(
+                            v.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight:
+                                  active ? FontWeight.w600 : FontWeight.w400,
+                              color: active
+                                  ? Theme.of(context).colorScheme.primary
+                                  : Colors.white.withValues(alpha: 0.9),
+                            ),
+                          ),
+                          subtitle: Text(
+                            active
+                                ? '看到第 ${_currentPage + 1}/${v.pageCount} 页'
+                                : '${v.pageCount} 页',
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              color: Colors.white54,
+                            ),
+                          ),
+                          onTap: () {
+                            Navigator.pop(ctx);
+                            _toggleHud(false);
+                            if (volIdx != _volumeIndex) {
+                              _jumpToVolumeAndPage(volIdx, pageIdx: 0);
+                            }
+                          },
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
             ),
+          );
+        },
+      ),
+    );
+  }
+
+  // --- Page Image Widgets ---
+
+  Widget _buildWebtoonPageWidget(int volIdx, int pageIdx, double colW) {
+    _ensurePageLoaded(volIdx, pageIdx);
+    final key = _pageKey(volIdx, pageIdx);
+    final bytes = _pageBytesCache[key];
+    final estH = _estimatedPageHeight(volIdx, pageIdx, colW);
+    final gap = widget.appState.global.comicPageGap;
+
+    return Padding(
+      key: _keyForPage(volIdx, pageIdx),
+      padding: EdgeInsets.only(bottom: gap),
+      child: Center(
+        child: SizedBox(
+          width: colW,
+          height: estH,
+          child: bytes == null
+              ? Container(
+                  color: const Color(0xFF12141B),
+                  alignment: Alignment.center,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const SizedBox(
+                        width: 22,
+                        height: 22,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white38,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        '${pageIdx + 1}',
+                        style: const TextStyle(
+                          color: Colors.white24,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              : Image.memory(
+                  bytes,
+                  width: colW,
+                  height: estH,
+                  fit: BoxFit.fill,
+                  gaplessPlayback: true,
+                  filterQuality: FilterQuality.medium,
+                ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildChapterBanner(int volIdx) {
+    final vol = _series.volumes[volIdx];
+    return SizedBox(
+      key: _keyForChapterHeader(volIdx),
+      height: _kChapterBannerHeight,
+      child: Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                vol.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Colors.white70,
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '第 ${volIdx + 1}/${_series.volumes.length} 话 · ${vol.pageCount} 页',
+                style: const TextStyle(
+                  color: Colors.white38,
+                  fontSize: 11.5,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildChapterEndDivider(int volIdx) {
+    final isLast = volIdx >= _series.volumes.length - 1;
+    final pages = _volumePages[volIdx];
+    return SizedBox(
+      height: _kChapterFooterHeight,
+      child: Center(
+        child: Text(
+          isLast
+              ? '— 全篇完（共 ${pages?.length ?? _series.volumes[volIdx].pageCount} 页）—'
+              : '— 本话完 · 继续下滑进入下一话 —',
+          style: const TextStyle(
+            color: Colors.white38,
+            fontSize: 12,
+            letterSpacing: 0.4,
+          ),
+        ),
+      ),
+    );
+  }
+
+  SliverList _buildWebtoonChapterSliver(
+    int volIdx,
+    double colW, {
+    required bool reverseOrder,
+    Key? sliverKey,
+  }) {
+    final pages = _volumePages[volIdx] ?? const <ComicPageInfo>[];
+    final totalChildren = pages.length + 2; // banner + pages + footer
+
+    return SliverList(
+      key: sliverKey,
+      delegate: SliverChildBuilderDelegate(
+        (context, rawIdx) {
+          // For slivers placed BEFORE CustomScrollView.center (GrowthDirection.reverse),
+          // index 0 is closest to the center sliver (bottom of chapter) and
+          // index totalChildren-1 is furthest up (top banner of chapter).
+          final logicalIdx =
+              reverseOrder ? (totalChildren - 1 - rawIdx) : rawIdx;
+          if (logicalIdx == 0) {
+            return _buildChapterBanner(volIdx);
+          }
+          if (logicalIdx == totalChildren - 1) {
+            return _buildChapterEndDivider(volIdx);
+          }
+          final pageIdx = logicalIdx - 1;
+          return _buildWebtoonPageWidget(volIdx, pageIdx, colW);
+        },
+        childCount: totalChildren,
+      ),
+    );
+  }
+
+  Widget _buildWebtoonView(Size contentSize) {
+    final colW = _webtoonColumnWidth(contentSize.width);
+    final centerKey = ValueKey('comic_anchor_${_scrollGeneration}_$_anchorVol');
+
+    final slivers = <Widget>[
+      // Earlier chapters grow upwards before center
+      for (int v = _anchorVol - 1; v >= _streamHeadVol; v--)
+        _buildWebtoonChapterSliver(v, colW, reverseOrder: true),
+      // Anchor chapter (center sliver)
+      _buildWebtoonChapterSliver(
+        _anchorVol,
+        colW,
+        reverseOrder: false,
+        sliverKey: centerKey,
+      ),
+      // Subsequent chapters grow downwards after center
+      for (int v = _anchorVol + 1; v <= _streamTailVol; v++)
+        _buildWebtoonChapterSliver(v, colW, reverseOrder: false),
+    ];
+
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onTapUp: (d) => _handleReaderTap(d, contentSize),
+      onDoubleTapDown: (d) => _doubleTapLocalPos = d.localPosition,
+      onDoubleTap: () => _handleDoubleTapZoom(
+        _webtoonZoomCtrl,
+        contentSize,
+        onScaleChanged: (s) => setState(() => _webtoonScale = s),
+      ),
+      child: InteractiveViewer(
+        transformationController: _webtoonZoomCtrl,
+        panEnabled: _webtoonScale > 1.02,
+        scaleEnabled: true,
+        minScale: 1.0,
+        maxScale: 4.0,
+        onInteractionEnd: (_) {
+          final next = _webtoonZoomCtrl.value.getMaxScaleOnAxis();
+          if ((next - _webtoonScale).abs() > 0.01) {
+            setState(() => _webtoonScale = next);
+          }
+        },
+        child: NotificationListener<ScrollNotification>(
+          onNotification: (n) {
+            if (n is ScrollUpdateNotification) {
+              _syncWebtoonReadingPosition();
+              _maybeExpandWebtoonWindow();
+            } else if (n is ScrollEndNotification) {
+              _syncWebtoonReadingPosition();
+              _maybeExpandWebtoonWindow();
+              _pruneAndReanchorWebtoonOnIdle();
+            }
+            return false;
+          },
+          child: CustomScrollView(
+            key: _viewportKey,
+            controller: _webtoonScroll,
+            center: centerKey,
+            physics: const BouncingScrollPhysics(
+              parent: AlwaysScrollableScrollPhysics(),
+            ),
+            slivers: slivers,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPagedPageImage(int volIdx, int pageIdx) {
+    _ensurePageLoaded(volIdx, pageIdx);
+    final bytes = _pageBytesCache[_pageKey(volIdx, pageIdx)];
+    if (bytes == null) {
+      return const Center(
+        child: SizedBox(
+          width: 24,
+          height: 24,
+          child: CircularProgressIndicator(
+            strokeWidth: 2,
+            color: Colors.white54,
           ),
         ),
       );
     }
     return Image.memory(
       bytes,
-      fit: fit,
+      fit: BoxFit.contain,
       gaplessPlayback: true,
       filterQuality: FilterQuality.medium,
     );
   }
 
-  Widget _buildWebtoonView() {
-    final screenW = MediaQuery.sizeOf(context).width;
-    final maxColWidth = screenW >= 900 ? 920.0 : screenW;
+  Widget _buildPagedView(Size contentSize, {required bool isDouble}) {
+    final rtl = _rtl;
+    final count = _spreads.length;
 
     return GestureDetector(
-      onDoubleTap: () {
-        if (_webtoonScale > 1.05) {
-          _webtoonTransform.value = Matrix4.identity();
-          setState(() => _webtoonScale = 1.0);
-        } else {
-          _webtoonTransform.value = Matrix4.diagonal3Values(2.0, 2.0, 1.0);
-          setState(() => _webtoonScale = 2.0);
-        }
-      },
-      child: InteractiveViewer(
-        transformationController: _webtoonTransform,
-        panEnabled: _webtoonScale > 1.02,
-        scaleEnabled: true,
-        minScale: 1.0,
-        maxScale: 3.0,
-        onInteractionEnd: (_) {
-          final nextScale = _webtoonTransform.value.getMaxScaleOnAxis();
-          if ((nextScale - _webtoonScale).abs() > 0.01) {
-            setState(() => _webtoonScale = nextScale);
-          }
-        },
-        child: NotificationListener<ScrollNotification>(
+      behavior: HitTestBehavior.translucent,
+      onTapUp: (d) => _handleReaderTap(d, contentSize),
+      child: NotificationListener<ScrollNotification>(
         onNotification: (n) {
-          final hasNext = _volumeIndex + 1 < widget.series.volumes.length;
-          if (n is OverscrollNotification &&
-              hasNext &&
-              n.overscroll > 0 &&
-              n.metrics.pixels >= n.metrics.maxScrollExtent - 2) {
-            _webtoonOverscrollAccum += n.overscroll;
-            if (_webtoonOverscrollAccum >= 90) {
-              _trySeamlessNextVolume();
+          if (_pagedScale > 1.03 || count == 0) return false;
+          if (n is ScrollUpdateNotification && n.dragDetails != null) {
+            final now = DateTime.now();
+            if (_lastSwipeChapterAt != null &&
+                now.difference(_lastSwipeChapterAt!) <
+                    const Duration(milliseconds: 900)) {
+              return false;
             }
-          } else if (n is ScrollEndNotification) {
-            _webtoonOverscrollAccum = 0.0;
-          }
-          if (n is ScrollUpdateNotification &&
-              _webtoonScroll.hasClients &&
-              _pages.length > 1) {
-            final maxExt = _webtoonScroll.position.maxScrollExtent;
-            if (hasNext &&
-                n.metrics.pixels > maxExt + 68 &&
-                n.dragDetails != null) {
-              _trySeamlessNextVolume();
-            } else if (n.metrics.pixels < maxExt - 24) {
-              _webtoonOverscrollAccum = 0.0;
-            }
-            if (maxExt > 0) {
-              final approx =
-                  ((_webtoonScroll.offset / maxExt) * (_pages.length - 1))
-                      .round()
-                      .clamp(0, _pages.length - 1);
-              if (approx != _currentPage) {
-                setState(() => _currentPage = approx);
-                _prefetchAround(approx);
-                _saveProgress();
-              }
+            if (n.metrics.pixels > n.metrics.maxScrollExtent + 64 &&
+                _volumeIndex + 1 < _series.volumes.length) {
+              _lastSwipeChapterAt = now;
+              _goNextVolume();
+            } else if (n.metrics.pixels < n.metrics.minScrollExtent - 64 &&
+                _volumeIndex > 0) {
+              _lastSwipeChapterAt = now;
+              _goPreviousVolume(jumpToEnd: true);
             }
           }
           return false;
         },
-        child: ListView.builder(
-          controller: _webtoonScroll,
-          physics: const BouncingScrollPhysics(
-            parent: AlwaysScrollableScrollPhysics(),
-          ),
-          padding: EdgeInsets.zero,
-          itemCount: _pages.length + 1,
-          itemBuilder: (_, i) {
-            if (i == _pages.length) {
-              // Seamless next volume footer
-              final hasNext = _volumeIndex + 1 < widget.series.volumes.length;
-              return Padding(
-                padding: const EdgeInsets.symmetric(vertical: 48, horizontal: 24),
-                child: Column(
-                  children: [
-                    Text(
-                      '— 本话完（共 ${_pages.length} 页）—',
-                      style: const TextStyle(color: Colors.white54, fontSize: 13),
-                    ),
-                    const SizedBox(height: 16),
-                    if (hasNext) ...[
-                      FilledButton.icon(
-                        onPressed: () => _loadVolume(_volumeIndex + 1),
-                        icon: const Icon(Icons.skip_next_rounded),
-                        label: Text(
-                          '下一话：${widget.series.volumes[_volumeIndex + 1].title}',
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      const Text(
-                        '继续上滑进入下一话',
-                        style: TextStyle(color: Colors.white38, fontSize: 11.5),
-                      ),
-                    ],
-                  ],
-                ),
-              );
+        child: PageView.builder(
+          controller: _pageCtrl,
+          reverse: rtl,
+          physics: _pagedScale > 1.03
+              ? const NeverScrollableScrollPhysics()
+              : const BouncingScrollPhysics(),
+          itemCount: count,
+          onPageChanged: (spreadIdx) {
+            if (spreadIdx < 0 || spreadIdx >= _spreads.length) return;
+            final pages = _spreads[spreadIdx];
+            if (pages.isNotEmpty) {
+              // Reset zoom when changing pages
+              _pagedScale = 1.0;
+              setState(() {
+                _currentPage = pages.first;
+                if (!_draggingSlider) {
+                  _sliderValue = pages.first.toDouble();
+                }
+              });
+              _prefetchAround(_volumeIndex, pages.first);
+              _scheduleSaveProgress();
             }
-            return Center(
-              child: SizedBox(
-                width: maxColWidth,
-                child: _buildPageImage(i, fit: BoxFit.fitWidth),
+          },
+          itemBuilder: (_, spreadIdx) {
+            final indices = _spreads[spreadIdx];
+            final ordered = rtl ? indices.reversed.toList() : indices;
+            final zoomCtrl = _pagedZoomCtrls.putIfAbsent(
+              spreadIdx,
+              TransformationController.new,
+            );
+            return GestureDetector(
+              onDoubleTapDown: (d) => _doubleTapLocalPos = d.localPosition,
+              onDoubleTap: () => _handleDoubleTapZoom(
+                zoomCtrl,
+                contentSize,
+                onScaleChanged: (s) => setState(() => _pagedScale = s),
+              ),
+              child: InteractiveViewer(
+                transformationController: zoomCtrl,
+                panEnabled: _pagedScale > 1.02,
+                minScale: 1.0,
+                maxScale: 4.0,
+                onInteractionEnd: (_) {
+                  final next = zoomCtrl.value.getMaxScaleOnAxis();
+                  if ((next - _pagedScale).abs() > 0.01) {
+                    setState(() => _pagedScale = next);
+                  }
+                },
+                child: Center(
+                  child: isDouble && ordered.length == 2
+                      ? Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Expanded(
+                              child: Align(
+                                alignment: Alignment.centerRight,
+                                child: _buildPagedPageImage(
+                                  _volumeIndex,
+                                  ordered[0],
+                                ),
+                              ),
+                            ),
+                            Expanded(
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: _buildPagedPageImage(
+                                  _volumeIndex,
+                                  ordered[1],
+                                ),
+                              ),
+                            ),
+                          ],
+                        )
+                      : _buildPagedPageImage(_volumeIndex, ordered.first),
+                ),
               ),
             );
           },
-        ),
         ),
       ),
     );
   }
 
-  Widget _buildPagedView({required bool isDouble}) {
-    final rtl = widget.appState.global.comicRtl;
-    final count = _spreadCount(isDouble: isDouble);
+  // --- Opaque Top Status Bar ---
 
-    return PageView.builder(
-      controller: _pageCtrl,
-      reverse: rtl,
-      itemCount: count,
-      onPageChanged: (spreadIdx) {
-        final pages = _pagesInSpread(spreadIdx, isDouble: isDouble);
-        if (pages.isNotEmpty) {
-          setState(() => _currentPage = pages.first);
-          _prefetchAround(pages.first);
-          _saveProgress();
-        }
-      },
-      itemBuilder: (_, spreadIdx) {
-        final indices = _pagesInSpread(spreadIdx, isDouble: isDouble);
-        final ordered = rtl ? indices.reversed.toList() : indices;
-        return InteractiveViewer(
-          minScale: 1.0,
-          maxScale: 3.5,
-          child: Center(
-            child: isDouble && ordered.length == 2
-                ? Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Expanded(
-                        child: _buildPageImage(ordered[0], fit: BoxFit.contain),
-                      ),
-                      Expanded(
-                        child: _buildPageImage(ordered[1], fit: BoxFit.contain),
-                      ),
-                    ],
-                  )
-                : _buildPageImage(ordered.first, fit: BoxFit.contain),
+  Widget _buildTopStatusBar() {
+    final total = _currentVolPages.length;
+    final pageText = total > 0 ? '${_currentPage + 1}/$total' : '';
+    final bat = _batteryInfo;
+
+    return Container(
+      height: 26,
+      color: _kComicCanvasBg,
+      padding: const EdgeInsets.symmetric(horizontal: 14),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              _series.volumes.length > 1
+                  ? '${_series.title} · ${_volume.title}'
+                  : _series.title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: Colors.white54,
+                fontSize: 11,
+              ),
+            ),
           ),
-        );
-      },
+          const SizedBox(width: 10),
+          if (pageText.isNotEmpty)
+            Text(
+              pageText,
+              style: const TextStyle(
+                color: Colors.white60,
+                fontSize: 11,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
+            ),
+          const SizedBox(width: 10),
+          Text(
+            _clockLabel,
+            style: const TextStyle(
+              color: Colors.white54,
+              fontSize: 11,
+              fontFeatures: [FontFeature.tabularFigures()],
+            ),
+          ),
+          if (bat != null) ...[
+            const SizedBox(width: 8),
+            Icon(
+              bat.charging
+                  ? Icons.battery_charging_full_rounded
+                  : (bat.level <= 20
+                      ? Icons.battery_alert_rounded
+                      : Icons.battery_std_rounded),
+              size: 13,
+              color: bat.level <= 20 && !bat.charging
+                  ? const Color(0xFFFF6B6B)
+                  : Colors.white54,
+            ),
+            const SizedBox(width: 2),
+            Text(
+              '${bat.level}%',
+              style: const TextStyle(
+                color: Colors.white54,
+                fontSize: 10.5,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: Listenable.merge([widget.appState, widget.music]),
-      builder: (context, _) {
-        WindowChrome.sync(
-          isDark: true,
-          bg: const Color(0xFF0A0B0E),
-          text: Colors.white,
-          border: const Color(0xFF1E2028),
-        );
-        final mode = _mode;
-        final size = MediaQuery.sizeOf(context);
-        final effectiveDouble = _isEffectiveDouble(size);
-        if (mode == 'double' &&
-            _lastEffectiveDouble != null &&
-            _lastEffectiveDouble != effectiveDouble &&
-            !_loading) {
-          _lastEffectiveDouble = effectiveDouble;
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (!mounted) return;
-            _pageCtrl?.dispose();
-            _pageCtrl = PageController(
-              initialPage: _spreadIndexForPage(
-                _currentPage,
-                isDouble: effectiveDouble,
+  // --- Unified Floating HUD & Settings Panel ---
+
+  Widget _buildTopHudBar(EdgeInsets safePadding) {
+    final mode = _mode;
+    return AnimatedPositioned(
+      duration: AioMotion.fast,
+      curve: AioMotion.smooth,
+      top: _showHud ? 0 : -(safePadding.top + 68),
+      left: 0,
+      right: 0,
+      child: AnimatedOpacity(
+        duration: AioMotion.fast,
+        opacity: _showHud ? 1.0 : 0.0,
+        child: IgnorePointer(
+          ignoring: !_showHud,
+          child: Container(
+            padding: EdgeInsets.fromLTRB(8, safePadding.top + 6, 12, 10),
+            decoration: const BoxDecoration(
+              color: _kComicHudBg,
+              border: Border(
+                bottom: BorderSide(color: _kComicHudBorder),
               ),
-            );
-            setState(() {});
-          });
-        } else {
-          _lastEffectiveDouble = effectiveDouble;
-        }
-        return KeyboardListener(
-          focusNode: _focus,
-          autofocus: true,
-          onKeyEvent: _handleKey,
-          child: Scaffold(
-            backgroundColor: const Color(0xFF0A0B0E),
-            body: Stack(
+            ),
+            child: Row(
               children: [
-                GestureDetector(
-                  behavior: HitTestBehavior.translucent,
-                  onTapUp: (details) {
-                    if (mode == 'webtoon') {
-                      _toggleHud();
-                      return;
-                    }
-                    final w = MediaQuery.sizeOf(context).width;
-                    final x = details.localPosition.dx;
-                    final rtl = widget.appState.global.comicRtl;
-                    if (x < w * 0.26) {
-                      if (rtl) {
-                        _pageCtrl?.nextPage(
-                          duration: AioMotion.fast,
-                          curve: AioMotion.smooth,
-                        );
-                      } else {
-                        _pageCtrl?.previousPage(
-                          duration: AioMotion.fast,
-                          curve: AioMotion.smooth,
-                        );
-                      }
-                    } else if (x > w * 0.74) {
-                      if (rtl) {
-                        _pageCtrl?.previousPage(
-                          duration: AioMotion.fast,
-                          curve: AioMotion.smooth,
-                        );
-                      } else {
-                        _pageCtrl?.nextPage(
-                          duration: AioMotion.fast,
-                          curve: AioMotion.smooth,
-                        );
-                      }
-                    } else {
-                      _toggleHud();
-                    }
-                  },
-                  child: _loading
-                      ? const Center(
-                          child: CircularProgressIndicator(
-                            color: Colors.white60,
-                            strokeWidth: 2,
-                          ),
-                        )
-                      : _error != null
-                          ? Center(
-                              child: Text(
-                                '读取漫画失败：$_error',
-                                style: const TextStyle(color: Colors.white70),
-                              ),
-                            )
-                          : (mode == 'webtoon'
-                              ? _buildWebtoonView()
-                              : _buildPagedView(isDouble: effectiveDouble)),
+                IconButton(
+                  tooltip: '返回',
+                  icon: const Icon(
+                    Icons.arrow_back_ios_new_rounded,
+                    size: 18,
+                    color: Colors.white,
+                  ),
+                  onPressed: _exitReader,
                 ),
+                const SizedBox(width: 2),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        _series.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      Text(
+                        _volume.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white60,
+                          fontSize: 11.5,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                if (mode != 'webtoon')
+                  InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: _toggleRtl,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.1),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: _kComicHudBorder),
+                      ),
+                      child: Text(
+                        _rtl ? '日漫 R→L' : '左→右',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 
-                // Remote progress sync jump pill
-                if (_remoteAhead != null && !_showHud)
-                  Positioned(
-                    left: 16,
-                    right: 16,
-                    bottom: 44,
-                    child: Center(
-                      child: Material(
-                        color: const Color(0xF01C1F26),
-                        elevation: 6,
-                        borderRadius: BorderRadius.circular(24),
+  Widget _buildInlineSettingsPanel(Color accent, double screenW) {
+    final g = widget.appState.global;
+    final d = widget.appState.device;
+    final mode = _mode;
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+      decoration: BoxDecoration(
+        color: _kComicHudBg,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: _kComicHudBorder),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // 1. Mode selector (per-series cloud-synced)
+          Row(
+            children: [
+              const SizedBox(
+                width: 64,
+                child: Text(
+                  '阅读模式',
+                  style: TextStyle(color: Colors.white70, fontSize: 12.5),
+                ),
+              ),
+              Expanded(
+                child: Row(
+                  children: [
+                    for (final entry in const [
+                      ('webtoon', '条漫'),
+                      ('single', '单页'),
+                      ('double', '双页'),
+                    ])
+                      Expanded(
                         child: Padding(
-                          padding: const EdgeInsets.fromLTRB(14, 6, 6, 6),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Icon(
-                                Icons.sync_rounded,
-                                size: 16,
-                                color: Color(0xFF0A84FF),
-                              ),
-                              const SizedBox(width: 8),
-                              Text(
-                                '其他设备已读至 第 ${_remoteAhead!.pageIndex + 1} 页',
-                                style: const TextStyle(
-                                  fontSize: 12.5,
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              TextButton(
-                                style: TextButton.styleFrom(
-                                  visualDensity: VisualDensity.compact,
-                                ),
-                                onPressed: () {
-                                  final target = _remoteAhead!;
-                                  _lastLocalSavedMs = target.updatedAtMs;
-                                  setState(() => _remoteAhead = null);
-                                  final targetVolIdx = widget.series.volumes
-                                      .indexWhere((v) => v.id == target.volumeId);
-                                  if (targetVolIdx >= 0 &&
-                                      targetVolIdx != _volumeIndex) {
-                                    _loadVolume(
-                                      targetVolIdx,
-                                      initialPageOverride: target.pageIndex,
-                                      markDirty: false,
-                                    );
-                                  } else {
-                                    final clamped = target.pageIndex.clamp(
-                                      0,
-                                      _pages.isEmpty ? 0 : _pages.length - 1,
-                                    );
-                                    setState(() => _currentPage = clamped);
-                                    _prefetchAround(clamped);
-                                    if (_mode == 'webtoon') {
-                                      if (_webtoonScroll.hasClients &&
-                                          _pages.length > 1) {
-                                        final ratio = clamped / (_pages.length - 1);
-                                        _webtoonScroll.jumpTo(
-                                          ratio *
-                                              _webtoonScroll
-                                                  .position.maxScrollExtent,
-                                        );
-                                      }
-                                    } else {
-                                      final spread = _spreadIndexForPage(
-                                        clamped,
-                                        isDouble: effectiveDouble,
-                                      );
-                                      if (_pageCtrl?.hasClients == true) {
-                                        _pageCtrl!.jumpToPage(spread);
-                                      }
-                                    }
-                                  }
-                                },
-                                child: const Text('跳转'),
-                              ),
-                              IconButton(
-                                visualDensity: VisualDensity.compact,
-                                icon: const Icon(
-                                  Icons.close_rounded,
-                                  size: 16,
-                                  color: Colors.white54,
-                                ),
-                                onPressed: () {
-                                  setState(() {
-                                    _dismissedRemoteMs =
-                                        _remoteAhead!.updatedAtMs;
-                                    _remoteAhead = null;
-                                  });
-                                },
-                              ),
-                            ],
+                          padding: const EdgeInsets.symmetric(horizontal: 3),
+                          child: _ComicHudChip(
+                            label: entry.$2,
+                            active: mode == entry.$1,
+                            accent: accent,
+                            onTap: () => _switchMode(entry.$1),
                           ),
                         ),
                       ),
-                    ),
-                  ),
+                  ],
+                ),
+              ),
+            ],
+          ),
 
-                // Subtle page pill (always clean & tiny at bottom-right when HUD hidden)
-                if (!_showHud && _pages.isNotEmpty)
-                  Positioned(
-                    right: 12,
-                    bottom: 12,
-                    child: IgnorePointer(
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 9,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.55),
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Text(
-                          '${_currentPage + 1} / ${_pages.length}',
-                          style: const TextStyle(
-                            color: Colors.white70,
-                            fontSize: 11,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-
-                // Top HUD
-                AnimatedPositioned(
-                  duration: AioMotion.fast,
-                  curve: AioMotion.smooth,
-                  top: _showHud ? 0 : -110,
-                  left: 0,
-                  right: 0,
-                  child: Container(
-                    color: const Color(0xEE14161B),
-                    child: SafeArea(
-                      bottom: false,
-                      child: SizedBox(
-                        height: 54,
-                        child: Row(
-                          children: [
-                            IconButton(
-                              icon: const Icon(Icons.arrow_back_rounded, color: Colors.white),
-                              onPressed: () => Navigator.pop(context),
-                            ),
-                            Expanded(
-                              child: Column(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    widget.series.title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 15,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                  Text(
-                                    _volume.title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      color: Colors.white60,
-                                      fontSize: 11.5,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            if (effectiveDouble)
-                              IconButton(
-                                tooltip: _coverOffset ? '封面单页：开' : '封面单页：关',
-                                icon: Icon(
-                                  _coverOffset
-                                      ? Icons.chrome_reader_mode_rounded
-                                      : Icons.auto_stories_outlined,
-                                  color: Colors.white,
-                                ),
-                                onPressed: _toggleCoverOffset,
-                              ),
-                            if (mode != 'webtoon')
-                              TextButton(
-                                onPressed: () => widget.appState.updateGlobal(
-                                  widget.appState.global.copyWith(
-                                    comicRtl: !widget.appState.global.comicRtl,
-                                  ),
-                                ),
-                                child: Text(
-                                  widget.appState.global.comicRtl ? '日漫 R→L' : '普通 L→R',
-                                  style: const TextStyle(color: Colors.white70, fontSize: 12),
-                                ),
-                              ),
-                            if (widget.series.volumes.length > 1)
-                              IconButton(
-                                tooltip: '章节目录',
-                                icon: const Icon(Icons.list_rounded, color: Colors.white),
-                                onPressed: _openChapterPicker,
-                              ),
-                            IconButton(
-                              tooltip: '删除当前章节',
-                              icon: const Icon(
-                                Icons.delete_outline_rounded,
-                                color: Colors.white70,
-                                size: 21,
-                              ),
-                              onPressed: _confirmDeleteCurrentChapter,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
+          // 2. Paged mode options (RTL + Cover Offset)
+          if (mode != 'webtoon') ...[
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                const SizedBox(
+                  width: 64,
+                  child: Text(
+                    '翻页方向',
+                    style: TextStyle(color: Colors.white70, fontSize: 12.5),
                   ),
                 ),
-
-                // Bottom HUD (with embedded MiniPlayerBar + mode switcher + page scrubber)
-                AnimatedPositioned(
-                  duration: AioMotion.fast,
-                  curve: AioMotion.smooth,
-                  bottom: _showHud ? 0 : -260,
-                  left: 0,
-                  right: 0,
-                  child: Container(
-                    color: const Color(0xEE14161B),
-                    child: SafeArea(
-                      top: false,
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (widget.music.currentTrack != null) ...[
-                              MiniPlayerBar(
-                                appState: widget.appState,
-                                music: widget.music,
-                                compact: true,
-                              ),
-                              const SizedBox(height: 10),
-                            ],
-                            Row(
-                              children: [
-                                Text(
-                                  '${_currentPage + 1}',
-                                  style: const TextStyle(color: Colors.white70, fontSize: 12),
-                                ),
-                                Expanded(
-                                  child: Slider(
-                                    value: _currentPage.toDouble().clamp(
-                                          0,
-                                          (_pages.length - 1).clamp(0, 99999).toDouble(),
-                                        ),
-                                    min: 0,
-                                    max: (_pages.length - 1)
-                                        .clamp(1, 99999)
-                                        .toDouble(),
-                                    onChanged: _pages.length > 1
-                                        ? (v) => _jumpToPage(v.round())
-                                        : null,
-                                  ),
-                                ),
-                                Text(
-                                  '${_pages.length}',
-                                  style: const TextStyle(color: Colors.white70, fontSize: 12),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 6),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                IconButton(
-                                  tooltip: '上一话',
-                                  icon: const Icon(Icons.skip_previous_rounded, color: Colors.white),
-                                  onPressed: _volumeIndex > 0
-                                      ? () => _loadVolume(_volumeIndex - 1)
-                                      : null,
-                                ),
-                                Flexible(
-                                  child: FittedBox(
-                                    fit: BoxFit.scaleDown,
-                                    child: SegmentedButton<String>(
-                                      style: SegmentedButton.styleFrom(
-                                        foregroundColor: Colors.white70,
-                                        selectedForegroundColor: Colors.white,
-                                      ),
-                                      segments: const [
-                                        ButtonSegment(value: 'webtoon', label: Text('条漫')),
-                                        ButtonSegment(value: 'single', label: Text('单页')),
-                                        ButtonSegment(value: 'double', label: Text('双页')),
-                                      ],
-                                      selected: {mode},
-                                      onSelectionChanged: (s) => _switchMode(s.first),
-                                    ),
-                                  ),
-                                ),
-                                IconButton(
-                                  tooltip: '下一话',
-                                  icon: const Icon(Icons.skip_next_rounded, color: Colors.white),
-                                  onPressed:
-                                      _volumeIndex + 1 < widget.series.volumes.length
-                                          ? () => _loadVolume(_volumeIndex + 1)
-                                          : null,
-                                ),
-                              ],
-                            ),
-                          ],
+                Expanded(
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: _ComicHudChip(
+                          label: '左 → 右',
+                          active: !_rtl,
+                          accent: accent,
+                          onTap: () {
+                            if (_rtl) _toggleRtl();
+                          },
                         ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: _ComicHudChip(
+                          label: '日漫 R → L',
+                          active: _rtl,
+                          accent: accent,
+                          onTap: () {
+                            if (!_rtl) _toggleRtl();
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            if (mode == 'double') ...[
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  const SizedBox(
+                    width: 64,
+                    child: Text(
+                      '跨页对齐',
+                      style: TextStyle(color: Colors.white70, fontSize: 12.5),
+                    ),
+                  ),
+                  _ComicHudChip(
+                    label: '封面单独显示',
+                    active: _coverOffset,
+                    accent: accent,
+                    onTap: _toggleCoverOffset,
+                  ),
+                ],
+              ),
+            ],
+          ],
+
+          // 3. Webtoon options (Page gap + Wide max width + Auto-scroll)
+          if (mode == 'webtoon') ...[
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                const SizedBox(
+                  width: 64,
+                  child: Text(
+                    '页间距',
+                    style: TextStyle(color: Colors.white70, fontSize: 12.5),
+                  ),
+                ),
+                Expanded(
+                  child: Row(
+                    children: [
+                      for (final entry in const [
+                        (0.0, '无缝'),
+                        (8.0, '微距'),
+                        (16.0, '宽松'),
+                      ])
+                        Expanded(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 3),
+                            child: _ComicHudChip(
+                              label: entry.$2,
+                              active: (g.comicPageGap - entry.$1).abs() < 1.0,
+                              accent: accent,
+                              onTap: () => widget.appState.updateGlobal(
+                                g.copyWith(comicPageGap: entry.$1),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            if (screenW >= 720) ...[
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  const SizedBox(
+                    width: 64,
+                    child: Text(
+                      '栏宽',
+                      style: TextStyle(color: Colors.white70, fontSize: 12.5),
+                    ),
+                  ),
+                  Expanded(
+                    child: SliderTheme(
+                      data: SliderTheme.of(context).copyWith(
+                        trackHeight: 2.5,
+                        thumbShape: const RoundSliderThumbShape(
+                          enabledThumbRadius: 6.5,
+                        ),
+                      ),
+                      child: Slider(
+                        value: g.comicWebtoonMaxWidth.clamp(560.0, 1280.0),
+                        min: 560.0,
+                        max: 1280.0,
+                        divisions: 18,
+                        activeColor: accent,
+                        inactiveColor: Colors.white24,
+                        onChanged: (v) => widget.appState.updateGlobal(
+                          g.copyWith(comicWebtoonMaxWidth: v),
+                        ),
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 44,
+                    child: Text(
+                      '${g.comicWebtoonMaxWidth.round()}',
+                      textAlign: TextAlign.right,
+                      style: const TextStyle(color: Colors.white60, fontSize: 11.5),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                const SizedBox(
+                  width: 64,
+                  child: Text(
+                    '自动滚读',
+                    style: TextStyle(color: Colors.white70, fontSize: 12.5),
+                  ),
+                ),
+                _ComicHudChip(
+                  label: _autoScrolling ? '停止' : '开始',
+                  active: _autoScrolling,
+                  accent: accent,
+                  onTap: _toggleAutoScroll,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: SliderTheme(
+                    data: SliderTheme.of(context).copyWith(
+                      trackHeight: 2.5,
+                      thumbShape: const RoundSliderThumbShape(
+                        enabledThumbRadius: 6.5,
+                      ),
+                    ),
+                    child: Slider(
+                      value: g.comicAutoScrollSpeed.clamp(15.0, 180.0),
+                      min: 15.0,
+                      max: 180.0,
+                      activeColor: accent,
+                      inactiveColor: Colors.white24,
+                      onChanged: (v) => widget.appState.updateGlobal(
+                        g.copyWith(comicAutoScrollSpeed: v),
                       ),
                     ),
                   ),
                 ),
               ],
             ),
+          ],
+
+          // 4. Android screen brightness
+          if (Platform.isAndroid) ...[
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                const SizedBox(
+                  width: 64,
+                  child: Text(
+                    '屏幕亮度',
+                    style: TextStyle(color: Colors.white70, fontSize: 12.5),
+                  ),
+                ),
+                _ComicHudChip(
+                  label: '系统',
+                  active: d.novelBrightness < 0,
+                  accent: accent,
+                  onTap: () async {
+                    await widget.appState
+                        .updateDevice(d.copyWith(novelBrightness: -1.0));
+                    _applyReaderBrightness();
+                  },
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: SliderTheme(
+                    data: SliderTheme.of(context).copyWith(
+                      trackHeight: 2.5,
+                      thumbShape: const RoundSliderThumbShape(
+                        enabledThumbRadius: 6.5,
+                      ),
+                    ),
+                    child: Slider(
+                      value: d.novelBrightness < 0
+                          ? 0.5
+                          : d.novelBrightness.clamp(0.05, 1.0),
+                      min: 0.05,
+                      max: 1.0,
+                      activeColor: accent,
+                      inactiveColor: Colors.white24,
+                      onChanged: (v) async {
+                        await widget.appState
+                            .updateDevice(d.copyWith(novelBrightness: v));
+                        _applyReaderBrightness();
+                      },
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+
+          // 5. Common toggles (Top status bar + Android volume keys)
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              _ComicHudChip(
+                label: '顶部信息栏',
+                active: g.comicShowStatusBar,
+                accent: accent,
+                onTap: () => widget.appState.updateGlobal(
+                  g.copyWith(comicShowStatusBar: !g.comicShowStatusBar),
+                ),
+              ),
+              if (Platform.isAndroid)
+                _ComicHudChip(
+                  label: '音量键翻页',
+                  active: d.novelVolumeKeyTurn,
+                  accent: accent,
+                  onTap: () async {
+                    await widget.appState.updateDevice(
+                      d.copyWith(novelVolumeKeyTurn: !d.novelVolumeKeyTurn),
+                    );
+                    _applyAndroidVolumeIntercept();
+                  },
+                ),
+            ],
           ),
-        );
-      },
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBottomHudCard(EdgeInsets safePadding, double screenW) {
+    final accent = Theme.of(context).colorScheme.primary;
+    final total = _currentVolPages.length;
+    final hasPrevVol = _volumeIndex > 0;
+    final hasNextVol = _volumeIndex + 1 < _series.volumes.length;
+    final activeSlider = total > 1
+        ? (_draggingSlider ? _sliderValue : _currentPage.toDouble())
+            .clamp(0.0, (total - 1).toDouble())
+        : 0.0;
+
+    return AnimatedPositioned(
+      duration: AioMotion.fast,
+      curve: AioMotion.smooth,
+      bottom: _showHud ? (safePadding.bottom + 12) : -480,
+      left: 12,
+      right: 12,
+      child: AnimatedOpacity(
+        duration: AioMotion.fast,
+        opacity: _showHud ? 1.0 : 0.0,
+        child: IgnorePointer(
+          ignoring: !_showHud,
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 640),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (_showSettings)
+                    _buildInlineSettingsPanel(accent, screenW),
+                  Container(
+                    padding: const EdgeInsets.fromLTRB(14, 10, 14, 8),
+                    decoration: BoxDecoration(
+                      color: _kComicHudBg,
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: _kComicHudBorder),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.38),
+                          blurRadius: 22,
+                          offset: const Offset(0, 8),
+                        ),
+                      ],
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        // Subtle music bar inside HUD when playing
+                        if (widget.music.currentTrack != null)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: MiniPlayerBar(
+                              music: widget.music,
+                              appState: widget.appState,
+                            ),
+                          ),
+
+                        // Chapter navigation + in-chapter page slider
+                        Row(
+                          children: [
+                            TextButton(
+                              onPressed:
+                                  hasPrevVol ? () => _goPreviousVolume() : null,
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 8),
+                                foregroundColor: Colors.white,
+                                disabledForegroundColor: Colors.white24,
+                              ),
+                              child: const Text(
+                                '上一话',
+                                style: TextStyle(fontSize: 12.5),
+                              ),
+                            ),
+                            Expanded(
+                              child: total > 1
+                                  ? SliderTheme(
+                                      data: SliderTheme.of(context).copyWith(
+                                        trackHeight: 2.5,
+                                        thumbShape: const RoundSliderThumbShape(
+                                          enabledThumbRadius: 7,
+                                        ),
+                                      ),
+                                      child: Slider(
+                                        value: activeSlider,
+                                        min: 0,
+                                        max: (total - 1).toDouble(),
+                                        activeColor: accent,
+                                        inactiveColor: Colors.white24,
+                                        onChangeStart: (v) => setState(() {
+                                          _draggingSlider = true;
+                                          _sliderValue = v;
+                                        }),
+                                        onChanged: (v) =>
+                                            setState(() => _sliderValue = v),
+                                        onChangeEnd: (v) {
+                                          setState(
+                                            () => _draggingSlider = false,
+                                          );
+                                          _jumpToPageInCurrentVolume(v.round());
+                                        },
+                                      ),
+                                    )
+                                  : Center(
+                                      child: Text(
+                                        total == 1 ? '共 1 页' : '加载中…',
+                                        style: const TextStyle(
+                                          color: Colors.white54,
+                                          fontSize: 12,
+                                        ),
+                                      ),
+                                    ),
+                            ),
+                            TextButton(
+                              onPressed: hasNextVol ? _goNextVolume : null,
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 8),
+                                foregroundColor: Colors.white,
+                                disabledForegroundColor: Colors.white24,
+                              ),
+                              child: const Text(
+                                '下一话',
+                                style: TextStyle(fontSize: 12.5),
+                              ),
+                            ),
+                          ],
+                        ),
+
+                        // Compact current page label
+                        if (total > 0)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 4),
+                            child: Text(
+                              '第 ${activeSlider.round() + 1} / $total 页',
+                              style: const TextStyle(
+                                color: Colors.white54,
+                                fontSize: 11.5,
+                                fontFeatures: [FontFeature.tabularFigures()],
+                              ),
+                            ),
+                          ),
+
+                        // 3 minimalist bottom actions: Detail / TOC / Settings
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceAround,
+                          children: [
+                            _ComicHudAction(
+                              icon: Icons.info_outline_rounded,
+                              label: '详情',
+                              onTap: _openDetailPage,
+                            ),
+                            _ComicHudAction(
+                              icon: Icons.format_list_bulleted_rounded,
+                              label: '目录',
+                              onTap: _openChapterDrawer,
+                            ),
+                            _ComicHudAction(
+                              icon: Icons.tune_rounded,
+                              label: '设置',
+                              active: _showSettings,
+                              accent: accent,
+                              onTap: () => setState(
+                                () => _showSettings = !_showSettings,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final mq = MediaQuery.of(context);
+    final frozenMq = (_frozenMediaPadding != null)
+        ? mq.copyWith(
+            padding: _frozenMediaPadding,
+            viewPadding: _frozenMediaViewPadding ?? _frozenMediaPadding,
+          )
+        : mq;
+
+    return MediaQuery(
+      data: frozenMq,
+      child: PopScope(
+        canPop: true,
+        onPopInvokedWithResult: (didPop, _) {
+          if (didPop) {
+            _beginExitImmersive();
+          }
+        },
+        child: ListenableBuilder(
+          listenable: Listenable.merge([widget.appState, widget.music]),
+          builder: (context, _) {
+            WindowChrome.sync(
+              isDark: true,
+              bg: _kComicCanvasBg,
+              text: Colors.white,
+              border: const Color(0xFF1E2028),
+            );
+
+            final size = frozenMq.size;
+            final safePad = frozenMq.padding;
+            final mode = _mode;
+            final isDouble = _isEffectiveDouble(size);
+            final coverOff = _coverOffset;
+
+            // React smoothly to tablet rotation or cover-offset changes
+            if (!_initialLoading &&
+                mode != 'webtoon' &&
+                (_lastEffectiveDouble != isDouble ||
+                    _lastCoverOffset != coverOff)) {
+              _lastEffectiveDouble = isDouble;
+              _lastCoverOffset = coverOff;
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (!mounted) return;
+                _rebuildSpreads(isDouble: isDouble);
+                _resetPageController(
+                  initialSpread: _spreadIndexForPage(_currentPage),
+                );
+                setState(() {});
+              });
+            }
+
+            final showTopBar = widget.appState.global.comicShowStatusBar;
+
+            return KeyboardListener(
+              focusNode: _focus,
+              autofocus: true,
+              onKeyEvent: _handleKey,
+              child: Scaffold(
+                backgroundColor: _kComicCanvasBg,
+                body: ScrollConfiguration(
+                  behavior: ScrollConfiguration.of(context).copyWith(
+                    scrollbars: false,
+                  ),
+                  child: Stack(
+                    children: [
+                      // Reading canvas + opaque top status bar
+                      Column(
+                        children: [
+                          if (showTopBar) ...[
+                            if (safePad.top > 0)
+                              Container(
+                                height: safePad.top,
+                                color: _kComicCanvasBg,
+                              ),
+                            _buildTopStatusBar(),
+                          ],
+                          Expanded(
+                            child: ClipRect(
+                              child: LayoutBuilder(
+                                builder: (context, constraints) {
+                                  final contentSize = constraints.biggest;
+                                  if (_initialLoading) {
+                                    return const Center(
+                                      child: CircularProgressIndicator(
+                                        color: Colors.white60,
+                                        strokeWidth: 2,
+                                      ),
+                                    );
+                                  }
+                                  if (_error != null) {
+                                    return Center(
+                                      child: Padding(
+                                        padding: const EdgeInsets.all(24),
+                                        child: Text(
+                                          '读取漫画失败：$_error',
+                                          style: const TextStyle(
+                                            color: Colors.white70,
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  }
+                                  return mode == 'webtoon'
+                                      ? _buildWebtoonView(contentSize)
+                                      : _buildPagedView(
+                                          contentSize,
+                                          isDouble: isDouble,
+                                        );
+                                },
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+
+                      // Remote progress sync jump pill
+                      if (_remoteAhead != null && !_showHud)
+                        Positioned(
+                          left: 16,
+                          right: 16,
+                          bottom: safePad.bottom + 20,
+                          child: Center(
+                            child: Material(
+                              color: const Color(0xEE181B24),
+                              borderRadius: BorderRadius.circular(22),
+                              child: Container(
+                                padding: const EdgeInsets.fromLTRB(
+                                  14,
+                                  8,
+                                  8,
+                                  8,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(22),
+                                  border: Border.all(
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .primary
+                                        .withValues(alpha: 0.45),
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.sync_rounded,
+                                      size: 16,
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .primary,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Flexible(
+                                      child: Text(
+                                        () {
+                                          final r = _remoteAhead!;
+                                          final vIdx = _series.volumes
+                                              .indexWhere(
+                                            (v) => v.id == r.volumeId,
+                                          );
+                                          final vTitle = vIdx >= 0
+                                              ? _series.volumes[vIdx].title
+                                              : '';
+                                          return vTitle.isNotEmpty
+                                              ? '其他设备读至 $vTitle 第 ${r.pageIndex + 1} 页'
+                                              : '其他设备已读至第 ${r.pageIndex + 1} 页';
+                                        }(),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 12.5,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    TextButton(
+                                      onPressed: () {
+                                        final r = _remoteAhead!;
+                                        final vIdx = _series.volumes
+                                            .indexWhere(
+                                          (v) => v.id == r.volumeId,
+                                        );
+                                        setState(() {
+                                          _remoteAhead = null;
+                                          _lastLocalSavedMs = r.updatedAtMs;
+                                        });
+                                        if (vIdx >= 0) {
+                                          _jumpToVolumeAndPage(
+                                            vIdx,
+                                            pageIdx: r.pageIndex,
+                                            save: false,
+                                          );
+                                        }
+                                      },
+                                      style: TextButton.styleFrom(
+                                        visualDensity: VisualDensity.compact,
+                                      ),
+                                      child: const Text('跳转'),
+                                    ),
+                                    IconButton(
+                                      tooltip: '保留当前进度',
+                                      visualDensity: VisualDensity.compact,
+                                      icon: const Icon(
+                                        Icons.close_rounded,
+                                        size: 16,
+                                        color: Colors.white60,
+                                      ),
+                                      onPressed: () => setState(() {
+                                        _dismissedRemoteMs =
+                                            _remoteAhead?.updatedAtMs ?? 0;
+                                        _remoteAhead = null;
+                                      }),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+
+                      // Top & bottom unified floating HUD
+                      _buildTopHudBar(safePad),
+                      _buildBottomHudCard(safePad, size.width),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+class _ComicHudChip extends StatelessWidget {
+  final String label;
+  final bool active;
+  final Color accent;
+  final VoidCallback onTap;
+
+  const _ComicHudChip({
+    required this.label,
+    required this.active,
+    required this.accent,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: active
+              ? accent.withValues(alpha: 0.22)
+              : Colors.white.withValues(alpha: 0.06),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: active ? accent.withValues(alpha: 0.72) : _kComicHudBorder,
+          ),
+        ),
+        child: Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+            color: active ? Colors.white : Colors.white70,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ComicHudAction extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final bool active;
+  final Color? accent;
+  final VoidCallback onTap;
+
+  const _ComicHudAction({
+    required this.icon,
+    required this.label,
+    this.active = false,
+    this.accent,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = active ? (accent ?? Colors.white) : Colors.white70;
+    return InkWell(
+      borderRadius: BorderRadius.circular(12),
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 20, color: c),
+            const SizedBox(height: 3),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                color: c,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

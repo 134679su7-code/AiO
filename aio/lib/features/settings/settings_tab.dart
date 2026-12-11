@@ -390,7 +390,7 @@ class _SettingsTabState extends State<SettingsTab> {
                           runSpacing: 6,
                           children: [
                             FilterChip(
-                              label: const Text('小说'),
+                              label: const Text('图书'),
                               selected: d.syncNovels,
                               visualDensity: VisualDensity.compact,
                               onSelected: (v) async {
@@ -527,7 +527,7 @@ class _SettingsTabState extends State<SettingsTab> {
                             Text(
                               state.library == null
                                   ? 'Music · Novels · Comics'
-                                  : '${state.tracks.length} 音乐 · ${state.novels.length} 小说 · ${state.comics.length} 漫画',
+                                  : '${state.tracks.length} 音乐 · ${state.novels.length} 图书 · ${state.comics.length} 漫画',
                               style: TextStyle(
                                 fontSize: 12.5,
                                 color: scheme.onSurfaceVariant,
@@ -733,7 +733,7 @@ class _SettingsTabState extends State<SettingsTab> {
                         control: SegmentedButton<String>(
                           segments: const [
                             ButtonSegment(value: 'last', label: Text('上次')),
-                            ButtonSegment(value: 'novel', label: Text('小说')),
+                            ButtonSegment(value: 'novel', label: Text('图书')),
                             ButtonSegment(value: 'comic', label: Text('漫画')),
                             ButtonSegment(value: 'music', label: Text('音乐')),
                           ],

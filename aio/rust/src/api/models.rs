@@ -96,12 +96,18 @@ pub struct NovelSearchMatch {
 pub struct ComicSeries {
     pub id: String,
     pub title: String,
+    pub author: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub manga_rtl_hint: bool,
+    pub webtoon_hint: bool,
     pub folder: String,
     pub rel_path: String,
     pub cover_volume_path: String,
     pub cover_volume_kind: String,
     pub volumes: Vec<ComicVolume>,
     pub total_pages_hint: u32,
+    pub modified_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +120,7 @@ pub struct ComicVolume {
     pub page_count: u32,
     pub size_bytes: u64,
     pub modified_ms: i64,
+    pub number_sort: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

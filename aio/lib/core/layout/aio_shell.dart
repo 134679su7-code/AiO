@@ -330,7 +330,7 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
                               NavigationRailDestination(
                                 icon: Icon(Icons.menu_book_outlined),
                                 selectedIcon: Icon(Icons.menu_book_rounded),
-                                label: Text('小说'),
+                                label: Text('图书'),
                               ),
                               NavigationRailDestination(
                                 icon: Icon(Icons.auto_stories_outlined),
@@ -396,7 +396,7 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
                 NavigationDestination(
                   icon: Icon(Icons.menu_book_outlined),
                   selectedIcon: Icon(Icons.menu_book_rounded),
-                  label: '小说',
+                  label: '图书',
                 ),
                 NavigationDestination(
                   icon: Icon(Icons.auto_stories_outlined),

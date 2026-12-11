@@ -30,34 +30,52 @@ class ComicPageInfo {
 class ComicSeries {
   final String id;
   final String title;
+  final String author;
+  final String description;
+  final List<String> tags;
+  final bool mangaRtlHint;
+  final bool webtoonHint;
   final String folder;
   final String relPath;
   final String coverVolumePath;
   final String coverVolumeKind;
   final List<ComicVolume> volumes;
   final int totalPagesHint;
+  final PlatformInt64 modifiedMs;
 
   const ComicSeries({
     required this.id,
     required this.title,
+    required this.author,
+    required this.description,
+    required this.tags,
+    required this.mangaRtlHint,
+    required this.webtoonHint,
     required this.folder,
     required this.relPath,
     required this.coverVolumePath,
     required this.coverVolumeKind,
     required this.volumes,
     required this.totalPagesHint,
+    required this.modifiedMs,
   });
 
   @override
   int get hashCode =>
       id.hashCode ^
       title.hashCode ^
+      author.hashCode ^
+      description.hashCode ^
+      tags.hashCode ^
+      mangaRtlHint.hashCode ^
+      webtoonHint.hashCode ^
       folder.hashCode ^
       relPath.hashCode ^
       coverVolumePath.hashCode ^
       coverVolumeKind.hashCode ^
       volumes.hashCode ^
-      totalPagesHint.hashCode;
+      totalPagesHint.hashCode ^
+      modifiedMs.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -66,12 +84,18 @@ class ComicSeries {
           runtimeType == other.runtimeType &&
           id == other.id &&
           title == other.title &&
+          author == other.author &&
+          description == other.description &&
+          tags == other.tags &&
+          mangaRtlHint == other.mangaRtlHint &&
+          webtoonHint == other.webtoonHint &&
           folder == other.folder &&
           relPath == other.relPath &&
           coverVolumePath == other.coverVolumePath &&
           coverVolumeKind == other.coverVolumeKind &&
           volumes == other.volumes &&
-          totalPagesHint == other.totalPagesHint;
+          totalPagesHint == other.totalPagesHint &&
+          modifiedMs == other.modifiedMs;
 }
 
 class ComicVolume {
@@ -83,6 +107,7 @@ class ComicVolume {
   final int pageCount;
   final BigInt sizeBytes;
   final PlatformInt64 modifiedMs;
+  final double? numberSort;
 
   const ComicVolume({
     required this.id,
@@ -93,6 +118,7 @@ class ComicVolume {
     required this.pageCount,
     required this.sizeBytes,
     required this.modifiedMs,
+    this.numberSort,
   });
 
   @override
@@ -104,7 +130,8 @@ class ComicVolume {
       kind.hashCode ^
       pageCount.hashCode ^
       sizeBytes.hashCode ^
-      modifiedMs.hashCode;
+      modifiedMs.hashCode ^
+      numberSort.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -118,7 +145,8 @@ class ComicVolume {
           kind == other.kind &&
           pageCount == other.pageCount &&
           sizeBytes == other.sizeBytes &&
-          modifiedMs == other.modifiedMs;
+          modifiedMs == other.modifiedMs &&
+          numberSort == other.numberSort;
 }
 
 class DropImportSummary {

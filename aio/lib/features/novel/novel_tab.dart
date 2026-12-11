@@ -195,7 +195,7 @@ class _NovelTabState extends State<NovelTab> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('删除小说？'),
+        title: const Text('删除图书？'),
         content: Text(
           widget.appState.global.useLocalTrash
               ? '将把「${novel.title}」移入本地 .trash 回收缓冲。'
@@ -358,7 +358,7 @@ class _NovelTabState extends State<NovelTab> {
     if (filtered.isEmpty) {
       return Center(
         child: Text(
-          '没有匹配的小说',
+          '没有匹配的图书',
           style: TextStyle(color: scheme.onSurfaceVariant),
         ),
       );
@@ -606,7 +606,7 @@ class _NovelTabState extends State<NovelTab> {
               color: Theme.of(context).colorScheme.primary,
             ),
             title: Text(f, style: const TextStyle(fontWeight: FontWeight.w500)),
-            subtitle: Text('${byFolder[f]!.length} 本小说'),
+            subtitle: Text('${byFolder[f]!.length} 本图书'),
             trailing: const Icon(Icons.chevron_right_rounded),
             onTap: () => setState(() => _selectedFolder = f),
           ),
@@ -650,7 +650,7 @@ class _NovelTabState extends State<NovelTab> {
                   child: Row(
                     children: [
                       Text(
-                        '小说',
+                        '图书',
                         style: Theme.of(context)
                             .textTheme
                             .headlineSmall
@@ -666,14 +666,14 @@ class _NovelTabState extends State<NovelTab> {
                 PendingOfflineBanner(
                   sync: widget.sync,
                   category: 'novel',
-                  categoryLabel: '小说',
+                  categoryLabel: '图书',
                 ),
               ],
               Expanded(
                 child: EmptyShelfHint(
                   appState: widget.appState,
                   icon: Icons.menu_book_rounded,
-                  categoryLabel: '小说',
+                  categoryLabel: '图书',
                   subdirName: 'Novels',
                   formatsHint: 'EPUB / PDF / TXT',
                 ),
@@ -689,7 +689,7 @@ class _NovelTabState extends State<NovelTab> {
               child: Row(
                 children: [
                   Text(
-                    '小说',
+                    '图书',
                     style: Theme.of(context).textTheme.headlineSmall?.copyWith(
                           fontWeight: FontWeight.w600,
                         ),
@@ -801,7 +801,7 @@ class _NovelTabState extends State<NovelTab> {
             PendingOfflineBanner(
               sync: widget.sync,
               category: 'novel',
-              categoryLabel: '小说',
+              categoryLabel: '图书',
             ),
             Expanded(
               child: switch (_view) {

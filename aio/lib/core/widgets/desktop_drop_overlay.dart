@@ -144,7 +144,7 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
       if (mounted) {
         AioToast.show(
           context,
-          '未识别到可导入的音乐、小说或漫画文件',
+          '未识别到可导入的音乐、图书或漫画文件',
           tone: AioToastTone.warning,
         );
       }
@@ -183,7 +183,7 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
       if (mounted) {
         final parts = <String>[];
         if (summary.importedMusic > 0) parts.add('${summary.importedMusic} 项音乐');
-        if (summary.importedNovels > 0) parts.add('${summary.importedNovels} 项小说');
+        if (summary.importedNovels > 0) parts.add('${summary.importedNovels} 项图书');
         if (summary.importedComics > 0) parts.add('${summary.importedComics} 项漫画');
         final verb = moveFiles ? '移动' : '复制';
         final msg = parts.isEmpty
@@ -212,7 +212,7 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
   Future<_DropChoice?> _showDropChoiceDialog(DropInspectResult preview) async {
     bool remember = true;
     final parts = <String>[];
-    if (preview.novelCount > 0) parts.add('${preview.novelCount} 项小说 → Novels/');
+    if (preview.novelCount > 0) parts.add('${preview.novelCount} 项图书 → Novels/');
     if (preview.comicCount > 0) parts.add('${preview.comicCount} 项漫画 → Comics/');
     if (preview.musicCount > 0) parts.add('${preview.musicCount} 项音乐 → Music/');
 
@@ -369,7 +369,7 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
                           Text(
                             _importing
                                 ? '原文件结构保持开放透明'
-                                : '自动识别音乐 / 小说 / 漫画并按目录归位',
+                                : '自动识别音乐 / 图书 / 漫画并按目录归位',
                             style: TextStyle(
                               fontSize: 13.5,
                               color: scheme.onSurfaceVariant,

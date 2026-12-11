@@ -144,7 +144,7 @@ class LibraryFileImporter {
       await appState.scanLibrary();
       if (context.mounted) {
         final parts = <String>[];
-        if (summary.importedNovels > 0) parts.add('${summary.importedNovels} 小说');
+        if (summary.importedNovels > 0) parts.add('${summary.importedNovels} 图书');
         if (summary.importedComics > 0) parts.add('${summary.importedComics} 漫画');
         if (summary.importedMusic > 0) parts.add('${summary.importedMusic} 音乐');
         final msg = parts.isEmpty

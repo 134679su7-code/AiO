@@ -1558,21 +1558,33 @@ impl SseDecode for crate::api::models::ComicSeries {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_id = <String>::sse_decode(deserializer);
         let mut var_title = <String>::sse_decode(deserializer);
+        let mut var_author = <String>::sse_decode(deserializer);
+        let mut var_description = <String>::sse_decode(deserializer);
+        let mut var_tags = <Vec<String>>::sse_decode(deserializer);
+        let mut var_mangaRtlHint = <bool>::sse_decode(deserializer);
+        let mut var_webtoonHint = <bool>::sse_decode(deserializer);
         let mut var_folder = <String>::sse_decode(deserializer);
         let mut var_relPath = <String>::sse_decode(deserializer);
         let mut var_coverVolumePath = <String>::sse_decode(deserializer);
         let mut var_coverVolumeKind = <String>::sse_decode(deserializer);
         let mut var_volumes = <Vec<crate::api::models::ComicVolume>>::sse_decode(deserializer);
         let mut var_totalPagesHint = <u32>::sse_decode(deserializer);
+        let mut var_modifiedMs = <i64>::sse_decode(deserializer);
         return crate::api::models::ComicSeries {
             id: var_id,
             title: var_title,
+            author: var_author,
+            description: var_description,
+            tags: var_tags,
+            manga_rtl_hint: var_mangaRtlHint,
+            webtoon_hint: var_webtoonHint,
             folder: var_folder,
             rel_path: var_relPath,
             cover_volume_path: var_coverVolumePath,
             cover_volume_kind: var_coverVolumeKind,
             volumes: var_volumes,
             total_pages_hint: var_totalPagesHint,
+            modified_ms: var_modifiedMs,
         };
     }
 }
@@ -1588,6 +1600,7 @@ impl SseDecode for crate::api::models::ComicVolume {
         let mut var_pageCount = <u32>::sse_decode(deserializer);
         let mut var_sizeBytes = <u64>::sse_decode(deserializer);
         let mut var_modifiedMs = <i64>::sse_decode(deserializer);
+        let mut var_numberSort = <Option<f64>>::sse_decode(deserializer);
         return crate::api::models::ComicVolume {
             id: var_id,
             title: var_title,
@@ -1597,6 +1610,7 @@ impl SseDecode for crate::api::models::ComicVolume {
             page_count: var_pageCount,
             size_bytes: var_sizeBytes,
             modified_ms: var_modifiedMs,
+            number_sort: var_numberSort,
         };
     }
 }
@@ -1650,6 +1664,13 @@ impl SseDecode for crate::api::models::DropPreviewItem {
             category: var_category,
             is_dir: var_isDir,
         };
+    }
+}
+
+impl SseDecode for f64 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        deserializer.cursor.read_f64::<NativeEndian>().unwrap()
     }
 }
 
@@ -2058,6 +2079,17 @@ impl SseDecode for Option<String> {
     }
 }
 
+impl SseDecode for Option<f64> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<f64>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<u32> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2441,12 +2473,18 @@ impl flutter_rust_bridge::IntoDart for crate::api::models::ComicSeries {
         [
             self.id.into_into_dart().into_dart(),
             self.title.into_into_dart().into_dart(),
+            self.author.into_into_dart().into_dart(),
+            self.description.into_into_dart().into_dart(),
+            self.tags.into_into_dart().into_dart(),
+            self.manga_rtl_hint.into_into_dart().into_dart(),
+            self.webtoon_hint.into_into_dart().into_dart(),
             self.folder.into_into_dart().into_dart(),
             self.rel_path.into_into_dart().into_dart(),
             self.cover_volume_path.into_into_dart().into_dart(),
             self.cover_volume_kind.into_into_dart().into_dart(),
             self.volumes.into_into_dart().into_dart(),
             self.total_pages_hint.into_into_dart().into_dart(),
+            self.modified_ms.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2474,6 +2512,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::models::ComicVolume {
             self.page_count.into_into_dart().into_dart(),
             self.size_bytes.into_into_dart().into_dart(),
             self.modified_ms.into_into_dart().into_dart(),
+            self.number_sort.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -3045,12 +3084,18 @@ impl SseEncode for crate::api::models::ComicSeries {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <String>::sse_encode(self.id, serializer);
         <String>::sse_encode(self.title, serializer);
+        <String>::sse_encode(self.author, serializer);
+        <String>::sse_encode(self.description, serializer);
+        <Vec<String>>::sse_encode(self.tags, serializer);
+        <bool>::sse_encode(self.manga_rtl_hint, serializer);
+        <bool>::sse_encode(self.webtoon_hint, serializer);
         <String>::sse_encode(self.folder, serializer);
         <String>::sse_encode(self.rel_path, serializer);
         <String>::sse_encode(self.cover_volume_path, serializer);
         <String>::sse_encode(self.cover_volume_kind, serializer);
         <Vec<crate::api::models::ComicVolume>>::sse_encode(self.volumes, serializer);
         <u32>::sse_encode(self.total_pages_hint, serializer);
+        <i64>::sse_encode(self.modified_ms, serializer);
     }
 }
 
@@ -3065,6 +3110,7 @@ impl SseEncode for crate::api::models::ComicVolume {
         <u32>::sse_encode(self.page_count, serializer);
         <u64>::sse_encode(self.size_bytes, serializer);
         <i64>::sse_encode(self.modified_ms, serializer);
+        <Option<f64>>::sse_encode(self.number_sort, serializer);
     }
 }
 
@@ -3097,6 +3143,13 @@ impl SseEncode for crate::api::models::DropPreviewItem {
         <String>::sse_encode(self.display_name, serializer);
         <String>::sse_encode(self.category, serializer);
         <bool>::sse_encode(self.is_dir, serializer);
+    }
+}
+
+impl SseEncode for f64 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        serializer.cursor.write_f64::<NativeEndian>(self).unwrap();
     }
 }
 
@@ -3380,6 +3433,16 @@ impl SseEncode for Option<String> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <String>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<f64> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <f64>::sse_encode(value, serializer);
         }
     }
 }

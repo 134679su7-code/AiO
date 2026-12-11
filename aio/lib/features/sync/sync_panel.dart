@@ -41,7 +41,7 @@ class SyncPanel extends StatelessWidget {
 
   String _formatCategories(List<String> cats) {
     final names = <String>[];
-    if (cats.contains('novel')) names.add('小说');
+    if (cats.contains('novel')) names.add('图书');
     if (cats.contains('comic')) names.add('漫画');
     if (cats.contains('music')) names.add('音乐');
     return names.isEmpty ? '未订阅' : names.join(' · ');
