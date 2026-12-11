@@ -3,6 +3,8 @@
 #include <dwmapi.h>
 #include <flutter_windows.h>
 
+#include <cstdio>
+
 #include "resource.h"
 
 namespace {
@@ -166,8 +168,17 @@ bool Win32Window::Create(const std::wstring& title,
   int win_h = Scale(size.height, scale_factor);
   int win_x = Scale(origin.x, scale_factor);
   int win_y = Scale(origin.y, scale_factor);
+  start_maximized_ = false;
 
-  if (origin.x == 0 && origin.y == 0) {
+  int saved_x = 0, saved_y = 0, saved_w = 0, saved_h = 0;
+  bool saved_max = false;
+  if (LoadSavedWindowBounds(saved_x, saved_y, saved_w, saved_h, saved_max)) {
+    win_x = saved_x;
+    win_y = saved_y;
+    win_w = saved_w;
+    win_h = saved_h;
+    start_maximized_ = saved_max;
+  } else if (origin.x == 0 && origin.y == 0) {
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     if (GetMonitorInfo(monitor, &mi)) {
@@ -202,7 +213,8 @@ bool Win32Window::Create(const std::wstring& title,
 }
 
 bool Win32Window::Show() {
-  return ShowWindow(window_handle_, SW_SHOWNORMAL);
+  return ShowWindow(window_handle_,
+                    start_maximized_ ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
 }
 
 // static
@@ -238,8 +250,14 @@ Win32Window::MessageHandler(HWND hwnd,
     return 0;
   }
 
+  if (single_instance_wake_msg_ != 0 && message == single_instance_wake_msg_) {
+    RestoreFromTray();
+    return 0;
+  }
+
   switch (message) {
     case WM_CLOSE:
+      SaveWindowBounds();
       if (minimize_to_tray_on_close_ && !force_quit_) {
         EnsureTrayIcon();
         ::ShowWindow(hwnd, SW_HIDE);
@@ -249,6 +267,7 @@ Win32Window::MessageHandler(HWND hwnd,
 
     case WM_ENDSESSION:
       if (wparam) {
+        SaveWindowBounds();
         RemoveTrayIcon();
       }
       return 0;
@@ -264,6 +283,7 @@ Win32Window::MessageHandler(HWND hwnd,
     }
 
     case WM_DESTROY:
+      SaveWindowBounds();
       RemoveTrayIcon();
       window_handle_ = nullptr;
       Destroy();
@@ -430,7 +450,71 @@ void Win32Window::RestoreFromTray() {
   }
 }
 
+void Win32Window::SetSingleInstanceWakeMessage(UINT msg) {
+  single_instance_wake_msg_ = msg;
+}
+
+std::wstring Win32Window::GetBoundsFilePath() const {
+  wchar_t exe_path[MAX_PATH]{};
+  DWORD len = ::GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+  if (len == 0 || len >= MAX_PATH) return {};
+  std::wstring dir(exe_path, len);
+  size_t sep = dir.find_last_of(L"\\/");
+  if (sep == std::wstring::npos) return {};
+  dir.resize(sep);
+  std::wstring cfg_dir = dir + L"\\config";
+  ::CreateDirectoryW(cfg_dir.c_str(), nullptr);
+  return cfg_dir + L"\\window_bounds.ini";
+}
+
+bool Win32Window::LoadSavedWindowBounds(int& x, int& y, int& w, int& h,
+                                        bool& maximized) const {
+  std::wstring path = GetBoundsFilePath();
+  if (path.empty()) return false;
+  FILE* fp = nullptr;
+  if (_wfopen_s(&fp, path.c_str(), L"r") != 0 || !fp) return false;
+  int max_flag = 0;
+  int matched = fscanf_s(fp, "%d %d %d %d %d", &x, &y, &w, &h, &max_flag);
+  fclose(fp);
+  if (matched < 5 || w < 520 || h < 460) return false;
+
+  RECT rc{x, y, x + w, y + h};
+  HMONITOR mon = ::MonitorFromRect(&rc, MONITOR_DEFAULTTONULL);
+  if (!mon) return false;
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (::GetMonitorInfoW(mon, &mi)) {
+    int work_w = mi.rcWork.right - mi.rcWork.left;
+    int work_h = mi.rcWork.bottom - mi.rcWork.top;
+    if (w > work_w) w = work_w;
+    if (h > work_h) h = work_h;
+    if (x < mi.rcWork.left - 80) x = mi.rcWork.left;
+    if (y < mi.rcWork.top) y = mi.rcWork.top;
+  }
+  maximized = (max_flag != 0);
+  return true;
+}
+
+void Win32Window::SaveWindowBounds() const {
+  if (!window_handle_) return;
+  WINDOWPLACEMENT wp{};
+  wp.length = sizeof(wp);
+  if (!::GetWindowPlacement(window_handle_, &wp)) return;
+  const RECT& r = wp.rcNormalPosition;
+  int w = r.right - r.left;
+  int h = r.bottom - r.top;
+  if (w < 520 || h < 460) return;
+  int max_flag = (wp.showCmd == SW_SHOWMAXIMIZED) ? 1 : 0;
+  std::wstring path = GetBoundsFilePath();
+  if (path.empty()) return;
+  FILE* fp = nullptr;
+  if (_wfopen_s(&fp, path.c_str(), L"w") != 0 || !fp) return;
+  fprintf(fp, "%ld %ld %d %d %d\n", r.left, r.top, w, h, max_flag);
+  fclose(fp);
+}
+
 void Win32Window::ExitApplication() {
+  SaveWindowBounds();
   force_quit_ = true;
   RemoveTrayIcon();
   if (window_handle_) {

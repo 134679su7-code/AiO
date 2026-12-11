@@ -555,6 +555,28 @@ class SyncPanel extends StatelessWidget {
                       ),
                     ],
                   ),
+                  if (sync.revokedNotice != null &&
+                      sync.revokedNotice!.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFF9F0A).withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        sync.revokedNotice!,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: Color(0xFFD97706),
+                        ),
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 14),
                   Wrap(
                     spacing: 10,

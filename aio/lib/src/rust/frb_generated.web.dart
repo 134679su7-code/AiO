@@ -107,6 +107,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<SyncTransferItem> dco_decode_list_sync_transfer_item(dynamic raw);
 
   @protected
+  List<TrashItemInfo> dco_decode_list_trash_item_info(dynamic raw);
+
+  @protected
   LrcLine dco_decode_lrc_line(dynamic raw);
 
   @protected
@@ -156,6 +159,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SyncTransferItem dco_decode_sync_transfer_item(dynamic raw);
+
+  @protected
+  TrashItemInfo dco_decode_trash_item_info(dynamic raw);
 
   @protected
   int dco_decode_u_32(dynamic raw);
@@ -273,6 +279,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<TrashItemInfo> sse_decode_list_trash_item_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   LrcLine sse_decode_lrc_line(SseDeserializer deserializer);
 
   @protected
@@ -328,6 +339,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SyncTransferItem sse_decode_sync_transfer_item(SseDeserializer deserializer);
+
+  @protected
+  TrashItemInfo sse_decode_trash_item_info(SseDeserializer deserializer);
 
   @protected
   int sse_decode_u_32(SseDeserializer deserializer);
@@ -480,6 +494,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_trash_item_info(
+    List<TrashItemInfo> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_lrc_line(LrcLine self, SseSerializer serializer);
 
   @protected
@@ -562,6 +582,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     SyncTransferItem self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_trash_item_info(TrashItemInfo self, SseSerializer serializer);
 
   @protected
   void sse_encode_u_32(int self, SseSerializer serializer);

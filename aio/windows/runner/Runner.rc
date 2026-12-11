@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "com.aio.media" "\0"
-            VALUE "FileDescription", "aio" "\0"
+            VALUE "CompanyName", "AiO" "\0"
+            VALUE "FileDescription", "AiO" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "aio" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 com.aio.media. All rights reserved." "\0"
-            VALUE "OriginalFilename", "aio.exe" "\0"
-            VALUE "ProductName", "aio" "\0"
+            VALUE "InternalName", "AiO" "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 AiO. All rights reserved." "\0"
+            VALUE "OriginalFilename", "AiO.exe" "\0"
+            VALUE "ProductName", "AiO" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

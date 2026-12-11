@@ -8,6 +8,8 @@ import 'models.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
+// These functions are ignored because they are not marked as `pub`: `dir_or_file_size`, `infer_fallback_rel_path`
+
 /// Ensures standard Music/, Novels/, Comics/ folders and `.sync-root` sentinel exist.
 Future<bool> initLibraryRoot({required String rootPath}) =>
     RustLib.instance.api.crateApiMediaInitLibraryRoot(rootPath: rootPath);
@@ -116,6 +118,28 @@ Future<bool> deleteLibraryFile({
   absPath: absPath,
   useTrash: useTrash,
 );
+
+Future<List<TrashItemInfo>> listTrashItems({required String rootPath}) =>
+    RustLib.instance.api.crateApiMediaListTrashItems(rootPath: rootPath);
+
+Future<bool> restoreTrashItem({
+  required String rootPath,
+  required String trashName,
+}) => RustLib.instance.api.crateApiMediaRestoreTrashItem(
+  rootPath: rootPath,
+  trashName: trashName,
+);
+
+Future<bool> deleteTrashItem({
+  required String rootPath,
+  required String trashName,
+}) => RustLib.instance.api.crateApiMediaDeleteTrashItem(
+  rootPath: rootPath,
+  trashName: trashName,
+);
+
+Future<int> emptyTrash({required String rootPath}) =>
+    RustLib.instance.api.crateApiMediaEmptyTrash(rootPath: rootPath);
 
 Future<String> createDemoLibrary({required String rootPath}) =>
     RustLib.instance.api.crateApiMediaCreateDemoLibrary(rootPath: rootPath);

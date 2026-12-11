@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 class ComicPageInfo {
   final int index;
@@ -504,4 +504,43 @@ class NovelTocResult {
           title == other.title &&
           author == other.author &&
           chapters == other.chapters;
+}
+
+class TrashItemInfo {
+  final String trashName;
+  final String displayName;
+  final String originalRelPath;
+  final BigInt sizeBytes;
+  final PlatformInt64 deletedAtMs;
+  final bool isDir;
+
+  const TrashItemInfo({
+    required this.trashName,
+    required this.displayName,
+    required this.originalRelPath,
+    required this.sizeBytes,
+    required this.deletedAtMs,
+    required this.isDir,
+  });
+
+  @override
+  int get hashCode =>
+      trashName.hashCode ^
+      displayName.hashCode ^
+      originalRelPath.hashCode ^
+      sizeBytes.hashCode ^
+      deletedAtMs.hashCode ^
+      isDir.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TrashItemInfo &&
+          runtimeType == other.runtimeType &&
+          trashName == other.trashName &&
+          displayName == other.displayName &&
+          originalRelPath == other.originalRelPath &&
+          sizeBytes == other.sizeBytes &&
+          deletedAtMs == other.deletedAtMs &&
+          isDir == other.isDir;
 }

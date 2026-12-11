@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
@@ -72,6 +73,7 @@ struct RegisterDeviceReq {
     node_id: String,
     iroh_addr_json: String,
     subscribed_categories: Vec<String>,
+    force_rejoin: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -91,6 +93,7 @@ struct PushManifestReq {
     device_id: String,
     present_item_ids: Vec<String>,
     mutations: Vec<IncomingManifestItemReq>,
+    acked_deleted_item_ids: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -199,6 +202,7 @@ struct ActiveSession {
     trigger_notify: Arc<Notify>,
     manifest_lock: Arc<Mutex<LocalManifestFile>>,
     endpoint: Endpoint,
+    allow_rejoin_once: AtomicBool,
 }
 
 static ACTIVE_SESSION: OnceLock<Mutex<Option<Arc<ActiveSession>>>> = OnceLock::new();
@@ -331,6 +335,13 @@ pub fn trigger_sync_now() -> bool {
     false
 }
 
+pub fn clear_completed_transfers() -> bool {
+    update_status(|s| {
+        s.transfer_tasks.retain(|t| t.state != "completed");
+    });
+    true
+}
+
 pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
     // Cleanly stop any existing sync session before starting a new one
     let _ = stop_sync();
@@ -394,6 +405,7 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
             trigger_notify: trigger_notify.clone(),
             manifest_lock,
             endpoint: endpoint.clone(),
+            allow_rejoin_once: AtomicBool::new(config_for_rt.force_rejoin),
         });
 
         {
@@ -573,10 +585,44 @@ pub fn remove_device(device_id: String) -> Result<bool> {
 // Background Loops (WebSocket Presence + Periodic/Triggered Sync Engine)
 // ─────────────────────────────────────────────────────────────────────────────
 
-async fn register_self_on_server(session: &ActiveSession) -> Result<SnapshotResponseWire> {
-    let enc_name = crypto::encrypt_str(&session.config.family_key, &session.config.device_name)?;
-    let raw_addr_json = serde_json::to_string(&session.endpoint.addr())?;
-    let enc_addr_json = crypto::encrypt_str(&session.config.family_key, &raw_addr_json)?;
+fn revoke_self_session(session: &Arc<ActiveSession>) {
+    let _ = session.shutdown_tx.send(true);
+    session.trigger_notify.notify_waiters();
+    if let Ok(mut slot) = session_slot().lock() {
+        if let Some(cur) = slot.as_ref() {
+            if Arc::ptr_eq(cur, session) {
+                slot.take();
+            }
+        }
+    }
+    let ep = session.endpoint.clone();
+    tokio::spawn(async move {
+        ep.close().await;
+    });
+    update_status(|s| {
+        s.running = false;
+        s.ws_connected = false;
+        s.phase = "revoked".to_string();
+        s.active_transfer = None;
+        s.last_error = Some("本机已被其他设备注销".to_string());
+    });
+}
+
+enum RegisterError {
+    Revoked,
+    Other(anyhow::Error),
+}
+
+async fn register_self_on_server(
+    session: &ActiveSession,
+) -> std::result::Result<SnapshotResponseWire, RegisterError> {
+    let enc_name = crypto::encrypt_str(&session.config.family_key, &session.config.device_name)
+        .map_err(RegisterError::Other)?;
+    let raw_addr_json =
+        serde_json::to_string(&session.endpoint.addr()).map_err(|e| RegisterError::Other(e.into()))?;
+    let enc_addr_json = crypto::encrypt_str(&session.config.family_key, &raw_addr_json)
+        .map_err(RegisterError::Other)?;
+    let force_rejoin = session.allow_rejoin_once.swap(false, Ordering::AcqRel);
 
     let body = RegisterDeviceReq {
         device_id: session.config.device_id.clone(),
@@ -584,6 +630,7 @@ async fn register_self_on_server(session: &ActiveSession) -> Result<SnapshotResp
         node_id: session.endpoint.id().to_string(),
         iroh_addr_json: enc_addr_json,
         subscribed_categories: session.config.subscribed_categories.clone(),
+        force_rejoin,
     };
 
     let resp = session
@@ -592,12 +639,21 @@ async fn register_self_on_server(session: &ActiveSession) -> Result<SnapshotResp
         .header("Authorization", format!("Bearer {}", session.auth_token))
         .json(&body)
         .send()
-        .await?;
+        .await
+        .map_err(|e| RegisterError::Other(e.into()))?;
 
-    if !resp.status().is_success() {
-        return Err(anyhow!("注册设备失败: HTTP {}", resp.status().as_u16()));
+    if resp.status() == reqwest::StatusCode::GONE {
+        return Err(RegisterError::Revoked);
     }
-    Ok(resp.json().await?)
+    if !resp.status().is_success() {
+        return Err(RegisterError::Other(anyhow!(
+            "注册设备失败: HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    resp.json()
+        .await
+        .map_err(|e| RegisterError::Other(e.into()))
 }
 
 fn build_ws_url(server_url: &str, token: &str, device_id: &str) -> String {
@@ -625,18 +681,25 @@ async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Recei
         }
 
         // Always register before opening WS so server immediately flips `online = true`
-        if let Err(e) = register_self_on_server(&session).await {
-            update_status(|s| {
-                s.ws_connected = false;
-                s.phase = "error".to_string();
-                s.last_error = Some(format!("连接服务器失败: {}", e));
-            });
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
-                _ = shutdown_rx.changed() => { break; }
+        match register_self_on_server(&session).await {
+            Ok(_) => {}
+            Err(RegisterError::Revoked) => {
+                revoke_self_session(&session);
+                return;
             }
-            backoff_secs = (backoff_secs * 2).min(30);
-            continue;
+            Err(RegisterError::Other(e)) => {
+                update_status(|s| {
+                    s.ws_connected = false;
+                    s.phase = "error".to_string();
+                    s.last_error = Some(format!("连接服务器失败: {}", e));
+                });
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    _ = shutdown_rx.changed() => { break; }
+                }
+                backoff_secs = (backoff_secs * 2).min(30);
+                continue;
+            }
         }
 
         let ws_url = build_ws_url(
@@ -678,6 +741,11 @@ async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Recei
                                 Some(Ok(WsMessage::Text(txt))) => {
                                     if let Ok(ev) = serde_json::from_str::<WsPushEventWire>(&txt) {
                                         let is_self_ev = ev.device_id.as_deref() == Some(&session.config.device_id);
+                                        if ev.event == "device_removed" && is_self_ev {
+                                            let _ = writer.close().await;
+                                            revoke_self_session(&session);
+                                            return;
+                                        }
                                         if !is_self_ev || ev.event == "device_online" || ev.event == "device_offline" {
                                             session.trigger_notify.notify_one();
                                         }
@@ -734,13 +802,23 @@ async fn run_sync_loop(
         // Refresh our iroh endpoint addr on coordinator if direct/relay addrs updated
         if let Ok(cur_addr) = serde_json::to_string(&session.endpoint.addr()) {
             if cur_addr != last_addr_json {
-                if register_self_on_server(&session).await.is_ok() {
-                    last_addr_json = cur_addr;
+                match register_self_on_server(&session).await {
+                    Ok(_) => {
+                        last_addr_json = cur_addr;
+                    }
+                    Err(RegisterError::Revoked) => {
+                        revoke_self_session(&session);
+                        break;
+                    }
+                    Err(RegisterError::Other(_)) => {}
                 }
             }
         }
 
         if let Err(e) = perform_sync_cycle(&session, &trusted_peers).await {
+            if *shutdown_rx.borrow() {
+                break;
+            }
             update_status(|s| {
                 s.phase = "error".to_string();
                 s.active_transfer = None;
@@ -755,7 +833,7 @@ async fn run_sync_loop(
 // ─────────────────────────────────────────────────────────────────────────────
 
 async fn perform_sync_cycle(
-    session: &ActiveSession,
+    session: &Arc<ActiveSession>,
     trusted_peers: &Arc<RwLock<HashSet<String>>>,
 ) -> Result<()> {
     let cfg = &session.config;
@@ -810,10 +888,23 @@ async fn perform_sync_cycle(
         });
     }
 
+    let acked_deleted_item_ids: Vec<String> = session
+        .manifest_lock
+        .lock()
+        .map(|mf| {
+            mf.entries
+                .values()
+                .filter(|e| e.deleted)
+                .map(|e| e.item_id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+
     let push_req = PushManifestReq {
         device_id: cfg.device_id.clone(),
         present_item_ids: present_ids,
         mutations: wire_mutations,
+        acked_deleted_item_ids,
     };
 
     let resp = session
@@ -824,6 +915,10 @@ async fn perform_sync_cycle(
         .send()
         .await?;
 
+    if resp.status() == reqwest::StatusCode::GONE {
+        revoke_self_session(session);
+        return Ok(());
+    }
     if !resp.status().is_success() {
         return Err(anyhow!("同步目录清单失败: HTTP {}", resp.status().as_u16()));
     }
@@ -1311,6 +1406,11 @@ async fn perform_sync_cycle(
         s.pending_offline_items = pending_offline;
     });
 
+    if tombstone_mutated {
+        // Trigger one follow-up manifest push so the coordinator receives our deletion ACK and purges tombstones.
+        session.trigger_notify.notify_one();
+    }
+
     Ok(())
 }
 
@@ -1691,13 +1791,14 @@ fn apply_remote_delete(
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "item".to_string());
-            let dest = trash_dir.join(format!("{}_{}", util::now_ms(), name));
-            if fs::rename(&abs, &dest).is_err() {
-                if abs.is_dir() {
-                    let _ = fs::remove_dir_all(&abs);
-                } else {
-                    let _ = fs::remove_file(&abs);
-                }
+            let trash_name = format!("{}_{}", util::now_ms(), name);
+            let dest = trash_dir.join(&trash_name);
+            if fs::rename(&abs, &dest).is_ok() {
+                let _ = fs::write(trash_dir.join(format!("{}.aio_meta", trash_name)), &rel);
+            } else if abs.is_dir() {
+                let _ = fs::remove_dir_all(&abs);
+            } else {
+                let _ = fs::remove_file(&abs);
             }
         } else if abs.is_dir() {
             let _ = fs::remove_dir_all(&abs);
@@ -1826,6 +1927,7 @@ mod tests {
             use_local_trash: true,
             last_applied_state_revision: 0,
             max_auto_pull_bytes: 0,
+            force_rejoin: true,
         })
         .unwrap();
 

@@ -65,6 +65,9 @@ class Win32Window {
   // Exits the application cleanly, bypassing minimize-to-tray.
   void ExitApplication();
 
+  // Registers the custom broadcast message used by a second launch to restore this window.
+  void SetSingleInstanceWakeMessage(UINT msg);
+
   // Applies custom Windows 11 DWM title bar colors.
   void ApplyTitleBarColors(bool is_dark, COLORREF caption_bg,
                            COLORREF caption_text, COLORREF border_color);
@@ -109,13 +112,18 @@ class Win32Window {
 
   void EnsureTrayIcon();
   void ShowTrayContextMenu();
+  std::wstring GetBoundsFilePath() const;
+  bool LoadSavedWindowBounds(int& x, int& y, int& w, int& h, bool& maximized) const;
+  void SaveWindowBounds() const;
 
   bool quit_on_close_ = false;
   bool minimize_to_tray_on_close_ = true;
   bool force_quit_ = false;
   bool tray_icon_added_ = false;
+  bool start_maximized_ = false;
   HICON tray_hicon_ = nullptr;
   UINT taskbar_created_msg_ = 0;
+  UINT single_instance_wake_msg_ = 0;
 
   // window handle for top level window.
   HWND window_handle_ = nullptr;

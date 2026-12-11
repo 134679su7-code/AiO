@@ -12,7 +12,7 @@ import 'package:aio/src/rust/api/sync.dart' as rust_sync;
 
 class AioAppVersion {
   static const String fallbackVersionName = '1.0.0';
-  static const int fallbackVersionCode = 9;
+  static const int fallbackVersionCode = 10;
 }
 
 class AvailableUpdateInfo {
@@ -389,6 +389,12 @@ try {
     $binFiles = Get-ChildItem -LiteralPath $stage -File | Where-Object {
         $_.Extension -ieq '.exe' -or $_.Extension -ieq '.dll'
     }
+    # If migrating from legacy lowercase `aio.exe` to `AiO.exe`, delete old casing first (NTFS is case-insensitive)
+    if ($binFiles | Where-Object { $_.Name -ceq 'AiO.exe' }) {
+        Get-ChildItem -LiteralPath $AppDir -File | Where-Object { $_.Name -ceq 'aio.exe' } | ForEach-Object {
+            Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+        }
+    }
     foreach ($f in $binFiles) {
         $dest = Join-Path $AppDir $f.Name
         for ($try = 0; $try -lt 10; $try++) {
@@ -421,7 +427,10 @@ try {
         Write-Log "Updated data directory"
     }
 
-    $exe = Join-Path $AppDir "aio.exe"
+    $exe = Join-Path $AppDir "AiO.exe"
+    if (-not (Test-Path -LiteralPath $exe)) {
+        $exe = Join-Path $AppDir "aio.exe"
+    }
     Write-Log "Relaunching $exe"
     Start-Process -FilePath $exe -WorkingDirectory $AppDir
 } catch {

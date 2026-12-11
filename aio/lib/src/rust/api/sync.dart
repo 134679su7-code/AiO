@@ -63,6 +63,9 @@ Future<int> syncEmitDelete({required List<String> relPaths}) =>
 Future<bool> syncRemoveDevice({required String deviceId}) =>
     RustLib.instance.api.crateApiSyncSyncRemoveDevice(deviceId: deviceId);
 
+bool syncClearCompleted() =>
+    RustLib.instance.api.crateApiSyncSyncClearCompleted();
+
 class PairingBundle {
   final String serverUrl;
   final String relayUrl;
@@ -214,6 +217,9 @@ class SyncStartConfig {
   /// 0 = unlimited; > 0 skips auto-pulling items larger than this (e.g. mobile data)
   final BigInt maxAutoPullBytes;
 
+  /// Set true only on explicit manual connect / pairing so a previously revoked device can rejoin.
+  final bool forceRejoin;
+
   const SyncStartConfig({
     required this.deviceId,
     required this.deviceName,
@@ -228,6 +234,7 @@ class SyncStartConfig {
     required this.useLocalTrash,
     required this.lastAppliedStateRevision,
     required this.maxAutoPullBytes,
+    required this.forceRejoin,
   });
 
   @override
@@ -244,7 +251,8 @@ class SyncStartConfig {
       syncDeleteEnabled.hashCode ^
       useLocalTrash.hashCode ^
       lastAppliedStateRevision.hashCode ^
-      maxAutoPullBytes.hashCode;
+      maxAutoPullBytes.hashCode ^
+      forceRejoin.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -263,7 +271,8 @@ class SyncStartConfig {
           syncDeleteEnabled == other.syncDeleteEnabled &&
           useLocalTrash == other.useLocalTrash &&
           lastAppliedStateRevision == other.lastAppliedStateRevision &&
-          maxAutoPullBytes == other.maxAutoPullBytes;
+          maxAutoPullBytes == other.maxAutoPullBytes &&
+          forceRejoin == other.forceRejoin;
 }
 
 class SyncStatusSnapshot {

@@ -787,8 +787,21 @@ class _NovelReaderPageState extends State<NovelReaderPage> {
       builder: (context, _) {
         final g = widget.appState.global;
         final palette = NovelReaderPalette.byId(g.novelThemeId);
+        final isDarkCanvas = palette.id == 'ink';
+        if (Platform.isAndroid) {
+          SystemChrome.setSystemUIOverlayStyle(
+            SystemUiOverlayStyle(
+              statusBarColor: Colors.transparent,
+              statusBarIconBrightness:
+                  isDarkCanvas ? Brightness.light : Brightness.dark,
+              systemNavigationBarColor: palette.bg,
+              systemNavigationBarIconBrightness:
+                  isDarkCanvas ? Brightness.light : Brightness.dark,
+            ),
+          );
+        }
         WindowChrome.sync(
-          isDark: palette.id == 'ink',
+          isDark: isDarkCanvas,
           bg: palette.bg,
           text: palette.text,
           border: palette.surface,

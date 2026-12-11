@@ -55,6 +55,10 @@ pub struct CatalogItem {
     pub deleted_by: Option<String>,
     pub enc_meta: String, // XChaCha20-Poly1305 encrypted metadata JSON (rel_path, title, etc.)
     pub holders: Vec<String>,
+    /// Devices that have already applied this deletion tombstone (when `deleted == true`).
+    /// Once every registered device subscribing to `category` has ACKed, the tombstone is purged.
+    #[serde(default)]
+    pub delete_acked_by: Vec<String>,
     pub updated_at_ms: i64,
 }
 
@@ -78,6 +82,9 @@ pub struct RoomData {
     /// Monotonic state revision counter preserved even after `global_state` is purged.
     #[serde(default)]
     pub last_state_revision: u64,
+    /// Recently revoked device IDs blocked from silent zombie reconnect unless explicitly re-paired.
+    #[serde(default)]
+    pub revoked_device_ids: HashSet<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -312,11 +319,29 @@ fn purge_global_state_if_fully_delivered(room: &mut RoomData) -> bool {
     }
 }
 
+/// Deletes `deleted == true` tombstones once every device subscribed to that category has ACKed.
+fn purge_acked_tombstones(room: &mut RoomData) -> bool {
+    let before = room.items.len();
+    let devices = &room.devices;
+    room.items.retain(|_, item| {
+        if !item.deleted {
+            return true;
+        }
+        let all_acked = devices.values().all(|dev| {
+            let interested = dev.subscribed_categories.is_empty()
+                || dev.subscribed_categories.iter().any(|c| c == &item.category);
+            !interested || item.delete_acked_by.iter().any(|d| d == &dev.device_id)
+        });
+        !all_acked
+    });
+    room.items.len() != before
+}
+
 async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
         "service": "aio-coordinator",
-        "version": "0.3.1",
+        "version": "0.3.2",
         "update_proxy_enabled": state.github_repo.is_some(),
         "time_ms": now_ms(),
     }))
@@ -701,6 +726,8 @@ struct RegisterDeviceReq {
     node_id: String,
     iroh_addr_json: String,
     subscribed_categories: Vec<String>,
+    #[serde(default)]
+    force_rejoin: bool,
 }
 
 async fn register_device(
@@ -712,6 +739,13 @@ async fn register_device(
     let snap = {
         let mut guard = state.store.write().await;
         let room = guard.rooms.entry(room_key.clone()).or_default();
+        if room.revoked_device_ids.contains(&req.device_id) {
+            if req.force_rejoin {
+                room.revoked_device_ids.remove(&req.device_id);
+            } else {
+                return Err(StatusCode::GONE);
+            }
+        }
         let was_online = room
             .devices
             .get(&req.device_id)
@@ -755,11 +789,19 @@ fn remove_device_from_room(room: &mut RoomData, device_id: &str) -> bool {
     let removed = room.devices.remove(device_id).is_some();
     for item in room.items.values_mut() {
         item.holders.retain(|h| h != device_id);
+        item.delete_acked_by.retain(|d| d != device_id);
     }
     if let Some(gs) = room.global_state.as_mut() {
         gs.delivered_to.retain(|d| d != device_id);
     }
+    if removed {
+        if room.revoked_device_ids.len() >= 200 {
+            room.revoked_device_ids.clear();
+        }
+        room.revoked_device_ids.insert(device_id.to_string());
+    }
     purge_global_state_if_fully_delivered(room);
+    purge_acked_tombstones(room);
     removed
 }
 
@@ -817,6 +859,9 @@ struct PushManifestReq {
     present_item_ids: Vec<String>,
     /// New, updated, or deleted (tombstone) items to merge into global catalog.
     mutations: Vec<IncomingManifestItem>,
+    /// Deleted item_ids already applied locally by this device (for tombstone zero-retention purge).
+    #[serde(default)]
+    acked_deleted_item_ids: Vec<String>,
 }
 
 async fn push_manifest(
@@ -831,6 +876,10 @@ async fn push_manifest(
     let snap = {
         let mut guard = state.store.write().await;
         let room = guard.rooms.entry(room_key.clone()).or_default();
+
+        if room.revoked_device_ids.contains(&req.device_id) {
+            return Err(StatusCode::GONE);
+        }
 
         // Update device last_seen
         if let Some(dev) = room.devices.get_mut(&req.device_id) {
@@ -855,8 +904,10 @@ async fn push_manifest(
                         if m.deleted {
                             existing.deleted_by = Some(req.device_id.clone());
                             existing.holders.clear();
+                            existing.delete_acked_by = vec![req.device_id.clone()];
                         } else {
                             existing.deleted_by = None;
+                            existing.delete_acked_by.clear();
                             if !existing.holders.contains(&req.device_id) {
                                 existing.holders.push(req.device_id.clone());
                             }
@@ -876,6 +927,11 @@ async fn push_manifest(
                     } else {
                         vec![req.device_id.clone()]
                     };
+                    let delete_acked_by = if m.deleted {
+                        vec![req.device_id.clone()]
+                    } else {
+                        Vec::new()
+                    };
                     room.items.insert(
                         m.item_id.clone(),
                         CatalogItem {
@@ -893,9 +949,20 @@ async fn push_manifest(
                             },
                             enc_meta: m.enc_meta,
                             holders,
+                            delete_acked_by,
                             updated_at_ms: now_ms(),
                         },
                     );
+                    changed = true;
+                }
+            }
+        }
+
+        // Record deletion ACKs from this device
+        for ack_id in req.acked_deleted_item_ids {
+            if let Some(item) = room.items.get_mut(&ack_id) {
+                if item.deleted && !item.delete_acked_by.contains(&req.device_id) {
+                    item.delete_acked_by.push(req.device_id.clone());
                     changed = true;
                 }
             }
@@ -916,6 +983,10 @@ async fn push_manifest(
                 item.holders.retain(|h| h != &req.device_id);
                 changed = true;
             }
+        }
+
+        if purge_acked_tombstones(room) {
+            changed = true;
         }
 
         build_snapshot_for(room, &req.device_id)
@@ -1329,6 +1400,7 @@ mod tests {
                 deleted_by: None,
                 enc_meta: String::new(),
                 holders: vec!["dev_a".into(), "dev_ghost".into()],
+                delete_acked_by: vec![],
                 updated_at_ms: 0,
             },
         );
@@ -1342,8 +1414,54 @@ mod tests {
 
         assert!(remove_device_from_room(&mut room, "dev_ghost"));
         assert!(!room.devices.contains_key("dev_ghost"));
+        assert!(room.revoked_device_ids.contains("dev_ghost"));
         assert_eq!(room.items["item1"].holders, vec!["dev_a".to_string()]);
         // Removing the only unacked ghost device must immediately purge cloud state!
         assert!(room.global_state.is_none());
+    }
+
+    #[test]
+    fn purges_delete_tombstone_once_all_subscribed_devices_ack() {
+        let mut room = RoomData::default();
+        let mut dev_a = mk_dev("dev_a");
+        dev_a.subscribed_categories = vec!["music".into(), "novel".into()];
+        let mut dev_b = mk_dev("dev_b");
+        dev_b.subscribed_categories = vec!["music".into()];
+        let mut dev_c = mk_dev("dev_c");
+        dev_c.subscribed_categories = vec!["comic".into()]; // Not subscribed to music
+        room.devices.insert("dev_a".into(), dev_a);
+        room.devices.insert("dev_b".into(), dev_b);
+        room.devices.insert("dev_c".into(), dev_c);
+
+        room.items.insert(
+            "song1".into(),
+            CatalogItem {
+                item_id: "song1".into(),
+                category: "music".into(),
+                content_hash: "h".into(),
+                size_bytes: 100,
+                is_dir: false,
+                revision: 2,
+                deleted: true,
+                deleted_by: Some("dev_a".into()),
+                enc_meta: String::new(),
+                holders: vec![],
+                delete_acked_by: vec!["dev_a".into()],
+                updated_at_ms: 0,
+            },
+        );
+
+        // dev_b hasn't ACKed yet -> keep tombstone
+        assert!(!purge_acked_tombstones(&mut room));
+        assert!(room.items.contains_key("song1"));
+
+        // dev_b ACKs -> dev_c isn't subscribed to music -> tombstone purged immediately!
+        room.items
+            .get_mut("song1")
+            .unwrap()
+            .delete_acked_by
+            .push("dev_b".into());
+        assert!(purge_acked_tombstones(&mut room));
+        assert!(!room.items.contains_key("song1"));
     }
 }

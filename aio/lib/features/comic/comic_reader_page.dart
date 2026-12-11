@@ -694,6 +694,16 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
     return ListenableBuilder(
       listenable: Listenable.merge([widget.appState, widget.music]),
       builder: (context, _) {
+        if (Platform.isAndroid) {
+          SystemChrome.setSystemUIOverlayStyle(
+            const SystemUiOverlayStyle(
+              statusBarColor: Colors.transparent,
+              statusBarIconBrightness: Brightness.light,
+              systemNavigationBarColor: Color(0xFF0A0B0E),
+              systemNavigationBarIconBrightness: Brightness.light,
+            ),
+          );
+        }
         WindowChrome.sync(
           isDark: true,
           bg: const Color(0xFF0A0B0E),

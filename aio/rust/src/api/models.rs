@@ -133,3 +133,13 @@ pub struct DropImportSummary {
     pub skipped: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrashItemInfo {
+    pub trash_name: String,
+    pub display_name: String,
+    pub original_rel_path: String,
+    pub size_bytes: u64,
+    pub deleted_at_ms: i64,
+    pub is_dir: bool,
+}
+

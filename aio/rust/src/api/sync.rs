@@ -18,6 +18,8 @@ pub struct SyncStartConfig {
     pub last_applied_state_revision: u64,
     /// 0 = unlimited; > 0 skips auto-pulling items larger than this (e.g. mobile data)
     pub max_auto_pull_bytes: u64,
+    /// Set true only on explicit manual connect / pairing so a previously revoked device can rejoin.
+    pub force_rejoin: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,4 +197,9 @@ pub fn sync_emit_delete(rel_paths: Vec<String>) -> Result<u32> {
 
 pub fn sync_remove_device(device_id: String) -> Result<bool> {
     manager::remove_device(device_id)
+}
+
+#[flutter_rust_bridge::frb(sync)]
+pub fn sync_clear_completed() -> bool {
+    manager::clear_completed_transfers()
 }

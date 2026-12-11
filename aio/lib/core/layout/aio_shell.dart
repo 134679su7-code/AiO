@@ -36,12 +36,15 @@ class AioShell extends StatefulWidget {
   State<AioShell> createState() => _AioShellState();
 }
 
-class _AioShellState extends State<AioShell> {
+class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
   int _tabIndex = 0;
+  DateTime? _lastForegroundScanAt;
+  Brightness? _lastAndroidOverlayBrightness;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     if (Platform.isWindows) {
       HardwareKeyboard.instance.addHandler(_handleDesktopMediaKeys);
     }
@@ -49,10 +52,41 @@ class _AioShellState extends State<AioShell> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     if (Platform.isWindows) {
       HardwareKeyboard.instance.removeHandler(_handleDesktopMediaKeys);
     }
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && Platform.isWindows) {
+      final now = DateTime.now();
+      if (_lastForegroundScanAt == null ||
+          now.difference(_lastForegroundScanAt!) >= const Duration(seconds: 3)) {
+        _lastForegroundScanAt = now;
+        widget.appState.scanLibrary(silent: true);
+      }
+    }
+  }
+
+  void _syncAndroidSystemBars(ThemeData theme) {
+    if (!Platform.isAndroid) return;
+    final b = theme.brightness;
+    if (_lastAndroidOverlayBrightness == b) return;
+    _lastAndroidOverlayBrightness = b;
+    final isDark = b == Brightness.dark;
+    SystemChrome.setSystemUIOverlayStyle(
+      SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
+        statusBarBrightness: isDark ? Brightness.dark : Brightness.light,
+        systemNavigationBarColor: theme.colorScheme.surface,
+        systemNavigationBarIconBrightness:
+            isDark ? Brightness.light : Brightness.dark,
+      ),
+    );
   }
 
   bool _isTextInputFocused() {
@@ -218,6 +252,7 @@ class _AioShellState extends State<AioShell> {
         WindowChrome.syncMinimizeToTray(
           widget.appState.device.minimizeToTrayOnClose,
         );
+        _syncAndroidSystemBars(theme);
         final size = MediaQuery.sizeOf(context);
         // Desktop & Tablet Landscape use left NavigationRail;
         // Phone & Tablet Portrait use bottom NavigationBar + top-right sync dot.

@@ -1,6 +1,6 @@
 use crate::api::models::{
     ComicPageInfo, DropImportSummary, DropInspectResult, LibraryScanResult, LrcLine,
-    NovelChapterContent, NovelSearchMatch, NovelTocResult,
+    NovelChapterContent, NovelSearchMatch, NovelTocResult, TrashItemInfo,
 };
 use crate::core::{comic, demo, importer, music, novel, util};
 use anyhow::{anyhow, Result};
@@ -162,18 +162,179 @@ pub fn delete_library_file(root_path: String, abs_path: String, use_trash: bool)
     if use_trash {
         let trash_dir = root.join(".trash");
         fs::create_dir_all(&trash_dir)?;
+        let rel_path = util::normalize_rel_path(root, target);
         let name = target
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "deleted".to_string());
-        let dest = trash_dir.join(format!("{}_{}", util::now_ms(), name));
-        fs::rename(target, dest)?;
+        let trash_name = format!("{}_{}", util::now_ms(), name);
+        let dest = trash_dir.join(&trash_name);
+        fs::rename(target, &dest)?;
+        let meta_path = trash_dir.join(format!("{}.aio_meta", trash_name));
+        let _ = fs::write(&meta_path, rel_path);
     } else if target.is_dir() {
         fs::remove_dir_all(target)?;
     } else {
         fs::remove_file(target)?;
     }
     Ok(true)
+}
+
+fn dir_or_file_size(p: &Path) -> u64 {
+    if p.is_file() {
+        return fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    }
+    walkdir::WalkDir::new(p)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
+        .sum()
+}
+
+fn infer_fallback_rel_path(display_name: &str, is_dir: bool) -> String {
+    let p = Path::new(display_name);
+    if is_dir || util::is_comic_archive_ext(p) {
+        format!("Comics/{}", display_name)
+    } else if util::is_novel_ext(p).is_some() {
+        format!("Novels/{}", display_name)
+    } else if util::is_audio_ext(p) {
+        format!("Music/{}", display_name)
+    } else {
+        display_name.to_string()
+    }
+}
+
+pub fn list_trash_items(root_path: String) -> Result<Vec<TrashItemInfo>> {
+    let trash_dir = Path::new(&root_path).join(".trash");
+    if !trash_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut items = Vec::new();
+    for entry in fs::read_dir(&trash_dir)?.flatten() {
+        let trash_name = entry.file_name().to_string_lossy().to_string();
+        if trash_name.ends_with(".aio_meta") {
+            continue;
+        }
+        let path = entry.path();
+        let is_dir = path.is_dir();
+        let (deleted_at_ms, display_name) = match trash_name.split_once('_') {
+            Some((ts, rest)) if ts.len() >= 10 && ts.chars().all(|c| c.is_ascii_digit()) => {
+                (ts.parse::<i64>().unwrap_or(0), rest.to_string())
+            }
+            _ => {
+                let m = fs::metadata(&path).ok().map(|md| util::modified_ms(&md)).unwrap_or(0);
+                (m, trash_name.clone())
+            }
+        };
+        let meta_path = trash_dir.join(format!("{}.aio_meta", trash_name));
+        let original_rel_path = fs::read_to_string(&meta_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| infer_fallback_rel_path(&display_name, is_dir));
+        let size_bytes = dir_or_file_size(&path);
+        items.push(TrashItemInfo {
+            trash_name,
+            display_name,
+            original_rel_path,
+            size_bytes,
+            deleted_at_ms,
+            is_dir,
+        });
+    }
+    items.sort_by(|a, b| b.deleted_at_ms.cmp(&a.deleted_at_ms));
+    Ok(items)
+}
+
+pub fn restore_trash_item(root_path: String, trash_name: String) -> Result<bool> {
+    if trash_name.contains('/') || trash_name.contains('\\') || trash_name.contains("..") {
+        return Err(anyhow!("非法文件名"));
+    }
+    let root = Path::new(&root_path);
+    let trash_dir = root.join(".trash");
+    let src = trash_dir.join(&trash_name);
+    if !src.exists() {
+        return Ok(false);
+    }
+    let meta_path = trash_dir.join(format!("{}.aio_meta", trash_name));
+    let display_name = trash_name
+        .split_once('_')
+        .filter(|(ts, _)| ts.len() >= 10 && ts.chars().all(|c| c.is_ascii_digit()))
+        .map(|(_, rest)| rest.to_string())
+        .unwrap_or_else(|| trash_name.clone());
+    let rel_path = fs::read_to_string(&meta_path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| infer_fallback_rel_path(&display_name, src.is_dir()));
+
+    let mut dest = root.to_path_buf();
+    for seg in rel_path.replace('\\', "/").split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') {
+            continue;
+        }
+        dest.push(seg);
+    }
+    if dest == root {
+        dest = root.join(&display_name);
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // Avoid clobbering an existing file with the same name
+    if dest.exists() {
+        let stem = dest
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "restored".to_string());
+        let ext = dest
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy()))
+            .unwrap_or_default();
+        dest = dest
+            .parent()
+            .unwrap_or(root)
+            .join(format!("{}_restored_{}{}", stem, util::now_ms() % 10000, ext));
+    }
+    fs::rename(&src, &dest)?;
+    let _ = fs::remove_file(&meta_path);
+    Ok(true)
+}
+
+pub fn delete_trash_item(root_path: String, trash_name: String) -> Result<bool> {
+    if trash_name.contains('/') || trash_name.contains('\\') || trash_name.contains("..") {
+        return Err(anyhow!("非法文件名"));
+    }
+    let trash_dir = Path::new(&root_path).join(".trash");
+    let target = trash_dir.join(&trash_name);
+    if target.is_dir() {
+        fs::remove_dir_all(&target)?;
+    } else if target.is_file() {
+        fs::remove_file(&target)?;
+    }
+    let _ = fs::remove_file(trash_dir.join(format!("{}.aio_meta", trash_name)));
+    Ok(true)
+}
+
+pub fn empty_trash(root_path: String) -> Result<u32> {
+    let trash_dir = Path::new(&root_path).join(".trash");
+    if !trash_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut removed = 0u32;
+    for entry in fs::read_dir(&trash_dir)?.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if p.is_dir() {
+            if fs::remove_dir_all(&p).is_ok() && !name.ends_with(".aio_meta") {
+                removed += 1;
+            }
+        } else if fs::remove_file(&p).is_ok() && !name.ends_with(".aio_meta") {
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 pub fn create_demo_library(root_path: String) -> Result<String> {

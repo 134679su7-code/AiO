@@ -6,6 +6,7 @@ import 'package:permission_handler/permission_handler.dart';
 
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/widgets/aio_brand_icon.dart';
+import 'package:aio/src/rust/api/media.dart' as rust;
 
 /// Shared directory picker helper (handles Android storage permission + SAF URI normalization).
 class LibraryDirPicker {
@@ -95,6 +96,63 @@ class LibraryDirPicker {
         ],
       ),
     );
+  }
+}
+
+/// Local file importer for Android (and fallback button), reusing Rust smart classification.
+class LibraryFileImporter {
+  static Future<void> pickAndImport(
+    BuildContext context,
+    AioAppState appState,
+  ) async {
+    final root = appState.resolvedLibraryRootPath;
+    if (root.isEmpty) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('请先设置媒体库目录')),
+        );
+      }
+      return;
+    }
+
+    List<PlatformFile> picked = const [];
+    try {
+      picked = await FilePicker.pickFiles(dialogTitle: '导入媒体文件');
+    } catch (_) {
+      picked = const [];
+    }
+    if (picked.isEmpty) return;
+    final paths = picked
+        .map((f) => f.path)
+        .whereType<String>()
+        .where((p) => p.isNotEmpty)
+        .toList();
+    if (paths.isEmpty) return;
+
+    try {
+      final summary = await rust.importDroppedPaths(
+        rootPath: root,
+        paths: paths,
+        moveFiles: false,
+      );
+      await appState.scanLibrary();
+      if (context.mounted) {
+        final parts = <String>[];
+        if (summary.importedNovels > 0) parts.add('${summary.importedNovels} 小说');
+        if (summary.importedComics > 0) parts.add('${summary.importedComics} 漫画');
+        if (summary.importedMusic > 0) parts.add('${summary.importedMusic} 音乐');
+        final msg = parts.isEmpty
+            ? '未识别到可导入的新媒体文件'
+            : '已导入：${parts.join(' · ')}';
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+      }
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('导入失败：$e')),
+        );
+      }
+    }
   }
 }
 
@@ -216,12 +274,19 @@ class EmptyShelfHint extends StatelessWidget {
                     icon: const Icon(Icons.swap_horiz_rounded, size: 18),
                     label: const Text('更改目录'),
                   ),
-                  if (!Platform.isWindows)
+                  if (!Platform.isWindows) ...[
+                    FilledButton.icon(
+                      onPressed: () =>
+                          LibraryFileImporter.pickAndImport(context, appState),
+                      icon: const Icon(Icons.file_upload_outlined, size: 18),
+                      label: const Text('导入文件'),
+                    ),
                     FilledButton.tonalIcon(
                       onPressed: () => appState.scanLibrary(),
                       icon: const Icon(Icons.refresh_rounded, size: 18),
                       label: const Text('刷新扫描'),
                     ),
+                  ],
                 ],
               ),
             ],

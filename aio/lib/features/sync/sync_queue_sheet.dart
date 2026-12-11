@@ -112,6 +112,8 @@ class SyncQueueSheet extends StatelessWidget {
             .length;
         final offlineCount =
             sortedTasks.where((t) => t.state == 'offline').length;
+        final completedCount =
+            sortedTasks.where((t) => t.state == 'completed').length;
         final downloading = sync.currentDownloadingTask;
         final speedText =
             downloading != null ? _fmtSpeed(downloading.speedBps) : '';
@@ -171,6 +173,12 @@ class SyncQueueSheet extends StatelessWidget {
                         ],
                       ),
                     ),
+                    if (sync.isEnabled && completedCount > 0)
+                      IconButton(
+                        tooltip: '清空已完成',
+                        icon: const Icon(Icons.cleaning_services_outlined, size: 20),
+                        onPressed: sync.clearCompletedTransfers,
+                      ),
                     if (sync.isEnabled)
                       IconButton(
                         tooltip: '立即同步',
@@ -512,6 +520,17 @@ class SyncQueueSheet extends StatelessWidget {
                   ),
                 ),
               ),
+              if (task.state == 'failed') ...[
+                const SizedBox(width: 4),
+                IconButton(
+                  tooltip: '重试',
+                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  padding: EdgeInsets.zero,
+                  icon: Icon(Icons.refresh_rounded, size: 17, color: scheme.primary),
+                  onPressed: sync.triggerNow,
+                ),
+              ],
             ],
           ),
           if (task.state == 'downloading' || task.state == 'queued') ...[

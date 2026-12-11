@@ -1043,21 +1043,24 @@ class AioAppState extends ChangeNotifier {
     await scanLibrary();
   }
 
-  Future<void> scanLibrary() async {
+  Future<void> scanLibrary({bool silent = false}) async {
     final root = resolvedLibraryRootPath;
     if (root.isEmpty) return;
-    isScanning = true;
-    lastError = null;
-    notifyListeners();
+    if (isScanning) return;
+    if (!silent) {
+      isScanning = true;
+      lastError = null;
+      notifyListeners();
+    }
     try {
       final result = await rust.scanLibrary(rootPath: root);
       library = result;
       await _saveIndexCacheToDisk(result);
       onLibraryScanned?.call();
     } catch (e) {
-      lastError = e.toString();
+      if (!silent) lastError = e.toString();
     } finally {
-      isScanning = false;
+      if (!silent) isScanning = false;
       notifyListeners();
     }
   }

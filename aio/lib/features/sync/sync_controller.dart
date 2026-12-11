@@ -40,6 +40,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
   bool _suppressScanTrigger = false;
   bool _observerRegistered = false;
   int _lastMaxAutoPullBytes = 0;
+  String? revokedNotice;
 
   SyncController(this.appState) {
     appState.onGlobalStateChanged = _schedulePushGlobalState;
@@ -170,6 +171,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     _busy = true;
+    revokedNotice = null;
     notifyListeners();
     try {
       final health = await rust_sync.syncTestServer(serverUrl: s, relayUrl: r);
@@ -192,7 +194,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       );
 
       try {
-        await _startEngine();
+        await _startEngine(forceRejoin: true);
       } catch (_) {
         // Roll back syncEnabled cleanly so the badge never gets stuck in "重连中"
         await appState.updateDevice(
@@ -278,7 +280,13 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     _pollOnce();
   }
 
-  Future<void> _startEngine() async {
+  void clearCompletedTransfers() {
+    rust_sync.syncClearCompleted();
+    status = rust_sync.syncGetStatus();
+    notifyListeners();
+  }
+
+  Future<void> _startEngine({bool forceRejoin = false}) async {
     final d = appState.device;
     final g = appState.global;
     final libRoot = appState.resolvedLibraryRootPath;
@@ -303,6 +311,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
         useLocalTrash: g.useLocalTrash,
         lastAppliedStateRevision: BigInt.from(d.lastAppliedStateRevision),
         maxAutoPullBytes: BigInt.from(maxPullBytes),
+        forceRejoin: forceRejoin,
       ),
     );
 
@@ -345,6 +354,20 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
         _transfersChanged(status.transferTasks, next.transferTasks);
 
     status = next;
+
+    // If this device was revoked/deregistered by another device, shut down cleanly without zombie reconnect
+    if (next.phase == 'revoked' && appState.device.syncEnabled) {
+      _pollTimer?.cancel();
+      _pollTimer = null;
+      _pushDebounce?.cancel();
+      _pushDebounce = null;
+      revokedNotice = next.lastError ?? '本机已被其他设备注销';
+      await appState.updateDevice(
+        appState.device.copyWith(syncEnabled: false),
+      );
+      notifyListeners();
+      return;
+    }
 
     // Adaptive polling: 400ms during active transfers for smooth progress bars, 2s when idle
     if (next.running) {

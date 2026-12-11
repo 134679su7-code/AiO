@@ -11,6 +11,8 @@ import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/sync/sync_panel.dart';
 import 'package:aio/features/update/update_banner.dart';
 import 'package:aio/features/update/update_controller.dart';
+import 'package:aio/src/rust/api/media.dart' as rust;
+import 'package:aio/src/rust/api/models.dart';
 
 class SettingsTab extends StatefulWidget {
   final AioAppState appState;
@@ -32,6 +34,7 @@ class SettingsTab extends StatefulWidget {
 
 class _SettingsTabState extends State<SettingsTab> {
   bool? _hasAndroidStoragePerm;
+  List<TrashItemInfo> _trashItems = const [];
 
   @override
   void initState() {
@@ -39,6 +42,185 @@ class _SettingsTabState extends State<SettingsTab> {
     if (Platform.isAndroid) {
       _checkAndroidPerm();
     }
+    _refreshTrash();
+  }
+
+  String _fmtBytes(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    if (bytes < 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+  }
+
+  Future<void> _refreshTrash() async {
+    final root = widget.appState.resolvedLibraryRootPath;
+    if (root.isEmpty) return;
+    try {
+      final list = await rust.listTrashItems(rootPath: root);
+      if (mounted) setState(() => _trashItems = list);
+    } catch (_) {}
+  }
+
+  Future<void> _openTrashSheet() async {
+    await _refreshTrash();
+    if (!mounted) return;
+    final root = widget.appState.resolvedLibraryRootPath;
+    if (root.isEmpty) return;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) {
+          final scheme = Theme.of(ctx).colorScheme;
+          Future<void> reload() async {
+            final list = await rust.listTrashItems(rootPath: root);
+            if (mounted) setState(() => _trashItems = list);
+            if (ctx.mounted) setModalState(() {});
+          }
+
+          return DraggableScrollableSheet(
+            expand: false,
+            initialChildSize: 0.58,
+            minChildSize: 0.35,
+            maxChildSize: 0.9,
+            builder: (_, scrollCtrl) => Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 14, 10),
+                  child: Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          '回收站',
+                          style: TextStyle(
+                            fontSize: 18,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      if (_trashItems.isNotEmpty)
+                        TextButton(
+                          style: TextButton.styleFrom(
+                            foregroundColor: scheme.error,
+                          ),
+                          onPressed: () async {
+                            final ok = await showDialog<bool>(
+                              context: ctx,
+                              builder: (dCtx) => AlertDialog(
+                                title: const Text('清空回收站？'),
+                                content: Text(
+                                  '将永久删除 ${_trashItems.length} 项文件，无法恢复。',
+                                ),
+                                actions: [
+                                  TextButton(
+                                    onPressed: () => Navigator.pop(dCtx, false),
+                                    child: const Text('取消'),
+                                  ),
+                                  FilledButton(
+                                    style: FilledButton.styleFrom(
+                                      backgroundColor: scheme.error,
+                                      foregroundColor: scheme.onError,
+                                    ),
+                                    onPressed: () => Navigator.pop(dCtx, true),
+                                    child: const Text('清空'),
+                                  ),
+                                ],
+                              ),
+                            );
+                            if (ok == true) {
+                              await rust.emptyTrash(rootPath: root);
+                              await reload();
+                            }
+                          },
+                          child: const Text('清空'),
+                        ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1),
+                Expanded(
+                  child: _trashItems.isEmpty
+                      ? Center(
+                          child: Text(
+                            '回收站为空',
+                            style: TextStyle(color: scheme.onSurfaceVariant),
+                          ),
+                        )
+                      : ListView.separated(
+                          controller: scrollCtrl,
+                          padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
+                          itemCount: _trashItems.length,
+                          separatorBuilder: (_, _) => const Divider(height: 1),
+                          itemBuilder: (_, i) {
+                            final item = _trashItems[i];
+                            return ListTile(
+                              leading: Icon(
+                                item.isDir
+                                    ? Icons.folder_outlined
+                                    : Icons.insert_drive_file_outlined,
+                                color: scheme.onSurfaceVariant,
+                              ),
+                              title: Text(
+                                item.displayName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              subtitle: Text(
+                                '${item.originalRelPath} · ${_fmtBytes(item.sizeBytes.toInt())}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  IconButton(
+                                    tooltip: '恢复',
+                                    icon: Icon(
+                                      Icons.restore_rounded,
+                                      size: 20,
+                                      color: scheme.primary,
+                                    ),
+                                    onPressed: () async {
+                                      await rust.restoreTrashItem(
+                                        rootPath: root,
+                                        trashName: item.trashName,
+                                      );
+                                      await reload();
+                                      await widget.appState.scanLibrary();
+                                    },
+                                  ),
+                                  IconButton(
+                                    tooltip: '彻底删除',
+                                    icon: Icon(
+                                      Icons.delete_forever_outlined,
+                                      size: 20,
+                                      color: scheme.error,
+                                    ),
+                                    onPressed: () async {
+                                      await rust.deleteTrashItem(
+                                        rootPath: root,
+                                        trashName: item.trashName,
+                                      );
+                                      await reload();
+                                    },
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
   }
 
   Future<void> _checkAndroidPerm() async {
@@ -230,6 +412,19 @@ class _SettingsTabState extends State<SettingsTab> {
                               icon: const Icon(Icons.folder_open, size: 18),
                               label: const Text('更改目录'),
                             ),
+                            if (Platform.isAndroid)
+                              FilledButton.tonalIcon(
+                                onPressed: () =>
+                                    LibraryFileImporter.pickAndImport(
+                                  context,
+                                  state,
+                                ),
+                                icon: const Icon(
+                                  Icons.file_upload_outlined,
+                                  size: 18,
+                                ),
+                                label: const Text('导入文件'),
+                              ),
                             if (Platform.isWindows &&
                                 state.resolvedLibraryRootPath.isNotEmpty)
                               FilledButton.tonalIcon(
@@ -336,6 +531,18 @@ class _SettingsTabState extends State<SettingsTab> {
                           );
                           await widget.sync.reloadIfRunning();
                         },
+                      ),
+                      const Divider(),
+                      ListTile(
+                        leading: const Icon(Icons.delete_outline_rounded),
+                        title: const Text('本地回收站'),
+                        subtitle: Text(
+                          _trashItems.isEmpty
+                              ? '空'
+                              : '${_trashItems.length} 项 · ${_fmtBytes(_trashItems.fold<int>(0, (acc, e) => acc + e.sizeBytes.toInt()))}',
+                        ),
+                        trailing: const Icon(Icons.chevron_right_rounded),
+                        onTap: _openTrashSheet,
                       ),
                     ],
                   ),
