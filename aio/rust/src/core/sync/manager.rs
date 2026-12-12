@@ -1,8 +1,8 @@
 use crate::api::sync::{
-    PendingOfflineItem, ServerHealthInfo, SyncDeviceInfo, SyncStartConfig, SyncStatusSnapshot,
-    SyncTransferItem,
+    DropTransferItem, PendingOfflineItem, ServerHealthInfo, SyncDeviceInfo, SyncStartConfig,
+    SyncStatusSnapshot, SyncTransferItem,
 };
-use crate::core::sync::{crypto, p2p};
+use crate::core::sync::{crypto, drop as quick_drop, p2p};
 use crate::core::{comic, util};
 use anyhow::{anyhow, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -63,10 +63,54 @@ struct GlobalStateBlobWire {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct DropRecordWire {
+    drop_id: String,
+    from_device_id: String,
+    target_device_ids: Vec<String>,
+    kind: String,
+    enc_meta: String,
+    size_bytes: u64,
+    created_at_ms: i64,
+    #[serde(default)]
+    acked_device_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DropListResponseWire {
+    devices: Vec<DeviceRecordWire>,
+    drops: Vec<DropRecordWire>,
+    server_time_ms: i64,
+}
+
+#[derive(Debug, Serialize)]
+struct CreateDropReqWire {
+    drop_id: String,
+    from_device_id: String,
+    target_device_ids: Vec<String>,
+    kind: String,
+    enc_meta: String,
+    size_bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct AckDropReqWire {
+    drop_id: String,
+    device_id: String,
+}
+
+#[derive(Debug, Serialize)]
+struct CancelDropReqWire {
+    drop_id: String,
+    device_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct SnapshotResponseWire {
     devices: Vec<DeviceRecordWire>,
     items: Vec<CatalogItemWire>,
     global_state: Option<GlobalStateBlobWire>,
+    #[serde(default)]
+    drops: Vec<DropRecordWire>,
     server_time_ms: i64,
 }
 
@@ -212,9 +256,12 @@ struct ActiveSession {
     http: std::sync::RwLock<reqwest::Client>,
     shutdown_tx: watch::Sender<bool>,
     trigger_notify: Arc<Notify>,
+    drop_notify: Arc<Notify>,
     reconnect_notify: Arc<Notify>,
     device_name_lock: Arc<Mutex<String>>,
     manifest_lock: Arc<Mutex<LocalManifestFile>>,
+    drop_history_lock: Arc<Mutex<Vec<DropTransferItem>>>,
+    download_tracker: Arc<Mutex<DownloadTracker>>,
     endpoint: Endpoint,
     conn_pool: p2p::PeerConnPool,
     allow_rejoin_once: AtomicBool,
@@ -266,6 +313,7 @@ struct ActiveUploadState {
     sent_bytes: u64,
     total_bytes: u64,
     route_kind: String,
+    drop_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -274,6 +322,63 @@ struct UploadTracker {
     burst_done: u64,
     burst_total: u64,
     last_finished: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ActiveDropDownload {
+    done_bytes: u64,
+    total_bytes: u64,
+    route_kind: String,
+}
+
+/// Coordinates download counters across library sync and concurrent Quick Drop receives
+/// so the Duo status ring reflects combined progress & route without clobbering.
+#[derive(Default)]
+struct DownloadTracker {
+    lib_active_count: u32,
+    lib_done_bytes: u64,
+    lib_total_bytes: u64,
+    lib_route_kind: String,
+    drop_active: HashMap<String, ActiveDropDownload>,
+}
+
+impl DownloadTracker {
+    fn snapshot_totals(&self) -> (u32, u64, u64, String) {
+        let count = self.lib_active_count + self.drop_active.len() as u32;
+        if count == 0 {
+            return (0, 0, 0, String::new());
+        }
+        let drop_done: u64 = self.drop_active.values().map(|d| d.done_bytes).sum();
+        let drop_total: u64 = self.drop_active.values().map(|d| d.total_bytes).sum();
+        let done = self.lib_done_bytes.saturating_add(drop_done);
+        let total = self.lib_total_bytes.saturating_add(drop_total).max(done);
+        let mut route = String::new();
+        let all_routes = std::iter::once(self.lib_route_kind.as_str())
+            .filter(|_| self.lib_active_count > 0)
+            .chain(self.drop_active.values().map(|d| d.route_kind.as_str()));
+        for r in all_routes {
+            if r == "relay" {
+                route = "relay".to_string();
+                break;
+            }
+            if r == "direct" {
+                route = "direct".to_string();
+            }
+        }
+        (count, done, total, route)
+    }
+}
+
+fn apply_download_tracker_to_status(tracker: &Arc<Mutex<DownloadTracker>>) {
+    let Ok(tr) = tracker.lock() else { return };
+    let (count, done, total, route) = tr.snapshot_totals();
+    drop(tr);
+    update_status(|s| {
+        s.active_download_count = count;
+        s.download_done_bytes = done;
+        s.download_total_bytes = total;
+        s.download_route_kind = route;
+    });
 }
 
 fn infer_category_and_title(rel_path: &str) -> (String, String) {
@@ -340,12 +445,14 @@ fn handle_upload_event(
                     tr.burst_total = 0;
                 }
             }
+            let drop_id_opt = quick_drop::extract_drop_id_from_outbox_rel(&rel_path);
             tr.active.insert(
                 transfer_id.clone(),
                 ActiveUploadState {
                     sent_bytes: resumed_offset,
                     total_bytes,
                     route_kind: route_kind.clone(),
+                    drop_id: drop_id_opt.clone(),
                 },
             );
             let peer_name = peer_names
@@ -367,25 +474,39 @@ fn handle_upload_event(
                 s.upload_done_bytes = done_sum;
                 s.upload_total_bytes = total_sum.max(done_sum);
                 s.upload_route_kind = agg_route;
-                s.transfer_tasks.retain(|t| t.item_id != transfer_id);
-                s.transfer_tasks.insert(
-                    0,
-                    SyncTransferItem {
-                        item_id: transfer_id,
-                        category,
-                        title,
-                        rel_path,
-                        direction: "upload".to_string(),
-                        state: "uploading".to_string(),
-                        transferred_bytes: resumed_offset,
-                        total_bytes,
-                        speed_bps: 0,
-                        source_device: peer_name,
-                        route_kind,
-                        error: None,
-                        updated_at_ms: util::now_ms(),
-                    },
-                );
+                if let Some(did) = drop_id_opt {
+                    if let Some(d) = s.drop_items.iter_mut().find(|d| d.drop_id == did) {
+                        d.state = "transferring".to_string();
+                        d.transferred_bytes = resumed_offset;
+                        if total_bytes > 0 {
+                            d.total_bytes = total_bytes;
+                        }
+                        if !route_kind.is_empty() {
+                            d.route_kind = route_kind;
+                        }
+                        d.updated_at_ms = util::now_ms();
+                    }
+                } else {
+                    s.transfer_tasks.retain(|t| t.item_id != transfer_id);
+                    s.transfer_tasks.insert(
+                        0,
+                        SyncTransferItem {
+                            item_id: transfer_id,
+                            category,
+                            title,
+                            rel_path,
+                            direction: "upload".to_string(),
+                            state: "uploading".to_string(),
+                            transferred_bytes: resumed_offset,
+                            total_bytes,
+                            speed_bps: 0,
+                            source_device: peer_name,
+                            route_kind,
+                            error: None,
+                            updated_at_ms: util::now_ms(),
+                        },
+                    );
+                }
             });
         }
         p2p::UploadEvent::Progress {
@@ -395,6 +516,7 @@ fn handle_upload_event(
             speed_bps,
             route_kind,
         } => {
+            let mut drop_id_opt = None;
             if let Some(entry) = tr.active.get_mut(&transfer_id) {
                 entry.sent_bytes = sent_bytes;
                 if total_bytes > 0 {
@@ -403,6 +525,7 @@ fn handle_upload_event(
                 if !route_kind.is_empty() {
                     entry.route_kind = route_kind.clone();
                 }
+                drop_id_opt = entry.drop_id.clone();
             }
             let active_count = tr.active.len() as u32;
             let done_sum: u64 =
@@ -417,7 +540,22 @@ fn handle_upload_event(
                 s.upload_done_bytes = done_sum;
                 s.upload_total_bytes = total_sum.max(done_sum);
                 s.upload_route_kind = agg_route;
-                if let Some(t) = s.transfer_tasks.iter_mut().find(|t| t.item_id == transfer_id) {
+                if let Some(did) = drop_id_opt {
+                    if let Some(d) = s.drop_items.iter_mut().find(|d| d.drop_id == did) {
+                        d.state = "transferring".to_string();
+                        d.transferred_bytes = sent_bytes;
+                        if total_bytes > 0 {
+                            d.total_bytes = total_bytes;
+                        }
+                        d.speed_bps = speed_bps;
+                        if !route_kind.is_empty() {
+                            d.route_kind = route_kind;
+                        }
+                        d.updated_at_ms = util::now_ms();
+                    }
+                } else if let Some(t) =
+                    s.transfer_tasks.iter_mut().find(|t| t.item_id == transfer_id)
+                {
                     t.transferred_bytes = sent_bytes;
                     if total_bytes > 0 {
                         t.total_bytes = total_bytes;
@@ -438,7 +576,8 @@ fn handle_upload_event(
             route_kind,
             error,
         } => {
-            tr.active.remove(&transfer_id);
+            let removed_entry = tr.active.remove(&transfer_id);
+            let drop_id_opt = removed_entry.and_then(|e| e.drop_id);
             if ok {
                 let completed_sz = total_bytes.max(sent_bytes);
                 tr.burst_done += completed_sz;
@@ -460,7 +599,25 @@ fn handle_upload_event(
                 s.upload_done_bytes = done_sum;
                 s.upload_total_bytes = total_sum;
                 s.upload_route_kind = agg_route;
-                if let Some(t) = s.transfer_tasks.iter_mut().find(|t| t.item_id == transfer_id) {
+                if let Some(did) = drop_id_opt {
+                    if let Some(d) = s.drop_items.iter_mut().find(|d| d.drop_id == did) {
+                        if d.state != "completed" {
+                            d.state = "waiting".to_string();
+                        }
+                        d.transferred_bytes = if ok {
+                            total_bytes.max(sent_bytes)
+                        } else {
+                            sent_bytes
+                        };
+                        d.speed_bps = 0;
+                        if !route_kind.is_empty() {
+                            d.route_kind = route_kind;
+                        }
+                        d.updated_at_ms = util::now_ms();
+                    }
+                } else if let Some(t) =
+                    s.transfer_tasks.iter_mut().find(|t| t.item_id == transfer_id)
+                {
                     t.state = if ok {
                         "completed".to_string()
                     } else {
@@ -558,6 +715,7 @@ pub fn stop_sync() -> Result<bool> {
     if let Some(session) = prev {
         let _ = session.shutdown_tx.send(true);
         session.trigger_notify.notify_waiters();
+        session.drop_notify.notify_waiters();
         runtime().spawn(async move {
             p2p::clear_conn_pool(&session.conn_pool).await;
             session.endpoint.close().await;
@@ -569,6 +727,8 @@ pub fn stop_sync() -> Result<bool> {
         let seq = s.library_changed_seq;
         let rev = s.remote_state_revision;
         let key_hex = s.iroh_secret_key_hex.clone();
+        let kept_drops = s.drop_items.clone();
+        let drop_seq = s.latest_incoming_drop_seq;
         *s = SyncStatusSnapshot {
             running: false,
             phase: "disconnected".to_string(),
@@ -576,6 +736,8 @@ pub fn stop_sync() -> Result<bool> {
             iroh_secret_key_hex: key_hex,
             library_changed_seq: seq,
             remote_state_revision: rev,
+            drop_items: kept_drops,
+            latest_incoming_drop_seq: drop_seq,
             ..Default::default()
         };
     });
@@ -587,6 +749,7 @@ pub fn trigger_sync_now() -> bool {
     if let Ok(slot) = session_slot().lock() {
         if let Some(session) = slot.as_ref() {
             session.trigger_notify.notify_one();
+            session.drop_notify.notify_one();
             return true;
         }
     }
@@ -613,6 +776,7 @@ pub fn notify_network_changed() -> bool {
             let _ = tokio::time::timeout(Duration::from_secs(3), sess_bg.endpoint.online()).await;
             sess_bg.reconnect_notify.notify_one();
             sess_bg.trigger_notify.notify_one();
+            sess_bg.drop_notify.notify_one();
         });
         return true;
     }
@@ -694,14 +858,22 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let trigger_notify = Arc::new(Notify::new());
+        let drop_notify = Arc::new(Notify::new());
         let reconnect_notify = Arc::new(Notify::new());
         let device_name_lock = Arc::new(Mutex::new(config_for_rt.device_name.clone()));
         let trusted_peers = Arc::new(RwLock::new(HashSet::<String>::new()));
         let peer_names = Arc::new(std::sync::RwLock::new(HashMap::<String, String>::new()));
         let upload_tracker = Arc::new(Mutex::new(UploadTracker::default()));
+        let download_tracker = Arc::new(Mutex::new(DownloadTracker::default()));
         p2p::cleanup_stale_tmp(Path::new(&config_for_rt.library_root));
         let manifest = load_local_manifest(&config_for_rt.config_dir);
         let manifest_lock = Arc::new(Mutex::new(manifest));
+        let drop_history = quick_drop::load_drop_history(&config_for_rt.config_dir);
+        quick_drop::cleanup_orphan_outbox_blobs(
+            Path::new(&config_for_rt.library_root),
+            &drop_history,
+        );
+        let drop_history_lock = Arc::new(Mutex::new(drop_history.clone()));
 
         update_status(|s| {
             s.running = true;
@@ -712,6 +884,7 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
             s.active_transfer = None;
             s.last_error = None;
             s.warning = None;
+            s.drop_items = drop_history;
             s.active_download_count = 0;
             s.active_upload_count = 0;
             s.download_done_bytes = 0;
@@ -731,9 +904,12 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
             http,
             shutdown_tx,
             trigger_notify: trigger_notify.clone(),
+            drop_notify: drop_notify.clone(),
             reconnect_notify,
             device_name_lock,
             manifest_lock,
+            drop_history_lock,
+            download_tracker,
             endpoint: endpoint.clone(),
             conn_pool: p2p::new_conn_pool(),
             allow_rejoin_once: AtomicBool::new(config_for_rt.force_rejoin),
@@ -762,6 +938,14 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
         let mut ws_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             run_ws_loop(ws_session, &mut ws_shutdown).await;
+        });
+
+        // Spawn dedicated Quick Drop loop (never blocked by large library sync transfers!)
+        let drop_session = session.clone();
+        let drop_trusted = trusted_peers.clone();
+        let mut drop_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            run_drop_loop(drop_session, drop_trusted, &mut drop_shutdown).await;
         });
 
         // Spawn main reconciliation + P2P sync loop
@@ -794,8 +978,9 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
             }
         });
 
-        // Trigger first immediate sync pass
+        // Trigger first immediate sync & drop pass
         trigger_notify.notify_one();
+        drop_notify.notify_one();
 
         Ok(get_status())
     })
@@ -932,9 +1117,411 @@ pub fn remove_device(device_id: String) -> Result<bool> {
     if let Ok(slot) = session_slot().lock() {
         if let Some(sess) = slot.as_ref() {
             sess.trigger_notify.notify_one();
+            sess.drop_notify.notify_one();
         }
     }
     Ok(true)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Quick Drop (AiO 互传) — Zero-Cloud-Storage E2EE Staging & History APIs
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn publish_drop_items_to_status(items: &[DropTransferItem]) {
+    let mut sorted = items.to_vec();
+    quick_drop::sort_and_trim_history(&mut sorted);
+    update_status(|s| {
+        // Preserve any transient incoming waiting/transferring items not yet persisted in history
+        let mut merged = sorted;
+        for existing in &s.drop_items {
+            if existing.direction == "incoming"
+                && (existing.state == "waiting" || existing.state == "transferring")
+                && !merged.iter().any(|m| m.drop_id == existing.drop_id)
+            {
+                merged.push(existing.clone());
+            }
+        }
+        quick_drop::sort_and_trim_history(&mut merged);
+        s.drop_items = merged;
+    });
+}
+
+pub fn load_drop_history_snapshot(config_dir: &str) -> Vec<DropTransferItem> {
+    let running_items = get_status().drop_items;
+    if !running_items.is_empty() {
+        return running_items;
+    }
+    let loaded = quick_drop::load_drop_history(config_dir);
+    update_status(|s| {
+        if s.drop_items.is_empty() && !loaded.is_empty() {
+            s.drop_items = loaded.clone();
+        }
+    });
+    loaded
+}
+
+fn current_device_name(session: &ActiveSession) -> String {
+    session
+        .device_name_lock
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| session.config.device_name.clone())
+}
+
+fn resolve_device_names(target_ids: &[String]) -> Vec<String> {
+    let devices = get_status().devices;
+    target_ids
+        .iter()
+        .map(|tid| {
+            devices
+                .iter()
+                .find(|d| d.device_id == *tid)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "其他设备".to_string())
+        })
+        .collect()
+}
+
+pub fn drop_send_text(target_device_ids: Vec<String>, text: String) -> Result<DropTransferItem> {
+    if text.trim().is_empty() {
+        return Err(anyhow!("发送内容不能为空"));
+    }
+    let session = {
+        let slot = session_slot()
+            .lock()
+            .map_err(|_| anyhow!("同步锁状态异常"))?;
+        slot.clone()
+    }
+    .ok_or_else(|| anyhow!("请先在设置中连接私有云后再使用 AiO 互传"))?;
+
+    let drop_id = quick_drop::generate_drop_id();
+    let lib_root = PathBuf::from(&session.config.library_root);
+    let now = util::now_ms();
+    let bytes = text.as_bytes();
+    let is_inline = bytes.len() <= quick_drop::MAX_INLINE_TEXT_BYTES;
+
+    let (kind, title, local_path, size_bytes, enc_meta, staged_blob) = if is_inline {
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        let meta = quick_drop::DecryptedDropMeta {
+            filename: String::new(),
+            kind: "text".to_string(),
+            size_bytes: bytes.len() as u64,
+            content_hash: hash,
+            text_body: Some(text.clone()),
+            outbox_rel_path: String::new(),
+        };
+        let enc = crypto::encrypt_json(&session.config.family_key, &meta)?;
+        (
+            "text".to_string(),
+            quick_drop::make_text_preview_title(&text),
+            None,
+            bytes.len() as u64,
+            enc,
+            false,
+        )
+    } else {
+        // Large text paste (> 64KB): stage automatically as a UTF-8 .txt file via P2P outbox
+        let fname = format!("文本片段_{}.txt", now);
+        let (sz, hash, _) = quick_drop::stage_bytes_to_outbox(&lib_root, &drop_id, bytes)?;
+        let rel = quick_drop::outbox_rel_path(&drop_id);
+        let meta = quick_drop::DecryptedDropMeta {
+            filename: fname.clone(),
+            kind: "file".to_string(),
+            size_bytes: sz,
+            content_hash: hash,
+            text_body: None,
+            outbox_rel_path: rel,
+        };
+        let enc = crypto::encrypt_json(&session.config.family_key, &meta)?;
+        ("file".to_string(), fname, None, sz, enc, true)
+    };
+
+    let req_body = CreateDropReqWire {
+        drop_id: drop_id.clone(),
+        from_device_id: session.config.device_id.clone(),
+        target_device_ids,
+        kind: kind.clone(),
+        enc_meta,
+        size_bytes,
+    };
+    let url = format!("{}/api/v1/drop/create", session.config.server_url);
+    let bearer = format!("Bearer {}", session.auth_token);
+
+    let created_res: Result<DropRecordWire> = runtime().block_on(async {
+        let resp = session
+            .http_client()
+            .post(&url)
+            .header("Authorization", bearer)
+            .json(&req_body)
+            .send()
+            .await?;
+        if resp.status() == reqwest::StatusCode::BAD_REQUEST {
+            return Err(anyhow!("当前房间暂无可接收的其他已配对设备"));
+        }
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(anyhow!("私有云服务端尚未升级至支持互传的版本（需 v0.4.0+）"));
+        }
+        if !resp.status().is_success() {
+            return Err(anyhow!("发起互传失败: HTTP {}", resp.status().as_u16()));
+        }
+        Ok(resp.json::<DropRecordWire>().await?)
+    });
+
+    let rec = match created_res {
+        Ok(r) => r,
+        Err(e) => {
+            if staged_blob {
+                quick_drop::remove_outbox_blob(&lib_root, &drop_id);
+            }
+            return Err(e);
+        }
+    };
+
+    let target_names = resolve_device_names(&rec.target_device_ids);
+    let item = DropTransferItem {
+        drop_id: rec.drop_id,
+        direction: "outgoing".to_string(),
+        kind,
+        title,
+        text_content: if is_inline { Some(text) } else { None },
+        local_path,
+        from_device_id: session.config.device_id.clone(),
+        from_device_name: current_device_name(&session),
+        target_device_ids: rec.target_device_ids,
+        target_device_names: target_names,
+        acked_device_ids: rec.acked_device_ids,
+        state: "waiting".to_string(),
+        transferred_bytes: if is_inline { size_bytes } else { 0 },
+        total_bytes: size_bytes,
+        speed_bps: 0,
+        route_kind: String::new(),
+        error: None,
+        created_at_ms: rec.created_at_ms.max(now),
+        updated_at_ms: now,
+    };
+
+    if let Ok(mut hist) = session.drop_history_lock.lock() {
+        hist.retain(|x| x.drop_id != item.drop_id);
+        hist.insert(0, item.clone());
+        quick_drop::save_drop_history(&session.config.config_dir, &hist);
+        publish_drop_items_to_status(&hist);
+    }
+    session.drop_notify.notify_one();
+    Ok(item)
+}
+
+pub fn drop_send_files(
+    target_device_ids: Vec<String>,
+    abs_paths: Vec<String>,
+) -> Result<Vec<DropTransferItem>> {
+    let session = {
+        let slot = session_slot()
+            .lock()
+            .map_err(|_| anyhow!("同步锁状态异常"))?;
+        slot.clone()
+    }
+    .ok_or_else(|| anyhow!("请先在设置中连接私有云后再使用 AiO 互传"))?;
+
+    let valid_files: Vec<PathBuf> = abs_paths
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .collect();
+    if valid_files.is_empty() {
+        return Err(anyhow!("未找到可发送的有效文件（暂不支持直接发送文件夹）"));
+    }
+
+    let lib_root = PathBuf::from(&session.config.library_root);
+    let self_name = current_device_name(&session);
+    let url = format!("{}/api/v1/drop/create", session.config.server_url);
+    let bearer = format!("Bearer {}", session.auth_token);
+
+    let mut created_items = Vec::with_capacity(valid_files.len());
+
+    for src_path in valid_files {
+        let drop_id = quick_drop::generate_drop_id();
+        let raw_name = src_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".to_string());
+        let safe_name = quick_drop::sanitize_drop_filename(&raw_name);
+        let kind = if util::is_image_ext(&src_path) {
+            "image".to_string()
+        } else {
+            "file".to_string()
+        };
+
+        let (size_bytes, content_hash, _) =
+            quick_drop::stage_file_to_outbox(&lib_root, &drop_id, &src_path)?;
+        let outbox_rel = quick_drop::outbox_rel_path(&drop_id);
+        let meta = quick_drop::DecryptedDropMeta {
+            filename: safe_name.clone(),
+            kind: kind.clone(),
+            size_bytes,
+            content_hash,
+            text_body: None,
+            outbox_rel_path: outbox_rel,
+        };
+        let enc_meta = match crypto::encrypt_json(&session.config.family_key, &meta) {
+            Ok(enc) => enc,
+            Err(e) => {
+                quick_drop::remove_outbox_blob(&lib_root, &drop_id);
+                return Err(e);
+            }
+        };
+
+        let req_body = CreateDropReqWire {
+            drop_id: drop_id.clone(),
+            from_device_id: session.config.device_id.clone(),
+            target_device_ids: target_device_ids.clone(),
+            kind: kind.clone(),
+            enc_meta,
+            size_bytes,
+        };
+
+        let rec_res: Result<DropRecordWire> = runtime().block_on(async {
+            let resp = session
+                .http_client()
+                .post(&url)
+                .header("Authorization", &bearer)
+                .json(&req_body)
+                .send()
+                .await?;
+            if resp.status() == reqwest::StatusCode::BAD_REQUEST {
+                return Err(anyhow!("当前房间暂无可接收的其他已配对设备"));
+            }
+            if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                return Err(anyhow!("私有云服务端尚未升级至支持互传的版本（需 v0.4.0+）"));
+            }
+            if !resp.status().is_success() {
+                return Err(anyhow!("发起互传失败: HTTP {}", resp.status().as_u16()));
+            }
+            Ok(resp.json::<DropRecordWire>().await?)
+        });
+
+        let rec = match rec_res {
+            Ok(r) => r,
+            Err(e) => {
+                quick_drop::remove_outbox_blob(&lib_root, &drop_id);
+                return Err(e);
+            }
+        };
+
+        let now = util::now_ms();
+        let target_names = resolve_device_names(&rec.target_device_ids);
+        let item = DropTransferItem {
+            drop_id: rec.drop_id,
+            direction: "outgoing".to_string(),
+            kind,
+            title: safe_name,
+            text_content: None,
+            local_path: Some(src_path.to_string_lossy().to_string()),
+            from_device_id: session.config.device_id.clone(),
+            from_device_name: self_name.clone(),
+            target_device_ids: rec.target_device_ids,
+            target_device_names: target_names,
+            acked_device_ids: rec.acked_device_ids,
+            state: "waiting".to_string(),
+            transferred_bytes: 0,
+            total_bytes: size_bytes,
+            speed_bps: 0,
+            route_kind: String::new(),
+            error: None,
+            created_at_ms: rec.created_at_ms.max(now),
+            updated_at_ms: now,
+        };
+
+        if let Ok(mut hist) = session.drop_history_lock.lock() {
+            hist.retain(|x| x.drop_id != item.drop_id);
+            hist.insert(0, item.clone());
+            quick_drop::save_drop_history(&session.config.config_dir, &hist);
+            publish_drop_items_to_status(&hist);
+        }
+        created_items.push(item);
+    }
+
+    session.drop_notify.notify_one();
+    Ok(created_items)
+}
+
+pub fn drop_cancel(drop_id: String) -> Result<bool> {
+    let clean_id = drop_id.trim().to_string();
+    if clean_id.is_empty() {
+        return Ok(false);
+    }
+    let session = {
+        let slot = session_slot()
+            .lock()
+            .map_err(|_| anyhow!("同步锁状态异常"))?;
+        slot.clone()
+    };
+
+    if let Some(session) = session {
+        let url = format!("{}/api/v1/drop/cancel", session.config.server_url);
+        let bearer = format!("Bearer {}", session.auth_token);
+        let body = CancelDropReqWire {
+            drop_id: clean_id.clone(),
+            device_id: session.config.device_id.clone(),
+        };
+        let _ = runtime().block_on(async {
+            let _ = session
+                .http_client()
+                .post(&url)
+                .header("Authorization", bearer)
+                .json(&body)
+                .send()
+                .await;
+        });
+
+        quick_drop::remove_outbox_blob(Path::new(&session.config.library_root), &clean_id);
+        if let Ok(mut hist) = session.drop_history_lock.lock() {
+            hist.retain(|x| x.drop_id != clean_id);
+            quick_drop::save_drop_history(&session.config.config_dir, &hist);
+            publish_drop_items_to_status(&hist);
+        }
+        update_status(|s| {
+            s.drop_items.retain(|x| x.drop_id != clean_id);
+        });
+        session.drop_notify.notify_one();
+        return Ok(true);
+    }
+
+    update_status(|s| {
+        s.drop_items.retain(|x| x.drop_id != clean_id);
+    });
+    Ok(true)
+}
+
+pub fn drop_clear_history(config_dir: &str, drop_id: Option<String>) -> bool {
+    let target = drop_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let session = session_slot().lock().ok().and_then(|s| s.clone());
+    if let Some(sess) = session {
+        if let Ok(mut hist) = sess.drop_history_lock.lock() {
+            if let Some(ref tid) = target {
+                hist.retain(|x| {
+                    x.drop_id != *tid || x.state == "waiting" || x.state == "transferring"
+                });
+            } else {
+                hist.retain(|x| x.state == "waiting" || x.state == "transferring");
+            }
+            quick_drop::save_drop_history(&sess.config.config_dir, &hist);
+            publish_drop_items_to_status(&hist);
+            return true;
+        }
+    }
+
+    let mut disk_hist = quick_drop::load_drop_history(config_dir);
+    if let Some(ref tid) = target {
+        disk_hist.retain(|x| x.drop_id != *tid);
+    } else {
+        disk_hist.retain(|x| x.state == "waiting" || x.state == "transferring");
+    }
+    quick_drop::save_drop_history(config_dir, &disk_hist);
+    publish_drop_items_to_status(&disk_hist);
+    true
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -944,6 +1531,7 @@ pub fn remove_device(device_id: String) -> Result<bool> {
 fn revoke_self_session(session: &Arc<ActiveSession>) {
     let _ = session.shutdown_tx.send(true);
     session.trigger_notify.notify_waiters();
+    session.drop_notify.notify_waiters();
     if let Ok(mut slot) = session_slot().lock() {
         if let Some(cur) = slot.as_ref() {
             if Arc::ptr_eq(cur, session) {
@@ -1092,8 +1680,9 @@ async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Recei
                         s.phase = "idle".to_string();
                     }
                 });
-                // Trigger sync immediately once online
+                // Trigger sync & drop immediately once online
                 session.trigger_notify.notify_one();
+                session.drop_notify.notify_one();
 
                 let (mut writer, mut reader) = ws_stream.split();
                 let mut ping_interval = tokio::time::interval(Duration::from_secs(15));
@@ -1136,8 +1725,19 @@ async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Recei
                                             revoke_self_session(&session);
                                             return;
                                         }
-                                        if !is_self_ev || ev.event == "device_online" || ev.event == "device_offline" {
+                                        if ev.event == "drop_updated" {
+                                            session.drop_notify.notify_one();
+                                        } else if !is_self_ev
+                                            || ev.event == "device_online"
+                                            || ev.event == "device_offline"
+                                        {
                                             session.trigger_notify.notify_one();
+                                            if ev.event == "device_online"
+                                                || ev.event == "device_updated"
+                                                || ev.event == "device_removed"
+                                            {
+                                                session.drop_notify.notify_one();
+                                            }
                                         }
                                     }
                                 }
@@ -1178,6 +1778,448 @@ async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Recei
         }
         backoff_secs = (backoff_secs * 2).min(30);
     }
+}
+
+async fn run_drop_loop(
+    session: Arc<ActiveSession>,
+    trusted_peers: Arc<RwLock<HashSet<String>>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    let mut periodic = tokio::time::interval(Duration::from_secs(25));
+    periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => { break; }
+            _ = session.drop_notify.notified() => {}
+            _ = periodic.tick() => {}
+        }
+
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let _ = perform_drop_cycle(&session, &trusted_peers).await;
+    }
+}
+
+async fn ack_drop_on_server(session: &ActiveSession, drop_id: &str) {
+    let url = format!("{}/api/v1/drop/ack", session.config.server_url);
+    let bearer = format!("Bearer {}", session.auth_token);
+    let body = AckDropReqWire {
+        drop_id: drop_id.to_string(),
+        device_id: session.config.device_id.clone(),
+    };
+    let _ = session
+        .http_client()
+        .post(&url)
+        .header("Authorization", bearer)
+        .json(&body)
+        .send()
+        .await;
+}
+
+async fn perform_drop_cycle(
+    session: &Arc<ActiveSession>,
+    trusted_peers: &Arc<RwLock<HashSet<String>>>,
+) -> Result<()> {
+    let cfg = &session.config;
+    let lib_root = PathBuf::from(&cfg.library_root);
+
+    let resp = session
+        .http_client()
+        .get(format!("{}/api/v1/drop/list", cfg.server_url))
+        .header("Authorization", format!("Bearer {}", session.auth_token))
+        .send()
+        .await?;
+
+    // Gracefully skip if connected to an older coordinator (< v0.4.0) without drop endpoints.
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(());
+    }
+    if !resp.status().is_success() {
+        return Ok(());
+    }
+    let payload: DropListResponseWire = resp.json().await?;
+
+    let mut device_name_map: HashMap<String, String> = HashMap::new();
+    let mut online_peer_addrs: HashMap<String, String> = HashMap::new();
+    {
+        let mut peer_set = trusted_peers.write().await;
+        for dev in &payload.devices {
+            if !dev.node_id.is_empty() {
+                peer_set.insert(dev.node_id.clone());
+            }
+        }
+    }
+    for dev in &payload.devices {
+        let name = crypto::decrypt_str(&cfg.family_key, &dev.enc_name)
+            .unwrap_or_else(|_| "未知设备".to_string());
+        device_name_map.insert(dev.device_id.clone(), name);
+        if dev.online && dev.device_id != cfg.device_id {
+            if let Ok(plain_addr) = crypto::decrypt_str(&cfg.family_key, &dev.iroh_addr_json) {
+                online_peer_addrs.insert(dev.device_id.clone(), plain_addr);
+            } else if dev.iroh_addr_json.trim_start().starts_with('{') {
+                online_peer_addrs.insert(dev.device_id.clone(), dev.iroh_addr_json.clone());
+            }
+        }
+    }
+
+    let server_map: HashMap<String, &DropRecordWire> = payload
+        .drops
+        .iter()
+        .map(|d| (d.drop_id.clone(), d))
+        .collect();
+
+    // 1. Reconcile outgoing drops: sync ACKs & auto-purge outbox blobs once server purges completed drops!
+    let mut missing_blob_cancels: Vec<String> = Vec::new();
+    {
+        if let Ok(mut hist) = session.drop_history_lock.lock() {
+            let mut dirty = false;
+            let now = util::now_ms();
+            for item in hist.iter_mut() {
+                if item.direction != "outgoing"
+                    || (item.state != "waiting" && item.state != "transferring")
+                {
+                    continue;
+                }
+                if let Some(srv) = server_map.get(&item.drop_id) {
+                    let next_names: Vec<String> = srv
+                        .target_device_ids
+                        .iter()
+                        .map(|id| {
+                            device_name_map
+                                .get(id)
+                                .cloned()
+                                .unwrap_or_else(|| "其他设备".to_string())
+                        })
+                        .collect();
+                    if item.acked_device_ids != srv.acked_device_ids
+                        || item.target_device_ids != srv.target_device_ids
+                    {
+                        item.acked_device_ids = srv.acked_device_ids.clone();
+                        item.target_device_ids = srv.target_device_ids.clone();
+                        item.target_device_names = next_names;
+                        item.updated_at_ms = now;
+                        dirty = true;
+                    }
+                    // Guard against manually deleted outbox blob on disk
+                    if item.kind != "text"
+                        && !quick_drop::outbox_abs_path(&lib_root, &item.drop_id).is_file()
+                    {
+                        item.state = "failed".to_string();
+                        item.error = Some("本地暂存文件已被清理，请重新发送".to_string());
+                        item.updated_at_ms = now;
+                        missing_blob_cancels.push(item.drop_id.clone());
+                        dirty = true;
+                    }
+                } else {
+                    // Server purged this drop -> every target device confirmed receipt!
+                    // Immediately delete our local outbox copy so zero duplicate disk space remains.
+                    quick_drop::remove_outbox_blob(&lib_root, &item.drop_id);
+                    item.state = "completed".to_string();
+                    item.transferred_bytes = item.total_bytes;
+                    item.acked_device_ids = item.target_device_ids.clone();
+                    item.speed_bps = 0;
+                    item.error = None;
+                    item.updated_at_ms = now;
+                    dirty = true;
+                }
+            }
+            if dirty {
+                quick_drop::save_drop_history(&cfg.config_dir, &hist);
+                publish_drop_items_to_status(&hist);
+            }
+        }
+    }
+
+    for cancel_id in missing_blob_cancels {
+        let _ = session
+            .http_client()
+            .post(format!("{}/api/v1/drop/cancel", cfg.server_url))
+            .header("Authorization", format!("Bearer {}", session.auth_token))
+            .json(&CancelDropReqWire {
+                drop_id: cancel_id,
+                device_id: cfg.device_id.clone(),
+            })
+            .send()
+            .await;
+    }
+
+    // 2. Collect incoming pending drops addressed to this device
+    let incoming_records: Vec<&DropRecordWire> = payload
+        .drops
+        .iter()
+        .filter(|d| {
+            d.from_device_id != cfg.device_id
+                && d.target_device_ids.iter().any(|t| t == &cfg.device_id)
+                && !d.acked_device_ids.iter().any(|a| a == &cfg.device_id)
+        })
+        .collect();
+
+    let active_incoming_ids: HashSet<&str> = incoming_records
+        .iter()
+        .map(|d| d.drop_id.as_str())
+        .collect();
+
+    // Drop any transient incoming waiting cards whose sender canceled them remotely
+    update_status(|s| {
+        s.drop_items.retain(|item| {
+            !(item.direction == "incoming"
+                && item.state == "waiting"
+                && !active_incoming_ids.contains(item.drop_id.as_str()))
+        });
+    });
+
+    // 3. Process each incoming drop (inline text immediately, files/images via pooled P2P/Relay)
+    for rec in incoming_records {
+        let already_completed = session
+            .drop_history_lock
+            .lock()
+            .ok()
+            .map(|h| {
+                h.iter()
+                    .any(|x| x.drop_id == rec.drop_id && x.state == "completed")
+            })
+            .unwrap_or(false);
+        if already_completed {
+            ack_drop_on_server(session, &rec.drop_id).await;
+            continue;
+        }
+
+        let Ok(meta) =
+            crypto::decrypt_json::<quick_drop::DecryptedDropMeta>(&cfg.family_key, &rec.enc_meta)
+        else {
+            continue;
+        };
+
+        let from_name = device_name_map
+            .get(&rec.from_device_id)
+            .cloned()
+            .unwrap_or_else(|| "其他设备".to_string());
+        let self_name = current_device_name(session);
+        let now = util::now_ms();
+
+        // 3a. Inline encrypted text/link -> instant delivery even if sender went offline!
+        if meta.kind == "text" {
+            let text_body = meta.text_body.unwrap_or_default();
+            let completed_item = DropTransferItem {
+                drop_id: rec.drop_id.clone(),
+                direction: "incoming".to_string(),
+                kind: "text".to_string(),
+                title: quick_drop::make_text_preview_title(&text_body),
+                text_content: Some(text_body),
+                local_path: None,
+                from_device_id: rec.from_device_id.clone(),
+                from_device_name: from_name,
+                target_device_ids: vec![cfg.device_id.clone()],
+                target_device_names: vec![self_name],
+                acked_device_ids: vec![cfg.device_id.clone()],
+                state: "completed".to_string(),
+                transferred_bytes: meta.size_bytes,
+                total_bytes: meta.size_bytes,
+                speed_bps: 0,
+                route_kind: String::new(),
+                error: None,
+                created_at_ms: rec.created_at_ms,
+                updated_at_ms: now,
+            };
+
+            if let Ok(mut hist) = session.drop_history_lock.lock() {
+                hist.retain(|x| x.drop_id != completed_item.drop_id);
+                hist.insert(0, completed_item);
+                quick_drop::save_drop_history(&cfg.config_dir, &hist);
+                publish_drop_items_to_status(&hist);
+            }
+            update_status(|s| {
+                s.latest_incoming_drop_seq += 1;
+            });
+            ack_drop_on_server(session, &rec.drop_id).await;
+            continue;
+        }
+
+        // 3b. Image / File -> pull directly from sender's staged outbox via pooled iroh P2P/Relay
+        let display_name = quick_drop::sanitize_drop_filename(&meta.filename);
+        let Some(sender_addr) = online_peer_addrs.get(&rec.from_device_id) else {
+            // Sender is currently offline: show clean waiting card
+            let waiting_item = DropTransferItem {
+                drop_id: rec.drop_id.clone(),
+                direction: "incoming".to_string(),
+                kind: meta.kind.clone(),
+                title: display_name,
+                text_content: None,
+                local_path: None,
+                from_device_id: rec.from_device_id.clone(),
+                from_device_name: from_name,
+                target_device_ids: vec![cfg.device_id.clone()],
+                target_device_names: vec![self_name],
+                acked_device_ids: rec.acked_device_ids.clone(),
+                state: "waiting".to_string(),
+                transferred_bytes: 0,
+                total_bytes: meta.size_bytes.max(rec.size_bytes),
+                speed_bps: 0,
+                route_kind: String::new(),
+                error: None,
+                created_at_ms: rec.created_at_ms,
+                updated_at_ms: now,
+            };
+            update_status(|s| {
+                s.drop_items.retain(|x| x.drop_id != waiting_item.drop_id);
+                s.drop_items.insert(0, waiting_item);
+                quick_drop::sort_and_trim_history(&mut s.drop_items);
+            });
+            continue;
+        };
+
+        let Ok(final_dest) = quick_drop::allocate_unique_inbox_path(&lib_root, &display_name)
+        else {
+            continue;
+        };
+        let final_filename = final_dest
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| display_name.clone());
+        let expected_size = meta.size_bytes.max(rec.size_bytes);
+        let remote_rel = if meta.outbox_rel_path.is_empty() {
+            quick_drop::outbox_rel_path(&rec.drop_id)
+        } else {
+            meta.outbox_rel_path.clone()
+        };
+
+        let active_card = DropTransferItem {
+            drop_id: rec.drop_id.clone(),
+            direction: "incoming".to_string(),
+            kind: meta.kind.clone(),
+            title: final_filename.clone(),
+            text_content: None,
+            local_path: None,
+            from_device_id: rec.from_device_id.clone(),
+            from_device_name: from_name.clone(),
+            target_device_ids: vec![cfg.device_id.clone()],
+            target_device_names: vec![self_name.clone()],
+            acked_device_ids: rec.acked_device_ids.clone(),
+            state: "transferring".to_string(),
+            transferred_bytes: 0,
+            total_bytes: expected_size,
+            speed_bps: 0,
+            route_kind: String::new(),
+            error: None,
+            created_at_ms: rec.created_at_ms,
+            updated_at_ms: now,
+        };
+        update_status(|s| {
+            s.drop_items.retain(|x| x.drop_id != active_card.drop_id);
+            s.drop_items.insert(0, active_card);
+            quick_drop::sort_and_trim_history(&mut s.drop_items);
+        });
+
+        if let Ok(mut tr) = session.download_tracker.lock() {
+            tr.drop_active.insert(
+                rec.drop_id.clone(),
+                ActiveDropDownload {
+                    done_bytes: 0,
+                    total_bytes: expected_size,
+                    route_kind: String::new(),
+                },
+            );
+        }
+        apply_download_tracker_to_status(&session.download_tracker);
+
+        let drop_id_cb = rec.drop_id.clone();
+        let dl_tracker_cb = session.download_tracker.clone();
+        let pull_res = p2p::pull_file_to_dest(
+            &session.endpoint,
+            &session.conn_pool,
+            sender_addr,
+            &lib_root,
+            &remote_rel,
+            &final_dest,
+            &meta.content_hash,
+            |done_bytes, total_bytes, speed_bps, route_kind| {
+                if let Ok(mut tr) = dl_tracker_cb.lock() {
+                    if let Some(slot) = tr.drop_active.get_mut(&drop_id_cb) {
+                        slot.done_bytes = done_bytes;
+                        if total_bytes > 0 {
+                            slot.total_bytes = total_bytes;
+                        }
+                        if !route_kind.is_empty() {
+                            slot.route_kind = route_kind.to_string();
+                        }
+                    }
+                }
+                apply_download_tracker_to_status(&dl_tracker_cb);
+                update_status(|s| {
+                    if let Some(d) = s.drop_items.iter_mut().find(|d| d.drop_id == drop_id_cb) {
+                        d.state = "transferring".to_string();
+                        d.transferred_bytes = done_bytes;
+                        if total_bytes > 0 {
+                            d.total_bytes = total_bytes;
+                        }
+                        d.speed_bps = speed_bps;
+                        if !route_kind.is_empty() {
+                            d.route_kind = route_kind.to_string();
+                        }
+                        d.updated_at_ms = util::now_ms();
+                    }
+                });
+            },
+        )
+        .await;
+
+        if let Ok(mut tr) = session.download_tracker.lock() {
+            tr.drop_active.remove(&rec.drop_id);
+        }
+        apply_download_tracker_to_status(&session.download_tracker);
+
+        match pull_res {
+            Ok(route_kind) => {
+                let completed_item = DropTransferItem {
+                    drop_id: rec.drop_id.clone(),
+                    direction: "incoming".to_string(),
+                    kind: meta.kind.clone(),
+                    title: final_filename,
+                    text_content: None,
+                    local_path: Some(final_dest.to_string_lossy().to_string()),
+                    from_device_id: rec.from_device_id.clone(),
+                    from_device_name: from_name,
+                    target_device_ids: vec![cfg.device_id.clone()],
+                    target_device_names: vec![self_name],
+                    acked_device_ids: vec![cfg.device_id.clone()],
+                    state: "completed".to_string(),
+                    transferred_bytes: expected_size,
+                    total_bytes: expected_size,
+                    speed_bps: 0,
+                    route_kind,
+                    error: None,
+                    created_at_ms: rec.created_at_ms,
+                    updated_at_ms: util::now_ms(),
+                };
+                if let Ok(mut hist) = session.drop_history_lock.lock() {
+                    hist.retain(|x| x.drop_id != completed_item.drop_id);
+                    hist.insert(0, completed_item);
+                    quick_drop::save_drop_history(&cfg.config_dir, &hist);
+                    publish_drop_items_to_status(&hist);
+                }
+                update_status(|s| {
+                    s.latest_incoming_drop_seq += 1;
+                });
+                ack_drop_on_server(session, &rec.drop_id).await;
+            }
+            Err(e) => {
+                let err_msg = e.to_string();
+                update_status(|s| {
+                    if let Some(d) = s.drop_items.iter_mut().find(|d| d.drop_id == rec.drop_id) {
+                        d.state = "waiting".to_string();
+                        d.speed_bps = 0;
+                        d.error = Some(err_msg);
+                        d.updated_at_ms = util::now_ms();
+                    }
+                });
+            }
+        }
+    }
+
+    Ok(())
 }
 
 async fn run_sync_loop(
@@ -1221,13 +2263,16 @@ async fn run_sync_loop(
             if *shutdown_rx.borrow() {
                 break;
             }
+            if let Ok(mut tr) = session.download_tracker.lock() {
+                tr.lib_active_count = 0;
+                tr.lib_done_bytes = 0;
+                tr.lib_total_bytes = 0;
+                tr.lib_route_kind.clear();
+            }
+            apply_download_tracker_to_status(&session.download_tracker);
             update_status(|s| {
                 s.phase = "error".to_string();
                 s.active_transfer = None;
-                s.active_download_count = 0;
-                s.download_done_bytes = 0;
-                s.download_total_bytes = 0;
-                s.download_route_kind.clear();
                 s.last_error = Some(e.to_string());
             });
         }
@@ -1619,16 +2664,20 @@ async fn perform_sync_cycle(
     let mut batch_download_completed: u64 = 0;
     let mut remaining_downloads: u32 = pull_jobs.len() as u32;
 
+    if let Ok(mut tr) = session.download_tracker.lock() {
+        tr.lib_active_count = remaining_downloads;
+        tr.lib_done_bytes = 0;
+        tr.lib_total_bytes = batch_download_total;
+        tr.lib_route_kind.clear();
+    }
+    apply_download_tracker_to_status(&session.download_tracker);
+
     update_status(|s| {
         s.devices = device_infos.clone();
         s.pending_offline_items = pending_offline.clone();
         if tombstone_mutated {
             s.library_changed_seq += 1;
         }
-        s.active_download_count = remaining_downloads;
-        s.download_done_bytes = 0;
-        s.download_total_bytes = batch_download_total;
-        s.download_route_kind.clear();
 
         // Preserve any active live uploads and up to 25 recently completed items from this session
         let active_uploads: Vec<SyncTransferItem> = s
@@ -1715,9 +2764,12 @@ async fn perform_sync_cycle(
             // Peer exited mid-batch: fail fast in 0ms and move remaining items cleanly to offline queue
             remaining_downloads = remaining_downloads.saturating_sub(1);
             batch_download_total = batch_download_total.saturating_sub(item.size_bytes);
+            if let Ok(mut tr) = session.download_tracker.lock() {
+                tr.lib_active_count = remaining_downloads;
+                tr.lib_total_bytes = batch_download_total.max(batch_download_completed);
+            }
+            apply_download_tracker_to_status(&session.download_tracker);
             update_status(|s| {
-                s.active_download_count = remaining_downloads;
-                s.download_total_bytes = batch_download_total.max(batch_download_completed);
                 if let Some(t) = s.transfer_tasks.iter_mut().find(|t| t.item_id == item.item_id) {
                     t.state = "offline".to_string();
                     t.speed_bps = 0;
@@ -1784,12 +2836,15 @@ async fn perform_sync_cycle(
                         .saturating_sub(orig_item_size)
                         .saturating_add(effective_item_total);
                     let agg_done = base_done.saturating_add(done_bytes);
-                    update_status(|s| {
-                        s.download_done_bytes = agg_done;
-                        s.download_total_bytes = adjusted_batch_total.max(agg_done);
+                    if let Ok(mut tr) = session.download_tracker.lock() {
+                        tr.lib_done_bytes = agg_done;
+                        tr.lib_total_bytes = adjusted_batch_total.max(agg_done);
                         if !route_kind.is_empty() {
-                            s.download_route_kind = route_kind.to_string();
+                            tr.lib_route_kind = route_kind.to_string();
                         }
+                    }
+                    apply_download_tracker_to_status(&session.download_tracker);
+                    update_status(|s| {
                         if let Some(t) =
                             s.transfer_tasks.iter_mut().find(|t| t.item_id == item_id_cb)
                         {
@@ -1852,11 +2907,14 @@ async fn perform_sync_cycle(
             }
 
             // Immediately mark completed & bump library_changed_seq so UI displays this item right away
+            if let Ok(mut tr) = session.download_tracker.lock() {
+                tr.lib_active_count = remaining_downloads;
+                tr.lib_done_bytes = batch_download_completed;
+                tr.lib_total_bytes = batch_download_total.max(batch_download_completed);
+            }
+            apply_download_tracker_to_status(&session.download_tracker);
             update_status(|s| {
                 s.library_changed_seq += 1;
-                s.active_download_count = remaining_downloads;
-                s.download_done_bytes = batch_download_completed;
-                s.download_total_bytes = batch_download_total.max(batch_download_completed);
                 if let Some(t) = s.transfer_tasks.iter_mut().find(|t| t.item_id == item.item_id) {
                     t.state = "completed".to_string();
                     t.transferred_bytes = t.total_bytes.max(item.size_bytes);
@@ -1887,9 +2945,12 @@ async fn perform_sync_cycle(
                 .iter()
                 .all(|(h_id, _, _)| dead_peers.contains(h_id));
             let err_text = last_err_msg.unwrap_or_else(|| "对端响应超时，点击重试".to_string());
+            if let Ok(mut tr) = session.download_tracker.lock() {
+                tr.lib_active_count = remaining_downloads;
+                tr.lib_total_bytes = batch_download_total.max(batch_download_completed);
+            }
+            apply_download_tracker_to_status(&session.download_tracker);
             update_status(|s| {
-                s.active_download_count = remaining_downloads;
-                s.download_total_bytes = batch_download_total.max(batch_download_completed);
                 if let Some(t) = s.transfer_tasks.iter_mut().find(|t| t.item_id == item.item_id) {
                     if all_dead {
                         t.state = "offline".to_string();
@@ -1913,13 +2974,17 @@ async fn perform_sync_cycle(
         }
     }
 
+    if let Ok(mut tr) = session.download_tracker.lock() {
+        tr.lib_active_count = 0;
+        tr.lib_done_bytes = 0;
+        tr.lib_total_bytes = 0;
+        tr.lib_route_kind.clear();
+    }
+    apply_download_tracker_to_status(&session.download_tracker);
+
     update_status(|s| {
         s.phase = "idle".to_string();
         s.active_transfer = None;
-        s.active_download_count = 0;
-        s.download_done_bytes = 0;
-        s.download_total_bytes = 0;
-        s.download_route_kind.clear();
         s.last_sync_ms = util::now_ms();
         s.devices = device_infos;
         s.pending_offline_items = pending_offline;

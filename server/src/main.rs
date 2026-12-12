@@ -80,6 +80,21 @@ pub struct GlobalStateBlob {
     pub delivered_to: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DropRecord {
+    pub drop_id: String,
+    pub from_device_id: String,
+    pub target_device_ids: Vec<String>,
+    /// "text" | "image" | "file"
+    pub kind: String,
+    /// XChaCha20-Poly1305 encrypted JSON metadata (+ inline text body <= 64KB when kind == "text").
+    pub enc_meta: String,
+    pub size_bytes: u64,
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub acked_device_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RoomData {
     pub devices: HashMap<String, DeviceRecord>,
@@ -91,6 +106,9 @@ pub struct RoomData {
     /// Recently revoked device IDs blocked from silent zombie reconnect unless explicitly re-paired.
     #[serde(default)]
     pub revoked_device_ids: HashSet<String>,
+    /// Ephemeral E2EE Quick Drop manifests (zero file bytes stored; purged immediately once all targets ACK).
+    #[serde(default)]
+    pub drops: HashMap<String, DropRecord>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -287,7 +305,18 @@ struct SnapshotResponse {
     devices: Vec<DeviceRecord>,
     items: Vec<CatalogItem>,
     global_state: Option<GlobalStateBlob>,
+    drops: Vec<DropRecord>,
     server_time_ms: i64,
+}
+
+fn sorted_drops(room: &RoomData) -> Vec<DropRecord> {
+    let mut drops: Vec<DropRecord> = room.drops.values().cloned().collect();
+    drops.sort_by(|a, b| {
+        b.created_at_ms
+            .cmp(&a.created_at_ms)
+            .then_with(|| a.drop_id.cmp(&b.drop_id))
+    });
+    drops
 }
 
 fn sorted_devices(room: &RoomData) -> Vec<DeviceRecord> {
@@ -305,6 +334,7 @@ fn build_snapshot(room: &RoomData) -> SnapshotResponse {
         devices: sorted_devices(room),
         items: room.items.values().cloned().collect(),
         global_state: room.global_state.clone(),
+        drops: sorted_drops(room),
         server_time_ms: now_ms(),
     }
 }
@@ -321,6 +351,7 @@ fn build_snapshot_for(room: &RoomData, requester_device_id: &str) -> SnapshotRes
         devices: sorted_devices(room),
         items: room.items.values().cloned().collect(),
         global_state: gs,
+        drops: sorted_drops(room),
         server_time_ms: now_ms(),
     }
 }
@@ -360,11 +391,28 @@ fn purge_acked_tombstones(room: &mut RoomData) -> bool {
     room.items.len() != before
 }
 
+/// Deletes Quick Drop manifests immediately once every still-registered target device has ACKed.
+fn purge_completed_drops(room: &mut RoomData) -> bool {
+    let before = room.drops.len();
+    let devices = &room.devices;
+    room.drops.retain(|_, d| {
+        if d.target_device_ids.is_empty() {
+            return false;
+        }
+        let has_unacked_target = d.target_device_ids.iter().any(|tid| {
+            let exists_or_no_registry = devices.is_empty() || devices.contains_key(tid);
+            exists_or_no_registry && !d.acked_device_ids.iter().any(|a| a == tid)
+        });
+        has_unacked_target
+    });
+    room.drops.len() != before
+}
+
 async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
         "service": "aio-coordinator",
-        "version": "0.3.5",
+        "version": "0.4.0",
         "update_proxy_enabled": state.github_repo.is_some(),
         "time_ms": now_ms(),
     }))
@@ -830,6 +878,12 @@ fn remove_device_from_room(room: &mut RoomData, device_id: &str) -> bool {
     if let Some(gs) = room.global_state.as_mut() {
         gs.delivered_to.retain(|d| d != device_id);
     }
+    room.drops.retain(|_, d| {
+        d.target_device_ids.retain(|t| t != device_id);
+        d.acked_device_ids.retain(|a| a != device_id);
+        // File/image drops cannot be fetched if the sender device itself was permanently removed.
+        !(d.from_device_id == device_id && d.kind != "text")
+    });
     if removed {
         if room.revoked_device_ids.len() >= 200 {
             room.revoked_device_ids.clear();
@@ -838,6 +892,7 @@ fn remove_device_from_room(room: &mut RoomData, device_id: &str) -> bool {
     }
     purge_global_state_if_fully_delivered(room);
     purge_acked_tombstones(room);
+    purge_completed_drops(room);
     removed
 }
 
@@ -1214,6 +1269,253 @@ async fn ack_global_state(
     Ok(StatusCode::OK)
 }
 
+const MAX_DROP_ENC_META_BYTES: usize = 180 * 1024;
+const MAX_PENDING_DROPS_PER_ROOM: usize = 200;
+
+#[derive(Serialize)]
+struct DropListResponse {
+    devices: Vec<DeviceRecord>,
+    drops: Vec<DropRecord>,
+    server_time_ms: i64,
+}
+
+async fn list_drops(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<DropListResponse>, StatusCode> {
+    let room_key = extract_room_token(&headers)?;
+    let guard = state.store.read().await;
+    let room = guard.rooms.get(&room_key).cloned().unwrap_or_default();
+    Ok(Json(DropListResponse {
+        devices: sorted_devices(&room),
+        drops: sorted_drops(&room),
+        server_time_ms: now_ms(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct CreateDropReq {
+    drop_id: String,
+    from_device_id: String,
+    #[serde(default)]
+    target_device_ids: Vec<String>,
+    kind: String,
+    enc_meta: String,
+    #[serde(default)]
+    size_bytes: u64,
+}
+
+fn create_drop_in_room(
+    room: &mut RoomData,
+    req: CreateDropReq,
+) -> Result<DropRecord, StatusCode> {
+    let drop_id = req.drop_id.trim().to_string();
+    let from_id = req.from_device_id.trim().to_string();
+    if drop_id.is_empty()
+        || drop_id.len() > 128
+        || from_id.is_empty()
+        || req.enc_meta.is_empty()
+        || req.enc_meta.len() > MAX_DROP_ENC_META_BYTES
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if room.revoked_device_ids.contains(&from_id) {
+        return Err(StatusCode::GONE);
+    }
+    let kind = match req.kind.trim() {
+        "text" | "image" | "file" => req.kind.trim().to_string(),
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+
+    // Resolve target devices: empty list means "all other registered devices in this room".
+    let mut resolved_targets: Vec<String> = Vec::new();
+    if req.target_device_ids.is_empty() {
+        for dev in sorted_devices(room) {
+            if dev.device_id != from_id {
+                resolved_targets.push(dev.device_id);
+            }
+        }
+    } else {
+        for tid in req.target_device_ids {
+            let clean = tid.trim();
+            if !clean.is_empty()
+                && clean != from_id
+                && (room.devices.is_empty() || room.devices.contains_key(clean))
+                && !resolved_targets.iter().any(|x| x == clean)
+            {
+                resolved_targets.push(clean.to_string());
+            }
+        }
+    }
+    if resolved_targets.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    // Cap pending room drops cleanly so stale abandoned items never grow unbounded.
+    if room.drops.len() >= MAX_PENDING_DROPS_PER_ROOM {
+        let mut oldest: Vec<(String, i64)> = room
+            .drops
+            .iter()
+            .map(|(k, v)| (k.clone(), v.created_at_ms))
+            .collect();
+        oldest.sort_by_key(|(_, ts)| *ts);
+        for (old_id, _) in oldest
+            .into_iter()
+            .take(room.drops.len() + 1 - MAX_PENDING_DROPS_PER_ROOM)
+        {
+            room.drops.remove(&old_id);
+        }
+    }
+
+    let rec = DropRecord {
+        drop_id: drop_id.clone(),
+        from_device_id: from_id,
+        target_device_ids: resolved_targets,
+        kind,
+        enc_meta: req.enc_meta,
+        size_bytes: req.size_bytes,
+        created_at_ms: now_ms(),
+        acked_device_ids: Vec::new(),
+    };
+    room.drops.insert(drop_id, rec.clone());
+    Ok(rec)
+}
+
+async fn create_drop(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateDropReq>,
+) -> Result<Json<DropRecord>, StatusCode> {
+    let room_key = extract_room_token(&headers)?;
+    let from_id = req.from_device_id.clone();
+    let rec = {
+        let mut guard = state.store.write().await;
+        let room = guard.rooms.entry(room_key.clone()).or_default();
+        create_drop_in_room(room, req)?
+    };
+    state.persist().await;
+    state
+        .broadcast_event(
+            &room_key,
+            WsPushEvent {
+                event: "drop_updated".to_string(),
+                device_id: Some(from_id),
+                revision: None,
+                server_time_ms: now_ms(),
+            },
+        )
+        .await;
+    Ok(Json(rec))
+}
+
+#[derive(Deserialize)]
+struct AckDropReq {
+    drop_id: String,
+    device_id: String,
+}
+
+fn ack_drop_in_room(room: &mut RoomData, drop_id: &str, device_id: &str) -> (bool, bool) {
+    let mut changed = false;
+    if let Some(d) = room.drops.get_mut(drop_id) {
+        if !d.acked_device_ids.iter().any(|a| a == device_id) {
+            d.acked_device_ids.push(device_id.to_string());
+            changed = true;
+        }
+    }
+    let purged = purge_completed_drops(room);
+    (changed || purged, purged)
+}
+
+async fn ack_drop(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AckDropReq>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let room_key = extract_room_token(&headers)?;
+    let (changed, purged) = {
+        let mut guard = state.store.write().await;
+        if let Some(room) = guard.rooms.get_mut(&room_key) {
+            ack_drop_in_room(room, req.drop_id.trim(), req.device_id.trim())
+        } else {
+            (false, true)
+        }
+    };
+    if changed {
+        state.persist().await;
+        state
+            .broadcast_event(
+                &room_key,
+                WsPushEvent {
+                    event: "drop_updated".to_string(),
+                    device_id: Some(req.device_id),
+                    revision: None,
+                    server_time_ms: now_ms(),
+                },
+            )
+            .await;
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "purged": purged,
+    })))
+}
+
+#[derive(Deserialize)]
+struct CancelDropReq {
+    drop_id: String,
+    device_id: String,
+}
+
+fn cancel_drop_in_room(room: &mut RoomData, drop_id: &str, device_id: &str) -> bool {
+    let mut changed = false;
+    if let Some(d) = room.drops.get_mut(drop_id) {
+        if d.from_device_id == device_id {
+            room.drops.remove(drop_id);
+            return true;
+        }
+        let prev_len = d.target_device_ids.len();
+        d.target_device_ids.retain(|t| t != device_id);
+        if d.target_device_ids.len() != prev_len {
+            changed = true;
+        }
+    }
+    if purge_completed_drops(room) {
+        changed = true;
+    }
+    changed
+}
+
+async fn cancel_drop(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CancelDropReq>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let room_key = extract_room_token(&headers)?;
+    let changed = {
+        let mut guard = state.store.write().await;
+        if let Some(room) = guard.rooms.get_mut(&room_key) {
+            cancel_drop_in_room(room, req.drop_id.trim(), req.device_id.trim())
+        } else {
+            false
+        }
+    };
+    if changed {
+        state.persist().await;
+        state
+            .broadcast_event(
+                &room_key,
+                WsPushEvent {
+                    event: "drop_updated".to_string(),
+                    device_id: Some(req.device_id),
+                    revision: None,
+                    server_time_ms: now_ms(),
+                },
+            )
+            .await;
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
 #[derive(Deserialize)]
 struct WsQuery {
     token: String,
@@ -1400,6 +1702,10 @@ async fn main() {
         .route("/api/v1/manifest/ack_holder", post(ack_holder))
         .route("/api/v1/state/push", post(push_global_state))
         .route("/api/v1/state/ack", post(ack_global_state))
+        .route("/api/v1/drop/list", get(list_drops))
+        .route("/api/v1/drop/create", post(create_drop))
+        .route("/api/v1/drop/ack", post(ack_drop))
+        .route("/api/v1/drop/cancel", post(cancel_drop))
         .route("/api/v1/update/latest", get(get_latest_update))
         .route("/api/v1/update/download/{platform}", get(download_update))
         .route("/api/v1/ws", get(ws_handler))
@@ -1624,5 +1930,75 @@ mod tests {
         assert_eq!(item.revision, 3);
         assert_eq!(item.content_hash, "new_hash");
         assert_eq!(item.holders, vec!["dev_pc".to_string()]);
+    }
+
+    #[test]
+    fn quick_drop_lifecycle_purges_immediately_on_final_ack_and_cancel() {
+        let mut room = RoomData::default();
+        room.devices.insert("pc_1".into(), mk_dev("pc_1"));
+        room.devices.insert("phone_1".into(), mk_dev("phone_1"));
+        room.devices.insert("tablet_1".into(), mk_dev("tablet_1"));
+
+        // 1. Broadcast to all other devices (empty target list -> resolves to phone_1 & tablet_1)
+        let rec = create_drop_in_room(
+            &mut room,
+            CreateDropReq {
+                drop_id: "drp_1".into(),
+                from_device_id: "pc_1".into(),
+                target_device_ids: vec![],
+                kind: "image".into(),
+                enc_meta: "ciphertext_meta".into(),
+                size_bytes: 204800,
+            },
+        )
+        .unwrap();
+        assert_eq!(rec.target_device_ids.len(), 2);
+        assert!(rec.target_device_ids.contains(&"phone_1".to_string()));
+        assert!(rec.target_device_ids.contains(&"tablet_1".to_string()));
+        assert!(room.drops.contains_key("drp_1"));
+
+        // 2. First target ACKs -> still retained for second target
+        let (changed1, purged1) = ack_drop_in_room(&mut room, "drp_1", "phone_1");
+        assert!(changed1);
+        assert!(!purged1);
+        assert!(room.drops.contains_key("drp_1"));
+
+        // 3. Final target ACKs -> immediately purged from cloud!
+        let (changed2, purged2) = ack_drop_in_room(&mut room, "drp_1", "tablet_1");
+        assert!(changed2);
+        assert!(purged2);
+        assert!(!room.drops.contains_key("drp_1"));
+
+        // 4. Sender cancels an undelivered drop -> immediately deleted
+        create_drop_in_room(
+            &mut room,
+            CreateDropReq {
+                drop_id: "drp_2".into(),
+                from_device_id: "pc_1".into(),
+                target_device_ids: vec!["tablet_1".into()],
+                kind: "file".into(),
+                enc_meta: "ciphertext_meta_2".into(),
+                size_bytes: 4096,
+            },
+        )
+        .unwrap();
+        assert!(cancel_drop_in_room(&mut room, "drp_2", "pc_1"));
+        assert!(!room.drops.contains_key("drp_2"));
+
+        // 5. Removing the sole remaining offline target device purges waiting drop automatically
+        create_drop_in_room(
+            &mut room,
+            CreateDropReq {
+                drop_id: "drp_3".into(),
+                from_device_id: "pc_1".into(),
+                target_device_ids: vec!["tablet_1".into()],
+                kind: "text".into(),
+                enc_meta: "ciphertext_text".into(),
+                size_bytes: 42,
+            },
+        )
+        .unwrap();
+        assert!(remove_device_from_room(&mut room, "tablet_1"));
+        assert!(!room.drops.contains_key("drp_3"));
     }
 }

@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <cache-path name="aio_updates" path="updates/" />
+    <cache-path name="aio_share_open" path="share_open/" />
+    <external-path name="aio_external" path="." />
+    <files-path name="aio_internal" path="." />
 </paths>

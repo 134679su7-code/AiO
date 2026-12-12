@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 258917137;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1810090022;
 
 // Section: executor
 
@@ -1126,6 +1126,151 @@ fn wire__crate__api__sync__sync_derive_auth_token_impl(
         },
     )
 }
+fn wire__crate__api__sync__sync_drop_cancel_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "sync_drop_cancel",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_drop_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok = crate::api::sync::sync_drop_cancel(api_drop_id)?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__sync__sync_drop_clear_history_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "sync_drop_clear_history",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_config_dir = <String>::sse_decode(&mut deserializer);
+            let api_drop_id = <Option<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::sync::sync_drop_clear_history(
+                    api_config_dir,
+                    api_drop_id,
+                ))?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__sync__sync_drop_send_files_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "sync_drop_send_files",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_target_device_ids = <Vec<String>>::sse_decode(&mut deserializer);
+            let api_abs_paths = <Vec<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok = crate::api::sync::sync_drop_send_files(
+                            api_target_device_ids,
+                            api_abs_paths,
+                        )?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__sync__sync_drop_send_text_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "sync_drop_send_text",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_target_device_ids = <Vec<String>>::sse_decode(&mut deserializer);
+            let api_text = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok =
+                            crate::api::sync::sync_drop_send_text(api_target_device_ids, api_text)?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__sync__sync_emit_delete_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1214,6 +1359,37 @@ fn wire__crate__api__sync__sync_get_status_impl(
             deserializer.end();
             transform_result_sse::<_, ()>((move || {
                 let output_ok = Ok::<_, ()>(crate::api::sync::sync_get_status())?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__sync__sync_load_drop_history_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "sync_load_drop_history",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_config_dir = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok =
+                    Ok::<_, ()>(crate::api::sync::sync_load_drop_history(api_config_dir))?;
                 std::result::Result::Ok(output_ok)
             })())
         },
@@ -1724,6 +1900,52 @@ impl SseDecode for crate::api::models::DropPreviewItem {
     }
 }
 
+impl SseDecode for crate::api::sync::DropTransferItem {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_dropId = <String>::sse_decode(deserializer);
+        let mut var_direction = <String>::sse_decode(deserializer);
+        let mut var_kind = <String>::sse_decode(deserializer);
+        let mut var_title = <String>::sse_decode(deserializer);
+        let mut var_textContent = <Option<String>>::sse_decode(deserializer);
+        let mut var_localPath = <Option<String>>::sse_decode(deserializer);
+        let mut var_fromDeviceId = <String>::sse_decode(deserializer);
+        let mut var_fromDeviceName = <String>::sse_decode(deserializer);
+        let mut var_targetDeviceIds = <Vec<String>>::sse_decode(deserializer);
+        let mut var_targetDeviceNames = <Vec<String>>::sse_decode(deserializer);
+        let mut var_ackedDeviceIds = <Vec<String>>::sse_decode(deserializer);
+        let mut var_state = <String>::sse_decode(deserializer);
+        let mut var_transferredBytes = <u64>::sse_decode(deserializer);
+        let mut var_totalBytes = <u64>::sse_decode(deserializer);
+        let mut var_speedBps = <u64>::sse_decode(deserializer);
+        let mut var_routeKind = <String>::sse_decode(deserializer);
+        let mut var_error = <Option<String>>::sse_decode(deserializer);
+        let mut var_createdAtMs = <i64>::sse_decode(deserializer);
+        let mut var_updatedAtMs = <i64>::sse_decode(deserializer);
+        return crate::api::sync::DropTransferItem {
+            drop_id: var_dropId,
+            direction: var_direction,
+            kind: var_kind,
+            title: var_title,
+            text_content: var_textContent,
+            local_path: var_localPath,
+            from_device_id: var_fromDeviceId,
+            from_device_name: var_fromDeviceName,
+            target_device_ids: var_targetDeviceIds,
+            target_device_names: var_targetDeviceNames,
+            acked_device_ids: var_ackedDeviceIds,
+            state: var_state,
+            transferred_bytes: var_transferredBytes,
+            total_bytes: var_totalBytes,
+            speed_bps: var_speedBps,
+            route_kind: var_routeKind,
+            error: var_error,
+            created_at_ms: var_createdAtMs,
+            updated_at_ms: var_updatedAtMs,
+        };
+    }
+}
+
 impl SseDecode for f64 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1815,6 +2037,20 @@ impl SseDecode for Vec<crate::api::models::DropPreviewItem> {
         let mut ans_ = Vec::with_capacity(len_ as usize);
         for idx_ in 0..len_ {
             ans_.push(<crate::api::models::DropPreviewItem>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::sync::DropTransferItem> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::sync::DropTransferItem>::sse_decode(
                 deserializer,
             ));
         }
@@ -2319,6 +2555,8 @@ impl SseDecode for crate::api::sync::SyncStatusSnapshot {
             <Vec<crate::api::sync::PendingOfflineItem>>::sse_decode(deserializer);
         let mut var_transferTasks =
             <Vec<crate::api::sync::SyncTransferItem>>::sse_decode(deserializer);
+        let mut var_dropItems = <Vec<crate::api::sync::DropTransferItem>>::sse_decode(deserializer);
+        let mut var_latestIncomingDropSeq = <u64>::sse_decode(deserializer);
         let mut var_libraryChangedSeq = <u64>::sse_decode(deserializer);
         let mut var_remoteStateRevision = <u64>::sse_decode(deserializer);
         let mut var_remoteStateJson = <Option<String>>::sse_decode(deserializer);
@@ -2343,6 +2581,8 @@ impl SseDecode for crate::api::sync::SyncStatusSnapshot {
             devices: var_devices,
             pending_offline_items: var_pendingOfflineItems,
             transfer_tasks: var_transferTasks,
+            drop_items: var_dropItems,
+            latest_incoming_drop_seq: var_latestIncomingDropSeq,
             library_changed_seq: var_libraryChangedSeq,
             remote_state_revision: var_remoteStateRevision,
             remote_state_json: var_remoteStateJson,
@@ -2483,21 +2723,24 @@ fn pde_ffi_dispatcher_primary_impl(
         24 => wire__crate__api__media__scan_library_impl(port, ptr, rust_vec_len, data_len),
         25 => wire__crate__api__media__search_novel_chapter_impl(port, ptr, rust_vec_len, data_len),
         26 => wire__crate__api__media__search_novel_text_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__sync__sync_emit_delete_impl(port, ptr, rust_vec_len, data_len),
-        35 => {
+        30 => wire__crate__api__sync__sync_drop_cancel_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__sync__sync_drop_send_files_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__sync__sync_drop_send_text_impl(port, ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__sync__sync_emit_delete_impl(port, ptr, rust_vec_len, data_len),
+        40 => {
             wire__crate__api__sync__sync_push_global_state_impl(port, ptr, rust_vec_len, data_len)
         }
-        36 => wire__crate__api__sync__sync_remove_device_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__sync__sync_start_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__sync__sync_status_snapshot_default_impl(
+        41 => wire__crate__api__sync__sync_remove_device_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__sync__sync_start_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__sync__sync_status_snapshot_default_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        39 => wire__crate__api__sync__sync_stop_impl(port, ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__sync__sync_test_server_impl(port, ptr, rust_vec_len, data_len),
-        42 => {
+        44 => wire__crate__api__sync__sync_stop_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__sync__sync_test_server_impl(port, ptr, rust_vec_len, data_len),
+        47 => {
             wire__crate__api__sync__sync_update_device_name_impl(port, ptr, rust_vec_len, data_len)
         }
         _ => unreachable!(),
@@ -2516,11 +2759,13 @@ fn pde_ffi_dispatcher_sync_impl(
         27 => wire__crate__api__sync__sync_build_pairing_uri_impl(ptr, rust_vec_len, data_len),
         28 => wire__crate__api__sync__sync_clear_completed_impl(ptr, rust_vec_len, data_len),
         29 => wire__crate__api__sync__sync_derive_auth_token_impl(ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__sync__sync_generate_family_key_impl(ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__sync__sync_get_status_impl(ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__sync__sync_network_changed_impl(ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__sync__sync_parse_pairing_uri_impl(ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__sync__sync_trigger_now_impl(ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__sync__sync_drop_clear_history_impl(ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__sync__sync_generate_family_key_impl(ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__sync__sync_get_status_impl(ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__sync__sync_load_drop_history_impl(ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__sync__sync_network_changed_impl(ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__sync__sync_parse_pairing_uri_impl(ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__sync__sync_trigger_now_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2700,6 +2945,44 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::models::DropPreviewItem>
     for crate::api::models::DropPreviewItem
 {
     fn into_into_dart(self) -> crate::api::models::DropPreviewItem {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::sync::DropTransferItem {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.drop_id.into_into_dart().into_dart(),
+            self.direction.into_into_dart().into_dart(),
+            self.kind.into_into_dart().into_dart(),
+            self.title.into_into_dart().into_dart(),
+            self.text_content.into_into_dart().into_dart(),
+            self.local_path.into_into_dart().into_dart(),
+            self.from_device_id.into_into_dart().into_dart(),
+            self.from_device_name.into_into_dart().into_dart(),
+            self.target_device_ids.into_into_dart().into_dart(),
+            self.target_device_names.into_into_dart().into_dart(),
+            self.acked_device_ids.into_into_dart().into_dart(),
+            self.state.into_into_dart().into_dart(),
+            self.transferred_bytes.into_into_dart().into_dart(),
+            self.total_bytes.into_into_dart().into_dart(),
+            self.speed_bps.into_into_dart().into_dart(),
+            self.route_kind.into_into_dart().into_dart(),
+            self.error.into_into_dart().into_dart(),
+            self.created_at_ms.into_into_dart().into_dart(),
+            self.updated_at_ms.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::sync::DropTransferItem
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::sync::DropTransferItem>
+    for crate::api::sync::DropTransferItem
+{
+    fn into_into_dart(self) -> crate::api::sync::DropTransferItem {
         self
     }
 }
@@ -3075,6 +3358,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::sync::SyncStatusSnapshot {
             self.devices.into_into_dart().into_dart(),
             self.pending_offline_items.into_into_dart().into_dart(),
             self.transfer_tasks.into_into_dart().into_dart(),
+            self.drop_items.into_into_dart().into_dart(),
+            self.latest_incoming_drop_seq.into_into_dart().into_dart(),
             self.library_changed_seq.into_into_dart().into_dart(),
             self.remote_state_revision.into_into_dart().into_dart(),
             self.remote_state_json.into_into_dart().into_dart(),
@@ -3265,6 +3550,31 @@ impl SseEncode for crate::api::models::DropPreviewItem {
     }
 }
 
+impl SseEncode for crate::api::sync::DropTransferItem {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.drop_id, serializer);
+        <String>::sse_encode(self.direction, serializer);
+        <String>::sse_encode(self.kind, serializer);
+        <String>::sse_encode(self.title, serializer);
+        <Option<String>>::sse_encode(self.text_content, serializer);
+        <Option<String>>::sse_encode(self.local_path, serializer);
+        <String>::sse_encode(self.from_device_id, serializer);
+        <String>::sse_encode(self.from_device_name, serializer);
+        <Vec<String>>::sse_encode(self.target_device_ids, serializer);
+        <Vec<String>>::sse_encode(self.target_device_names, serializer);
+        <Vec<String>>::sse_encode(self.acked_device_ids, serializer);
+        <String>::sse_encode(self.state, serializer);
+        <u64>::sse_encode(self.transferred_bytes, serializer);
+        <u64>::sse_encode(self.total_bytes, serializer);
+        <u64>::sse_encode(self.speed_bps, serializer);
+        <String>::sse_encode(self.route_kind, serializer);
+        <Option<String>>::sse_encode(self.error, serializer);
+        <i64>::sse_encode(self.created_at_ms, serializer);
+        <i64>::sse_encode(self.updated_at_ms, serializer);
+    }
+}
+
 impl SseEncode for f64 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -3337,6 +3647,16 @@ impl SseEncode for Vec<crate::api::models::DropPreviewItem> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::api::models::DropPreviewItem>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::sync::DropTransferItem> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::sync::DropTransferItem>::sse_encode(item, serializer);
         }
     }
 }
@@ -3685,6 +4005,8 @@ impl SseEncode for crate::api::sync::SyncStatusSnapshot {
             serializer,
         );
         <Vec<crate::api::sync::SyncTransferItem>>::sse_encode(self.transfer_tasks, serializer);
+        <Vec<crate::api::sync::DropTransferItem>>::sse_encode(self.drop_items, serializer);
+        <u64>::sse_encode(self.latest_incoming_drop_seq, serializer);
         <u64>::sse_encode(self.library_changed_seq, serializer);
         <u64>::sse_encode(self.remote_state_revision, serializer);
         <Option<String>>::sse_encode(self.remote_state_json, serializer);

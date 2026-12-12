@@ -138,6 +138,19 @@ pub fn is_hidden_or_junk(name: &str) -> bool {
     name.starts_with('.') || name.starts_with("._") || name.eq_ignore_ascii_case("__MACOSX") || name.eq_ignore_ascii_case("thumbs.db")
 }
 
+/// Returns true if `entry_path` is inside top-level `Inbox/` or `.aio-transfer/` under `library_root`.
+/// Quick Drop received files and staged outbox blobs MUST NEVER pollute Books/Comics/Music shelves.
+pub fn is_library_transfer_dir(library_root: &Path, entry_path: &Path) -> bool {
+    if let Ok(rel) = entry_path.strip_prefix(library_root) {
+        if let Some(first) = rel.components().next() {
+            let name = first.as_os_str().to_string_lossy();
+            return name.eq_ignore_ascii_case("Inbox")
+                || name.eq_ignore_ascii_case(".aio-transfer");
+        }
+    }
+    false
+}
+
 pub fn is_inside_root(root: &Path, target: &Path) -> bool {
     let Ok(c_root) = root.canonicalize() else {
         return false;

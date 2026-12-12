@@ -3,8 +3,8 @@ use crate::api::models::{
     NovelTocResult,
 };
 use crate::core::util::{
-    decode_text_bytes, find_sibling_cover, is_hidden_or_junk, is_novel_ext, make_stable_id,
-    modified_ms, natural_cmp, normalize_rel_path,
+    decode_text_bytes, find_sibling_cover, is_hidden_or_junk, is_library_transfer_dir,
+    is_novel_ext, make_stable_id, modified_ms, natural_cmp, normalize_rel_path,
 };
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
@@ -29,7 +29,9 @@ pub fn scan_novels_dir(library_root: &Path, novels_root: &Path) -> Vec<NovelItem
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            e.depth() == 0 || !is_hidden_or_junk(&e.file_name().to_string_lossy())
+            e.depth() == 0
+                || (!is_hidden_or_junk(&e.file_name().to_string_lossy())
+                    && !is_library_transfer_dir(library_root, e.path()))
         })
         .flatten()
     {

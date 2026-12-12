@@ -71,7 +71,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 258917137;
+  int get rustContentHash => -1810090022;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -214,11 +214,32 @@ abstract class RustLibApi extends BaseApi {
 
   String crateApiSyncSyncDeriveAuthToken({required String familyKey});
 
+  Future<bool> crateApiSyncSyncDropCancel({required String dropId});
+
+  bool crateApiSyncSyncDropClearHistory({
+    required String configDir,
+    String? dropId,
+  });
+
+  Future<List<DropTransferItem>> crateApiSyncSyncDropSendFiles({
+    required List<String> targetDeviceIds,
+    required List<String> absPaths,
+  });
+
+  Future<DropTransferItem> crateApiSyncSyncDropSendText({
+    required List<String> targetDeviceIds,
+    required String text,
+  });
+
   Future<int> crateApiSyncSyncEmitDelete({required List<String> relPaths});
 
   String crateApiSyncSyncGenerateFamilyKey();
 
   SyncStatusSnapshot crateApiSyncSyncGetStatus();
+
+  List<DropTransferItem> crateApiSyncSyncLoadDropHistory({
+    required String configDir,
+  });
 
   bool crateApiSyncSyncNetworkChanged();
 
@@ -1222,6 +1243,134 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<bool> crateApiSyncSyncDropCancel({required String dropId}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(dropId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 30,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiSyncSyncDropCancelConstMeta,
+        argValues: [dropId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSyncSyncDropCancelConstMeta =>
+      const TaskConstMeta(debugName: "sync_drop_cancel", argNames: ["dropId"]);
+
+  @override
+  bool crateApiSyncSyncDropClearHistory({
+    required String configDir,
+    String? dropId,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(configDir, serializer);
+          sse_encode_opt_String(dropId, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 31)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiSyncSyncDropClearHistoryConstMeta,
+        argValues: [configDir, dropId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSyncSyncDropClearHistoryConstMeta =>
+      const TaskConstMeta(
+        debugName: "sync_drop_clear_history",
+        argNames: ["configDir", "dropId"],
+      );
+
+  @override
+  Future<List<DropTransferItem>> crateApiSyncSyncDropSendFiles({
+    required List<String> targetDeviceIds,
+    required List<String> absPaths,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_list_String(targetDeviceIds, serializer);
+          sse_encode_list_String(absPaths, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 32,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_list_drop_transfer_item,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiSyncSyncDropSendFilesConstMeta,
+        argValues: [targetDeviceIds, absPaths],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSyncSyncDropSendFilesConstMeta =>
+      const TaskConstMeta(
+        debugName: "sync_drop_send_files",
+        argNames: ["targetDeviceIds", "absPaths"],
+      );
+
+  @override
+  Future<DropTransferItem> crateApiSyncSyncDropSendText({
+    required List<String> targetDeviceIds,
+    required String text,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_list_String(targetDeviceIds, serializer);
+          sse_encode_String(text, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 33,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_drop_transfer_item,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiSyncSyncDropSendTextConstMeta,
+        argValues: [targetDeviceIds, text],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSyncSyncDropSendTextConstMeta =>
+      const TaskConstMeta(
+        debugName: "sync_drop_send_text",
+        argNames: ["targetDeviceIds", "text"],
+      );
+
+  @override
   Future<int> crateApiSyncSyncEmitDelete({required List<String> relPaths}) {
     return handler.executeNormal(
       NormalTask(
@@ -1231,7 +1380,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 30,
+            funcId: 34,
             port: port_,
           );
         },
@@ -1257,7 +1406,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 31)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 35)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_String,
@@ -1279,7 +1428,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 32)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 36)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_sync_status_snapshot,
@@ -1296,12 +1445,40 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "sync_get_status", argNames: []);
 
   @override
+  List<DropTransferItem> crateApiSyncSyncLoadDropHistory({
+    required String configDir,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(configDir, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 37)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_list_drop_transfer_item,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiSyncSyncLoadDropHistoryConstMeta,
+        argValues: [configDir],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSyncSyncLoadDropHistoryConstMeta =>
+      const TaskConstMeta(
+        debugName: "sync_load_drop_history",
+        argNames: ["configDir"],
+      );
+
+  @override
   bool crateApiSyncSyncNetworkChanged() {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 33)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 38)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -1324,7 +1501,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(uri, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 34)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 39)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_pairing_bundle,
@@ -1357,7 +1534,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 35,
+            funcId: 40,
             port: port_,
           );
         },
@@ -1388,7 +1565,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 36,
+            funcId: 41,
             port: port_,
           );
         },
@@ -1421,7 +1598,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 37,
+            funcId: 42,
             port: port_,
           );
         },
@@ -1448,7 +1625,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 38,
+            funcId: 43,
             port: port_,
           );
         },
@@ -1478,7 +1655,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 39,
+            funcId: 44,
             port: port_,
           );
         },
@@ -1510,7 +1687,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 40,
+            funcId: 45,
             port: port_,
           );
         },
@@ -1536,7 +1713,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 41)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 46)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -1562,7 +1739,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 42,
+            funcId: 47,
             port: port_,
           );
         },
@@ -1739,6 +1916,35 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  DropTransferItem dco_decode_drop_transfer_item(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 19)
+      throw Exception('unexpected arr length: expect 19 but see ${arr.length}');
+    return DropTransferItem(
+      dropId: dco_decode_String(arr[0]),
+      direction: dco_decode_String(arr[1]),
+      kind: dco_decode_String(arr[2]),
+      title: dco_decode_String(arr[3]),
+      textContent: dco_decode_opt_String(arr[4]),
+      localPath: dco_decode_opt_String(arr[5]),
+      fromDeviceId: dco_decode_String(arr[6]),
+      fromDeviceName: dco_decode_String(arr[7]),
+      targetDeviceIds: dco_decode_list_String(arr[8]),
+      targetDeviceNames: dco_decode_list_String(arr[9]),
+      ackedDeviceIds: dco_decode_list_String(arr[10]),
+      state: dco_decode_String(arr[11]),
+      transferredBytes: dco_decode_u_64(arr[12]),
+      totalBytes: dco_decode_u_64(arr[13]),
+      speedBps: dco_decode_u_64(arr[14]),
+      routeKind: dco_decode_String(arr[15]),
+      error: dco_decode_opt_String(arr[16]),
+      createdAtMs: dco_decode_i_64(arr[17]),
+      updatedAtMs: dco_decode_i_64(arr[18]),
+    );
+  }
+
+  @protected
   double dco_decode_f_64(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as double;
@@ -1794,6 +2000,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   List<DropPreviewItem> dco_decode_list_drop_preview_item(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_drop_preview_item).toList();
+  }
+
+  @protected
+  List<DropTransferItem> dco_decode_list_drop_transfer_item(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_drop_transfer_item).toList();
   }
 
   @protected
@@ -2114,8 +2326,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   SyncStatusSnapshot dco_decode_sync_status_snapshot(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 23)
-      throw Exception('unexpected arr length: expect 23 but see ${arr.length}');
+    if (arr.length != 25)
+      throw Exception('unexpected arr length: expect 25 but see ${arr.length}');
     return SyncStatusSnapshot(
       running: dco_decode_bool(arr[0]),
       phase: dco_decode_String(arr[1]),
@@ -2129,17 +2341,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       devices: dco_decode_list_sync_device_info(arr[9]),
       pendingOfflineItems: dco_decode_list_pending_offline_item(arr[10]),
       transferTasks: dco_decode_list_sync_transfer_item(arr[11]),
-      libraryChangedSeq: dco_decode_u_64(arr[12]),
-      remoteStateRevision: dco_decode_u_64(arr[13]),
-      remoteStateJson: dco_decode_opt_String(arr[14]),
-      activeDownloadCount: dco_decode_u_32(arr[15]),
-      activeUploadCount: dco_decode_u_32(arr[16]),
-      downloadDoneBytes: dco_decode_u_64(arr[17]),
-      downloadTotalBytes: dco_decode_u_64(arr[18]),
-      downloadRouteKind: dco_decode_String(arr[19]),
-      uploadDoneBytes: dco_decode_u_64(arr[20]),
-      uploadTotalBytes: dco_decode_u_64(arr[21]),
-      uploadRouteKind: dco_decode_String(arr[22]),
+      dropItems: dco_decode_list_drop_transfer_item(arr[12]),
+      latestIncomingDropSeq: dco_decode_u_64(arr[13]),
+      libraryChangedSeq: dco_decode_u_64(arr[14]),
+      remoteStateRevision: dco_decode_u_64(arr[15]),
+      remoteStateJson: dco_decode_opt_String(arr[16]),
+      activeDownloadCount: dco_decode_u_32(arr[17]),
+      activeUploadCount: dco_decode_u_32(arr[18]),
+      downloadDoneBytes: dco_decode_u_64(arr[19]),
+      downloadTotalBytes: dco_decode_u_64(arr[20]),
+      downloadRouteKind: dco_decode_String(arr[21]),
+      uploadDoneBytes: dco_decode_u_64(arr[22]),
+      uploadTotalBytes: dco_decode_u_64(arr[23]),
+      uploadRouteKind: dco_decode_String(arr[24]),
     );
   }
 
@@ -2391,6 +2605,51 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  DropTransferItem sse_decode_drop_transfer_item(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_dropId = sse_decode_String(deserializer);
+    var var_direction = sse_decode_String(deserializer);
+    var var_kind = sse_decode_String(deserializer);
+    var var_title = sse_decode_String(deserializer);
+    var var_textContent = sse_decode_opt_String(deserializer);
+    var var_localPath = sse_decode_opt_String(deserializer);
+    var var_fromDeviceId = sse_decode_String(deserializer);
+    var var_fromDeviceName = sse_decode_String(deserializer);
+    var var_targetDeviceIds = sse_decode_list_String(deserializer);
+    var var_targetDeviceNames = sse_decode_list_String(deserializer);
+    var var_ackedDeviceIds = sse_decode_list_String(deserializer);
+    var var_state = sse_decode_String(deserializer);
+    var var_transferredBytes = sse_decode_u_64(deserializer);
+    var var_totalBytes = sse_decode_u_64(deserializer);
+    var var_speedBps = sse_decode_u_64(deserializer);
+    var var_routeKind = sse_decode_String(deserializer);
+    var var_error = sse_decode_opt_String(deserializer);
+    var var_createdAtMs = sse_decode_i_64(deserializer);
+    var var_updatedAtMs = sse_decode_i_64(deserializer);
+    return DropTransferItem(
+      dropId: var_dropId,
+      direction: var_direction,
+      kind: var_kind,
+      title: var_title,
+      textContent: var_textContent,
+      localPath: var_localPath,
+      fromDeviceId: var_fromDeviceId,
+      fromDeviceName: var_fromDeviceName,
+      targetDeviceIds: var_targetDeviceIds,
+      targetDeviceNames: var_targetDeviceNames,
+      ackedDeviceIds: var_ackedDeviceIds,
+      state: var_state,
+      transferredBytes: var_transferredBytes,
+      totalBytes: var_totalBytes,
+      speedBps: var_speedBps,
+      routeKind: var_routeKind,
+      error: var_error,
+      createdAtMs: var_createdAtMs,
+      updatedAtMs: var_updatedAtMs,
+    );
+  }
+
+  @protected
   double sse_decode_f_64(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return deserializer.buffer.getFloat64();
@@ -2483,6 +2742,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var ans_ = <DropPreviewItem>[];
     for (var idx_ = 0; idx_ < len_; ++idx_) {
       ans_.add(sse_decode_drop_preview_item(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<DropTransferItem> sse_decode_list_drop_transfer_item(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <DropTransferItem>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_drop_transfer_item(deserializer));
     }
     return ans_;
   }
@@ -2968,6 +3241,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       deserializer,
     );
     var var_transferTasks = sse_decode_list_sync_transfer_item(deserializer);
+    var var_dropItems = sse_decode_list_drop_transfer_item(deserializer);
+    var var_latestIncomingDropSeq = sse_decode_u_64(deserializer);
     var var_libraryChangedSeq = sse_decode_u_64(deserializer);
     var var_remoteStateRevision = sse_decode_u_64(deserializer);
     var var_remoteStateJson = sse_decode_opt_String(deserializer);
@@ -2992,6 +3267,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       devices: var_devices,
       pendingOfflineItems: var_pendingOfflineItems,
       transferTasks: var_transferTasks,
+      dropItems: var_dropItems,
+      latestIncomingDropSeq: var_latestIncomingDropSeq,
       libraryChangedSeq: var_libraryChangedSeq,
       remoteStateRevision: var_remoteStateRevision,
       remoteStateJson: var_remoteStateJson,
@@ -3229,6 +3506,33 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_drop_transfer_item(
+    DropTransferItem self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.dropId, serializer);
+    sse_encode_String(self.direction, serializer);
+    sse_encode_String(self.kind, serializer);
+    sse_encode_String(self.title, serializer);
+    sse_encode_opt_String(self.textContent, serializer);
+    sse_encode_opt_String(self.localPath, serializer);
+    sse_encode_String(self.fromDeviceId, serializer);
+    sse_encode_String(self.fromDeviceName, serializer);
+    sse_encode_list_String(self.targetDeviceIds, serializer);
+    sse_encode_list_String(self.targetDeviceNames, serializer);
+    sse_encode_list_String(self.ackedDeviceIds, serializer);
+    sse_encode_String(self.state, serializer);
+    sse_encode_u_64(self.transferredBytes, serializer);
+    sse_encode_u_64(self.totalBytes, serializer);
+    sse_encode_u_64(self.speedBps, serializer);
+    sse_encode_String(self.routeKind, serializer);
+    sse_encode_opt_String(self.error, serializer);
+    sse_encode_i_64(self.createdAtMs, serializer);
+    sse_encode_i_64(self.updatedAtMs, serializer);
+  }
+
+  @protected
   void sse_encode_f_64(double self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     serializer.buffer.putFloat64(self);
@@ -3308,6 +3612,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
       sse_encode_drop_preview_item(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_drop_transfer_item(
+    List<DropTransferItem> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_drop_transfer_item(item, serializer);
     }
   }
 
@@ -3689,6 +4005,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_list_sync_device_info(self.devices, serializer);
     sse_encode_list_pending_offline_item(self.pendingOfflineItems, serializer);
     sse_encode_list_sync_transfer_item(self.transferTasks, serializer);
+    sse_encode_list_drop_transfer_item(self.dropItems, serializer);
+    sse_encode_u_64(self.latestIncomingDropSeq, serializer);
     sse_encode_u_64(self.libraryChangedSeq, serializer);
     sse_encode_u_64(self.remoteStateRevision, serializer);
     sse_encode_opt_String(self.remoteStateJson, serializer);

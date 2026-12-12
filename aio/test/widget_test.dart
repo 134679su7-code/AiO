@@ -18,6 +18,7 @@ import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/music/music_playlist_dialogs.dart';
 import 'package:aio/features/music/reader_music_strip.dart';
 import 'package:aio/features/sync/sync_controller.dart';
+import 'package:aio/features/sync/sync_queue_sheet.dart';
 import 'package:aio/features/sync/sync_ring_button.dart';
 import 'package:aio/src/rust/api/models.dart';
 import 'package:aio/src/rust/api/sync.dart';
@@ -135,6 +136,8 @@ void main() {
       devices: const [],
       pendingOfflineItems: const [],
       transferTasks: const [],
+      dropItems: const [],
+      latestIncomingDropSeq: BigInt.zero,
       libraryChangedSeq: BigInt.zero,
       remoteStateRevision: BigInt.zero,
       activeDownloadCount: 0,
@@ -172,6 +175,8 @@ void main() {
       ],
       pendingOfflineItems: const [],
       transferTasks: const [],
+      dropItems: const [],
+      latestIncomingDropSeq: BigInt.zero,
       libraryChangedSeq: BigInt.zero,
       remoteStateRevision: BigInt.zero,
       activeDownloadCount: 2,
@@ -197,6 +202,8 @@ void main() {
       devices: sync.status.devices,
       pendingOfflineItems: const [],
       transferTasks: const [],
+      dropItems: const [],
+      latestIncomingDropSeq: BigInt.zero,
       libraryChangedSeq: BigInt.zero,
       remoteStateRevision: BigInt.zero,
       activeDownloadCount: 0,
@@ -1084,7 +1091,7 @@ void main() {
       ),
       true,
     );
-    expect(
+      expect(
       FloatingLyricsService.shouldShowOverlay(
         enabled: true,
         hasTrack: true,
@@ -1093,5 +1100,177 @@ void main() {
       ),
       true,
     );
+  });
+
+  testWidgets(
+      'v40 Interconnect Center (SyncQueueSheet) switches tabs, renders Quick Drop cards, and interactive AioToast triggers action',
+      (tester) async {
+    final appState = AioAppState();
+    appState.device = appState.device.copyWith(
+      syncEnabled: true,
+      syncServerUrl: 'http://127.0.0.1:18443',
+      syncRelayUrl: 'http://127.0.0.1:18444',
+      familyKey: 'testkey',
+    );
+    final sync = SyncController(appState);
+    sync.status = SyncStatusSnapshot(
+      running: true,
+      phase: 'idle',
+      wsConnected: true,
+      nodeId: 'node_pc',
+      irohSecretKeyHex: '',
+      lastSyncMs: 1000,
+      devices: [
+        SyncDeviceInfo(
+          deviceId: 'win_1',
+          name: '电脑 1',
+          deviceType: 'pc',
+          online: true,
+          lastSeenMs: 1000,
+          registeredAtMs: 100,
+          subscribedCategories: const ['novel', 'comic', 'music'],
+          isSelf: true,
+        ),
+        SyncDeviceInfo(
+          deviceId: 'and_1',
+          name: '手机 1',
+          deviceType: 'phone',
+          online: true,
+          lastSeenMs: 1000,
+          registeredAtMs: 200,
+          subscribedCategories: const ['novel', 'comic', 'music'],
+          isSelf: false,
+        ),
+        SyncDeviceInfo(
+          deviceId: 'tab_1',
+          name: '平板 1',
+          deviceType: 'tablet',
+          online: false,
+          lastSeenMs: 500,
+          registeredAtMs: 300,
+          subscribedCategories: const ['novel', 'comic', 'music'],
+          isSelf: false,
+        ),
+      ],
+      pendingOfflineItems: const [],
+      transferTasks: const [],
+      dropItems: [
+        DropTransferItem(
+          dropId: 'drp_out_1',
+          direction: 'outgoing',
+          kind: 'file',
+          title: '项目方案.docx',
+          textContent: null,
+          localPath: null,
+          fromDeviceId: 'win_1',
+          fromDeviceName: '电脑 1',
+          targetDeviceIds: const ['tab_1'],
+          targetDeviceNames: const ['平板 1'],
+          ackedDeviceIds: const [],
+          state: 'waiting',
+          transferredBytes: BigInt.zero,
+          totalBytes: BigInt.from(204800),
+          speedBps: BigInt.zero,
+          routeKind: '',
+          error: null,
+          createdAtMs: 2000,
+          updatedAtMs: 2000,
+        ),
+        DropTransferItem(
+          dropId: 'drp_in_1',
+          direction: 'incoming',
+          kind: 'text',
+          title: 'https://example.com/aio',
+          textContent: 'https://example.com/aio',
+          localPath: null,
+          fromDeviceId: 'and_1',
+          fromDeviceName: '手机 1',
+          targetDeviceIds: const ['win_1'],
+          targetDeviceNames: const ['电脑 1'],
+          ackedDeviceIds: const ['win_1'],
+          state: 'completed',
+          transferredBytes: BigInt.from(23),
+          totalBytes: BigInt.from(23),
+          speedBps: BigInt.zero,
+          routeKind: 'direct',
+          error: null,
+          createdAtMs: 1500,
+          updatedAtMs: 1500,
+        ),
+      ],
+      latestIncomingDropSeq: BigInt.one,
+      libraryChangedSeq: BigInt.zero,
+      remoteStateRevision: BigInt.zero,
+      activeDownloadCount: 0,
+      activeUploadCount: 0,
+      downloadDoneBytes: BigInt.zero,
+      downloadTotalBytes: BigInt.zero,
+      downloadRouteKind: '',
+      uploadDoneBytes: BigInt.zero,
+      uploadTotalBytes: BigInt.zero,
+      uploadRouteKind: '',
+    );
+
+    var toastActionTapped = false;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AioTheme.dark(),
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => Column(
+              children: [
+                TextButton(
+                  onPressed: () => AioToast.show(
+                    context,
+                    '收到来自 手机 1 的图片',
+                    actionLabel: '查看',
+                    onTap: () => toastActionTapped = true,
+                    duration: const Duration(seconds: 3),
+                  ),
+                  child: const Text('FireDropToast'),
+                ),
+                Expanded(
+                  child: SyncQueueSheet(
+                    appState: appState,
+                    sync: sync,
+                    onOpenSettings: () {},
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. Default tab is 互传 with target device chips & both drop cards rendered cleanly
+    expect(find.text('互联中心'), findsOneWidget);
+    expect(find.text('互传'), findsOneWidget);
+    expect(find.text('书库同步'), findsOneWidget);
+    expect(find.text('全部设备'), findsOneWidget);
+    expect(find.text('手机 1'), findsOneWidget);
+    expect(find.text('平板 1'), findsOneWidget);
+    expect(find.text('项目方案.docx'), findsOneWidget);
+    expect(find.text('https://example.com/aio'), findsOneWidget);
+    expect(find.text('P2P'), findsOneWidget);
+    expect(find.text('复制'), findsOneWidget);
+
+    // 2. Switch to 书库同步 tab cleanly
+    await tester.tap(find.text('书库同步'));
+    await tester.pumpAndSettle();
+    expect(find.text('所有内容均已同步完成'), findsOneWidget);
+
+    // 3. Interactive incoming drop toast invokes callback on tap and dismisses cleanly
+    await tester.tap(find.text('FireDropToast'));
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(find.text('收到来自 手机 1 的图片'), findsOneWidget);
+    await tester.tap(find.text('查看'));
+    await tester.pumpAndSettle();
+    expect(toastActionTapped, isTrue);
+    expect(find.text('收到来自 手机 1 的图片'), findsNothing);
+
+    sync.dispose();
   });
 }

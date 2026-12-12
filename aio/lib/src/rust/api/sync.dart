@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 String syncGenerateFamilyKey() =>
     RustLib.instance.api.crateApiSyncSyncGenerateFamilyKey();
@@ -74,6 +74,145 @@ bool syncNetworkChanged() =>
 /// Updates the local device's displayed name on the coordinator in-place without restarting iroh.
 Future<bool> syncUpdateDeviceName({required String name}) =>
     RustLib.instance.api.crateApiSyncSyncUpdateDeviceName(name: name);
+
+/// Sends encrypted text/link via Quick Drop (inline <= 64KB, auto-file if larger).
+Future<DropTransferItem> syncDropSendText({
+  required List<String> targetDeviceIds,
+  required String text,
+}) => RustLib.instance.api.crateApiSyncSyncDropSendText(
+  targetDeviceIds: targetDeviceIds,
+  text: text,
+);
+
+/// Stages one or more local files/images into `.aio-transfer/outbox/` and registers E2EE Quick Drops.
+Future<List<DropTransferItem>> syncDropSendFiles({
+  required List<String> targetDeviceIds,
+  required List<String> absPaths,
+}) => RustLib.instance.api.crateApiSyncSyncDropSendFiles(
+  targetDeviceIds: targetDeviceIds,
+  absPaths: absPaths,
+);
+
+/// Cancels a pending Quick Drop on the coordinator and immediately cleans its local outbox blob.
+Future<bool> syncDropCancel({required String dropId}) =>
+    RustLib.instance.api.crateApiSyncSyncDropCancel(dropId: dropId);
+
+/// Clears one completed/failed drop history card (when `drop_id` is Some) or all completed cards.
+/// Never deletes user files already saved in `Library/Inbox/`.
+bool syncDropClearHistory({required String configDir, String? dropId}) =>
+    RustLib.instance.api.crateApiSyncSyncDropClearHistory(
+      configDir: configDir,
+      dropId: dropId,
+    );
+
+/// Loads persisted Quick Drop history cards (works even before connecting cloud sync).
+List<DropTransferItem> syncLoadDropHistory({required String configDir}) =>
+    RustLib.instance.api.crateApiSyncSyncLoadDropHistory(configDir: configDir);
+
+class DropTransferItem {
+  final String dropId;
+
+  /// "outgoing" | "incoming"
+  final String direction;
+
+  /// "text" | "image" | "file"
+  final String kind;
+
+  /// Display filename (for file/image) or short preview title (for text)
+  final String title;
+
+  /// Full UTF-8 text payload when `kind == "text"`
+  final String? textContent;
+
+  /// Absolute local path (`Library/Inbox/<name>` for received files, source path for outgoing)
+  final String? localPath;
+  final String fromDeviceId;
+  final String fromDeviceName;
+  final List<String> targetDeviceIds;
+  final List<String> targetDeviceNames;
+  final List<String> ackedDeviceIds;
+
+  /// "waiting" | "transferring" | "completed" | "failed"
+  final String state;
+  final BigInt transferredBytes;
+  final BigInt totalBytes;
+  final BigInt speedBps;
+
+  /// "direct" (P2P UDP) | "relay" (VPS relay) | ""
+  final String routeKind;
+  final String? error;
+  final PlatformInt64 createdAtMs;
+  final PlatformInt64 updatedAtMs;
+
+  const DropTransferItem({
+    required this.dropId,
+    required this.direction,
+    required this.kind,
+    required this.title,
+    this.textContent,
+    this.localPath,
+    required this.fromDeviceId,
+    required this.fromDeviceName,
+    required this.targetDeviceIds,
+    required this.targetDeviceNames,
+    required this.ackedDeviceIds,
+    required this.state,
+    required this.transferredBytes,
+    required this.totalBytes,
+    required this.speedBps,
+    required this.routeKind,
+    this.error,
+    required this.createdAtMs,
+    required this.updatedAtMs,
+  });
+
+  @override
+  int get hashCode =>
+      dropId.hashCode ^
+      direction.hashCode ^
+      kind.hashCode ^
+      title.hashCode ^
+      textContent.hashCode ^
+      localPath.hashCode ^
+      fromDeviceId.hashCode ^
+      fromDeviceName.hashCode ^
+      targetDeviceIds.hashCode ^
+      targetDeviceNames.hashCode ^
+      ackedDeviceIds.hashCode ^
+      state.hashCode ^
+      transferredBytes.hashCode ^
+      totalBytes.hashCode ^
+      speedBps.hashCode ^
+      routeKind.hashCode ^
+      error.hashCode ^
+      createdAtMs.hashCode ^
+      updatedAtMs.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DropTransferItem &&
+          runtimeType == other.runtimeType &&
+          dropId == other.dropId &&
+          direction == other.direction &&
+          kind == other.kind &&
+          title == other.title &&
+          textContent == other.textContent &&
+          localPath == other.localPath &&
+          fromDeviceId == other.fromDeviceId &&
+          fromDeviceName == other.fromDeviceName &&
+          targetDeviceIds == other.targetDeviceIds &&
+          targetDeviceNames == other.targetDeviceNames &&
+          ackedDeviceIds == other.ackedDeviceIds &&
+          state == other.state &&
+          transferredBytes == other.transferredBytes &&
+          totalBytes == other.totalBytes &&
+          speedBps == other.speedBps &&
+          routeKind == other.routeKind &&
+          error == other.error &&
+          createdAtMs == other.createdAtMs &&
+          updatedAtMs == other.updatedAtMs;
+}
 
 class PairingBundle {
   final String serverUrl;
@@ -313,6 +452,8 @@ class SyncStatusSnapshot {
   final List<SyncDeviceInfo> devices;
   final List<PendingOfflineItem> pendingOfflineItems;
   final List<SyncTransferItem> transferTasks;
+  final List<DropTransferItem> dropItems;
+  final BigInt latestIncomingDropSeq;
   final BigInt libraryChangedSeq;
   final BigInt remoteStateRevision;
   final String? remoteStateJson;
@@ -342,6 +483,8 @@ class SyncStatusSnapshot {
     required this.devices,
     required this.pendingOfflineItems,
     required this.transferTasks,
+    required this.dropItems,
+    required this.latestIncomingDropSeq,
     required this.libraryChangedSeq,
     required this.remoteStateRevision,
     this.remoteStateJson,
@@ -372,6 +515,8 @@ class SyncStatusSnapshot {
       devices.hashCode ^
       pendingOfflineItems.hashCode ^
       transferTasks.hashCode ^
+      dropItems.hashCode ^
+      latestIncomingDropSeq.hashCode ^
       libraryChangedSeq.hashCode ^
       remoteStateRevision.hashCode ^
       remoteStateJson.hashCode ^
@@ -401,6 +546,8 @@ class SyncStatusSnapshot {
           devices == other.devices &&
           pendingOfflineItems == other.pendingOfflineItems &&
           transferTasks == other.transferTasks &&
+          dropItems == other.dropItems &&
+          latestIncomingDropSeq == other.latestIncomingDropSeq &&
           libraryChangedSeq == other.libraryChangedSeq &&
           remoteStateRevision == other.remoteStateRevision &&
           remoteStateJson == other.remoteStateJson &&

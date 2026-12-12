@@ -1,7 +1,7 @@
 use crate::api::models::{ComicPageInfo, ComicSeries, ComicVolume};
 use crate::core::util::{
-    decode_text_bytes, is_comic_archive_ext, is_hidden_or_junk, is_image_ext, make_stable_id,
-    modified_ms, natural_cmp, normalize_rel_path,
+    decode_text_bytes, is_comic_archive_ext, is_hidden_or_junk, is_image_ext,
+    is_library_transfer_dir, make_stable_id, modified_ms, natural_cmp, normalize_rel_path,
 };
 use anyhow::{anyhow, Result};
 use quick_xml::events::Event;
@@ -266,10 +266,10 @@ pub fn scan_comics_dir(library_root: &Path, comics_root: &Path) -> Vec<ComicSeri
 
     for entry in top_entries {
         let name = entry.file_name().to_string_lossy().to_string();
-        if is_hidden_or_junk(&name) {
+        let path = entry.path();
+        if is_hidden_or_junk(&name) || is_library_transfer_dir(library_root, &path) {
             continue;
         }
-        let path = entry.path();
         if path.is_file() && is_comic_archive_ext(&path) {
             if let Ok((vol, info)) = make_cbz_volume(library_root, &path) {
                 let meta = info.unwrap_or_default();

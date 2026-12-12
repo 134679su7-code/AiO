@@ -27,6 +27,8 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     devices: const [],
     pendingOfflineItems: const [],
     transferTasks: const [],
+    dropItems: const [],
+    latestIncomingDropSeq: BigInt.zero,
     libraryChangedSeq: BigInt.zero,
     remoteStateRevision: BigInt.zero,
     remoteStateJson: null,
@@ -44,6 +46,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
   Duration _pollInterval = const Duration(seconds: 2);
   Timer? _pushDebounce;
   BigInt _lastLibrarySeq = BigInt.zero;
+  BigInt _lastIncomingDropSeq = BigInt.zero;
   int _lastAppliedRemoteRev = 0;
   bool _busy = false;
   bool _suppressScanTrigger = false;
@@ -52,6 +55,9 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
   bool _reconcilingAutoName = false;
   DateTime? _lastNetEventAt;
   String? revokedNotice;
+
+  /// Fired whenever a brand-new incoming Quick Drop (text, image, or file) completes.
+  void Function(rust_sync.DropTransferItem item)? onIncomingDropReceived;
 
   /// Increments ONLY when [status.running] or [status.pendingOfflineItems] actually
   /// changes, preventing NovelTab/ComicTab/MusicTab from rebuilding on 320ms transfer ticks.
@@ -70,7 +76,21 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
   int get totalPendingOffline => status.pendingOfflineItems.length;
   int get otherOnlineDevices =>
       status.devices.where((d) => !d.isSelf && d.online).length;
+  List<rust_sync.SyncDeviceInfo> get otherDevices {
+    final list = status.devices.where((d) => !d.isSelf).toList()
+      ..sort((a, b) {
+        final c = a.registeredAtMs.compareTo(b.registeredAtMs);
+        if (c != 0) return c;
+        return a.deviceId.compareTo(b.deviceId);
+      });
+    return list;
+  }
+
   List<rust_sync.SyncTransferItem> get transferTasks => status.transferTasks;
+  List<rust_sync.DropTransferItem> get dropItems => status.dropItems;
+  int get activeDropCount => status.dropItems
+      .where((d) => d.state == 'waiting' || d.state == 'transferring')
+      .length;
   bool get isDownloading => status.activeDownloadCount > 0;
   bool get isUploading => status.activeUploadCount > 0;
   double get downloadProgress {
@@ -163,6 +183,18 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       });
     }
     _lastAppliedRemoteRev = appState.device.lastAppliedStateRevision;
+    // Preload persisted Quick Drop history so received items remain accessible even offline
+    if (appState.configDirPath.isNotEmpty) {
+      try {
+        final loaded = rust_sync.syncLoadDropHistory(
+          configDir: appState.configDirPath,
+        );
+        if (loaded.isNotEmpty && status.dropItems.isEmpty) {
+          status = rust_sync.syncGetStatus();
+          notifyListeners();
+        }
+      } catch (_) {}
+    }
     if (appState.device.syncEnabled && appState.device.hasCloudConfig) {
       await _startEngine();
     }
@@ -467,6 +499,47 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
+  Future<rust_sync.DropTransferItem> sendDropText({
+    required List<String> targetDeviceIds,
+    required String text,
+  }) async {
+    final item = await rust_sync.syncDropSendText(
+      targetDeviceIds: targetDeviceIds,
+      text: text,
+    );
+    _applyStatus(rust_sync.syncGetStatus());
+    notifyListeners();
+    return item;
+  }
+
+  Future<List<rust_sync.DropTransferItem>> sendDropFiles({
+    required List<String> targetDeviceIds,
+    required List<String> absPaths,
+  }) async {
+    final items = await rust_sync.syncDropSendFiles(
+      targetDeviceIds: targetDeviceIds,
+      absPaths: absPaths,
+    );
+    _applyStatus(rust_sync.syncGetStatus());
+    notifyListeners();
+    return items;
+  }
+
+  Future<void> cancelDrop(String dropId) async {
+    await rust_sync.syncDropCancel(dropId: dropId);
+    _applyStatus(rust_sync.syncGetStatus());
+    notifyListeners();
+  }
+
+  void clearDropHistory({String? dropId}) {
+    rust_sync.syncDropClearHistory(
+      configDir: appState.configDirPath,
+      dropId: dropId,
+    );
+    _applyStatus(rust_sync.syncGetStatus());
+    notifyListeners();
+  }
+
   Future<void> _startEngine({bool forceRejoin = false}) async {
     final d = appState.device;
     final g = appState.global;
@@ -499,6 +572,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
 
     _applyStatus(snap);
     _lastLibrarySeq = snap.libraryChangedSeq;
+    _lastIncomingDropSeq = snap.latestIncomingDropSeq;
 
     // Persist newly generated stable Ed25519 iroh identity key locally
     if (snap.irohSecretKeyHex.isNotEmpty &&
@@ -531,6 +605,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
         next.devices.length != status.devices.length ||
         next.pendingOfflineItems.length != status.pendingOfflineItems.length ||
         next.libraryChangedSeq != status.libraryChangedSeq ||
+        next.latestIncomingDropSeq != status.latestIncomingDropSeq ||
         next.remoteStateRevision != status.remoteStateRevision ||
         next.activeDownloadCount != status.activeDownloadCount ||
         next.activeUploadCount != status.activeUploadCount ||
@@ -541,7 +616,8 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
         next.uploadTotalBytes != status.uploadTotalBytes ||
         next.uploadRouteKind != status.uploadRouteKind ||
         _devicesStateChanged(status.devices, next.devices) ||
-        _transfersChanged(status.transferTasks, next.transferTasks);
+        _transfersChanged(status.transferTasks, next.transferTasks) ||
+        _dropsChanged(status.dropItems, next.dropItems);
 
     _applyStatus(next);
 
@@ -561,14 +637,34 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
 
     // Adaptive polling: 320ms during active uploads/downloads for smooth progress ring, 2s when idle
     if (next.running) {
+      final hasActiveDropTransfer =
+          next.dropItems.any((d) => d.state == 'transferring');
       final hasActiveTraffic = next.phase == 'syncing' ||
           next.activeDownloadCount > 0 ||
-          next.activeUploadCount > 0;
+          next.activeUploadCount > 0 ||
+          hasActiveDropTransfer;
       final desired = hasActiveTraffic
           ? const Duration(milliseconds: 320)
           : const Duration(seconds: 2);
       if (_pollInterval != desired) {
         _startPolling(desired);
+      }
+    }
+
+    // 0. If a brand-new incoming Quick Drop finished arriving, fire non-blocking toast callback
+    if (next.latestIncomingDropSeq > _lastIncomingDropSeq) {
+      _lastIncomingDropSeq = next.latestIncomingDropSeq;
+      rust_sync.DropTransferItem? newestIncoming;
+      for (final item in next.dropItems) {
+        if (item.direction == 'incoming' && item.state == 'completed') {
+          if (newestIncoming == null ||
+              item.updatedAtMs > newestIncoming.updatedAtMs) {
+            newestIncoming = item;
+          }
+        }
+      }
+      if (newestIncoming != null) {
+        onIncomingDropReceived?.call(newestIncoming);
       }
     }
 
@@ -601,6 +697,27 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     if (changed) {
       notifyListeners();
     }
+  }
+
+  bool _dropsChanged(
+    List<rust_sync.DropTransferItem> a,
+    List<rust_sync.DropTransferItem> b,
+  ) {
+    if (a.length != b.length) return true;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].dropId != b[i].dropId ||
+          a[i].state != b[i].state ||
+          a[i].transferredBytes != b[i].transferredBytes ||
+          a[i].totalBytes != b[i].totalBytes ||
+          a[i].speedBps != b[i].speedBps ||
+          a[i].routeKind != b[i].routeKind ||
+          a[i].ackedDeviceIds.length != b[i].ackedDeviceIds.length ||
+          a[i].error != b[i].error ||
+          a[i].updatedAtMs != b[i].updatedAtMs) {
+        return true;
+      }
+    }
+    return false;
   }
 
   bool _transfersChanged(

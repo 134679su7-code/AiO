@@ -16,10 +16,13 @@ import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/music/music_tab.dart';
 import 'package:aio/features/novel/novel_tab.dart';
 import 'package:aio/features/settings/settings_tab.dart';
+import 'package:aio/features/sync/quick_drop_picker_sheet.dart';
+import 'package:aio/features/sync/quick_drop_platform.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/sync/sync_queue_sheet.dart';
 import 'package:aio/features/sync/sync_ring_button.dart';
 import 'package:aio/features/update/update_controller.dart';
+import 'package:aio/src/rust/api/sync.dart';
 
 class AioShell extends StatefulWidget {
   final AioAppState appState;
@@ -70,6 +73,12 @@ class _AioShellState extends State<AioShell>
         AioToast.show(context, msg, tone: AioToastTone.error);
       }
     };
+    widget.sync.onIncomingDropReceived = _handleIncomingDropReceived;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        QuickDropPlatform.init(_handleExternalShare);
+      }
+    });
     if (Platform.isWindows) {
       HardwareKeyboard.instance.addHandler(_handleDesktopMediaKeys);
     }
@@ -109,6 +118,8 @@ class _AioShellState extends State<AioShell>
     _tabFadeCtrl.dispose();
     WidgetsBinding.instance.removeObserver(this);
     widget.music.onPlaybackError = null;
+    widget.sync.onIncomingDropReceived = null;
+    QuickDropPlatform.dispose();
     if (Platform.isWindows) {
       HardwareKeyboard.instance.removeHandler(_handleDesktopMediaKeys);
     }
@@ -245,13 +256,56 @@ class _AioShellState extends State<AioShell>
 
   void _openSettings() => _selectTab(3);
 
-  void _openSyncQueue() {
+  void _openSyncQueue({int initialTab = 0}) {
     SyncQueueSheet.show(
       context,
       appState: widget.appState,
       sync: widget.sync,
       updater: widget.updater,
       onOpenSettings: _openSettings,
+      initialTab: initialTab,
+    );
+  }
+
+  void _handleIncomingDropReceived(DropTransferItem item) {
+    if (!mounted) return;
+    final String msg;
+    final IconData icon;
+    switch (item.kind) {
+      case 'text':
+        msg = '收到来自 ${item.fromDeviceName} 的文字';
+        icon = Icons.notes_rounded;
+      case 'image':
+        msg = '收到来自 ${item.fromDeviceName} 的图片';
+        icon = Icons.image_outlined;
+      default:
+        msg = '收到来自 ${item.fromDeviceName} 的文件：${item.title}';
+        icon = Icons.insert_drive_file_outlined;
+    }
+    AioToast.show(
+      context,
+      msg,
+      tone: AioToastTone.success,
+      icon: icon,
+      actionLabel: '查看',
+      duration: const Duration(milliseconds: 3600),
+      onTap: () {
+        if (mounted) _openSyncQueue(initialTab: 0);
+      },
+    );
+  }
+
+  void _handleExternalShare(QuickDropIncomingShare share) {
+    if (!mounted || share.isEmpty) return;
+    QuickDropPickerSheet.show(
+      context,
+      sync: widget.sync,
+      onOpenSettings: _openSettings,
+      onOpenDropCenter: () {
+        if (mounted) _openSyncQueue(initialTab: 0);
+      },
+      text: share.text,
+      filePaths: share.files,
     );
   }
 
@@ -374,6 +428,9 @@ class _AioShellState extends State<AioShell>
           final wideScaffold = StableSystemInsetsScope(
             child: DesktopDropHost(
               appState: widget.appState,
+              sync: widget.sync,
+              onOpenSettings: _openSettings,
+              onOpenDropCenter: () => _openSyncQueue(initialTab: 0),
               child: Scaffold(
               body: Row(
                 children: [
@@ -467,6 +524,9 @@ class _AioShellState extends State<AioShell>
         final mobileScaffold = StableSystemInsetsScope(
           child: DesktopDropHost(
             appState: widget.appState,
+            sync: widget.sync,
+            onOpenSettings: _openSettings,
+            onOpenDropCenter: () => _openSyncQueue(initialTab: 0),
             child: Scaffold(
             body: SafeArea(child: content),
             bottomNavigationBar: NavigationBar(

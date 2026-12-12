@@ -68,6 +68,36 @@ pub struct SyncTransferItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DropTransferItem {
+    pub drop_id: String,
+    /// "outgoing" | "incoming"
+    pub direction: String,
+    /// "text" | "image" | "file"
+    pub kind: String,
+    /// Display filename (for file/image) or short preview title (for text)
+    pub title: String,
+    /// Full UTF-8 text payload when `kind == "text"`
+    pub text_content: Option<String>,
+    /// Absolute local path (`Library/Inbox/<name>` for received files, source path for outgoing)
+    pub local_path: Option<String>,
+    pub from_device_id: String,
+    pub from_device_name: String,
+    pub target_device_ids: Vec<String>,
+    pub target_device_names: Vec<String>,
+    pub acked_device_ids: Vec<String>,
+    /// "waiting" | "transferring" | "completed" | "failed"
+    pub state: String,
+    pub transferred_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bps: u64,
+    /// "direct" (P2P UDP) | "relay" (VPS relay) | ""
+    pub route_kind: String,
+    pub error: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncStatusSnapshot {
     pub running: bool,
     pub phase: String,
@@ -81,6 +111,8 @@ pub struct SyncStatusSnapshot {
     pub devices: Vec<SyncDeviceInfo>,
     pub pending_offline_items: Vec<PendingOfflineItem>,
     pub transfer_tasks: Vec<SyncTransferItem>,
+    pub drop_items: Vec<DropTransferItem>,
+    pub latest_incoming_drop_seq: u64,
     pub library_changed_seq: u64,
     pub remote_state_revision: u64,
     pub remote_state_json: Option<String>,
@@ -111,6 +143,8 @@ impl Default for SyncStatusSnapshot {
             devices: Vec::new(),
             pending_offline_items: Vec::new(),
             transfer_tasks: Vec::new(),
+            drop_items: Vec::new(),
+            latest_incoming_drop_seq: 0,
             library_changed_seq: 0,
             remote_state_revision: 0,
             remote_state_json: None,
@@ -239,4 +273,38 @@ pub fn sync_network_changed() -> bool {
 /// Updates the local device's displayed name on the coordinator in-place without restarting iroh.
 pub fn sync_update_device_name(name: String) -> Result<bool> {
     manager::update_device_name(name)
+}
+
+/// Sends encrypted text/link via Quick Drop (inline <= 64KB, auto-file if larger).
+pub fn sync_drop_send_text(
+    target_device_ids: Vec<String>,
+    text: String,
+) -> Result<DropTransferItem> {
+    manager::drop_send_text(target_device_ids, text)
+}
+
+/// Stages one or more local files/images into `.aio-transfer/outbox/` and registers E2EE Quick Drops.
+pub fn sync_drop_send_files(
+    target_device_ids: Vec<String>,
+    abs_paths: Vec<String>,
+) -> Result<Vec<DropTransferItem>> {
+    manager::drop_send_files(target_device_ids, abs_paths)
+}
+
+/// Cancels a pending Quick Drop on the coordinator and immediately cleans its local outbox blob.
+pub fn sync_drop_cancel(drop_id: String) -> Result<bool> {
+    manager::drop_cancel(drop_id)
+}
+
+/// Clears one completed/failed drop history card (when `drop_id` is Some) or all completed cards.
+/// Never deletes user files already saved in `Library/Inbox/`.
+#[flutter_rust_bridge::frb(sync)]
+pub fn sync_drop_clear_history(config_dir: String, drop_id: Option<String>) -> bool {
+    manager::drop_clear_history(&config_dir, drop_id)
+}
+
+/// Loads persisted Quick Drop history cards (works even before connecting cloud sync).
+#[flutter_rust_bridge::frb(sync)]
+pub fn sync_load_drop_history(config_dir: String) -> Vec<DropTransferItem> {
+    manager::load_drop_history_snapshot(&config_dir)
 }

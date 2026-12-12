@@ -1,20 +1,19 @@
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/core/widgets/aio_toast.dart';
+import 'package:aio/features/sync/quick_drop_picker_sheet.dart';
+import 'package:aio/features/sync/quick_drop_platform.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/update/update_banner.dart';
 import 'package:aio/features/update/update_controller.dart';
 import 'package:aio/src/rust/api/sync.dart';
 
-String _fmtBytes(BigInt raw) {
-  final b = raw.toInt();
-  if (b < 1024) return '$b B';
-  if (b < 1024 * 1024) return '${(b / 1024).toStringAsFixed(1)} KB';
-  if (b < 1024 * 1024 * 1024) {
-    return '${(b / (1024 * 1024)).toStringAsFixed(1)} MB';
-  }
-  return '${(b / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
-}
+String _fmtBytes(BigInt raw) => formatDropBytes(raw.toInt());
 
 String _fmtSpeed(BigInt bpsRaw) {
   final bps = bpsRaw.toInt();
@@ -24,13 +23,29 @@ String _fmtSpeed(BigInt bpsRaw) {
   return '${(bps / (1024 * 1024)).toStringAsFixed(1)} MB/s';
 }
 
-/// Download-manager-style sync queue & live transfer progress sheet.
-/// Opened whenever the user taps the status dot (Phone top-right / Tablet & PC bottom-left).
-class SyncQueueSheet extends StatelessWidget {
+String _fmtShortTime(int ms) {
+  if (ms <= 0) return '';
+  final dt = DateTime.fromMillisecondsSinceEpoch(ms);
+  final now = DateTime.now();
+  final diff = now.difference(dt);
+  if (diff.inSeconds < 45) return '刚刚';
+  final hh = dt.hour.toString().padLeft(2, '0');
+  final mm = dt.minute.toString().padLeft(2, '0');
+  if (dt.year == now.year && dt.month == now.month && dt.day == now.day) {
+    return '$hh:$mm';
+  }
+  return '${dt.month}/${dt.day} $hh:$mm';
+}
+
+/// Dual-tab Interconnect Center (`互联中心`):
+/// - Tab 0 (`互传`): Zero-cloud-storage E2EE cross-device Quick Drop (text, clipboard, images, arbitrary files)
+/// - Tab 1 (`书库同步`): Real-time Books / Comics / Music P2P & Relay sync queue + paired device overview
+class SyncQueueSheet extends StatefulWidget {
   final AioAppState appState;
   final SyncController sync;
   final UpdateController? updater;
   final VoidCallback onOpenSettings;
+  final int initialTab;
 
   const SyncQueueSheet({
     super.key,
@@ -38,6 +53,7 @@ class SyncQueueSheet extends StatelessWidget {
     required this.sync,
     this.updater,
     required this.onOpenSettings,
+    this.initialTab = 0,
   });
 
   static Future<void> show(
@@ -46,6 +62,7 @@ class SyncQueueSheet extends StatelessWidget {
     required SyncController sync,
     UpdateController? updater,
     required VoidCallback onOpenSettings,
+    int initialTab = 0,
   }) {
     return showModalBottomSheet<void>(
       context: context,
@@ -56,8 +73,33 @@ class SyncQueueSheet extends StatelessWidget {
         sync: sync,
         updater: updater,
         onOpenSettings: onOpenSettings,
+        initialTab: initialTab,
       ),
     );
+  }
+
+  @override
+  State<SyncQueueSheet> createState() => _SyncQueueSheetState();
+}
+
+class _SyncQueueSheetState extends State<SyncQueueSheet> {
+  late int _tabIndex;
+  Set<String> _selectedDeviceIds = <String>{};
+  final TextEditingController _textCtrl = TextEditingController();
+  final FocusNode _textFocus = FocusNode();
+  bool _sending = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _tabIndex = widget.initialTab.clamp(0, 1);
+  }
+
+  @override
+  void dispose() {
+    _textCtrl.dispose();
+    _textFocus.dispose();
+    super.dispose();
   }
 
   IconData _categoryIcon(String cat) {
@@ -83,7 +125,6 @@ class SyncQueueSheet extends StatelessWidget {
       case 'failed':
         return 2;
       case 'offline':
-        return 3;
       case 'wifi_wait':
         return 3;
       case 'completed':
@@ -99,13 +140,241 @@ class SyncQueueSheet extends StatelessWidget {
     return const Color(0xFF0A84FF);
   }
 
+  List<String> _resolvedTargetIds() {
+    final others = widget.sync.otherDevices;
+    final valid = _selectedDeviceIds
+        .where((id) => others.any((d) => d.deviceId == id))
+        .toList();
+    return valid;
+  }
+
+  Future<void> _sendText(String rawText) async {
+    final trimmed = rawText.trim();
+    if (trimmed.isEmpty || _sending) return;
+    setState(() => _sending = true);
+    try {
+      await widget.sync.sendDropText(
+        targetDeviceIds: _resolvedTargetIds(),
+        text: rawText,
+      );
+      _textCtrl.clear();
+      if (mounted) {
+        AioToast.show(
+          context,
+          '已加密发送',
+          tone: AioToastTone.success,
+          duration: const Duration(milliseconds: 1600),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        AioToast.show(
+          context,
+          e.toString().replaceFirst('Exception: ', ''),
+          tone: AioToastTone.error,
+          duration: const Duration(milliseconds: 2800),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  Future<void> _pasteAndSendClipboard() async {
+    if (_sending) return;
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final txt = data?.text ?? '';
+    if (txt.trim().isEmpty) {
+      if (mounted) {
+        AioToast.show(context, '剪贴板为空', tone: AioToastTone.warning);
+      }
+      return;
+    }
+    await _sendText(txt);
+  }
+
+  Future<void> _pickAndSendFiles() async {
+    if (_sending) return;
+    final picked = await FilePicker.pickFiles(
+      dialogTitle: '选择要互传的文件或图片',
+    );
+    if (picked.isEmpty) return;
+    final paths = picked
+        .map((f) => f.path ?? '')
+        .where((p) => p.isNotEmpty)
+        .toList();
+    if (paths.isEmpty) return;
+
+    setState(() => _sending = true);
+    try {
+      await widget.sync.sendDropFiles(
+        targetDeviceIds: _resolvedTargetIds(),
+        absPaths: paths,
+      );
+      if (mounted) {
+        AioToast.show(
+          context,
+          paths.length == 1 ? '已加入互传队列' : '已加入 ${paths.length} 个互传文件',
+          tone: AioToastTone.success,
+          duration: const Duration(milliseconds: 1800),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        AioToast.show(
+          context,
+          e.toString().replaceFirst('Exception: ', ''),
+          tone: AioToastTone.error,
+          duration: const Duration(milliseconds: 2800),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  Future<void> _cancelDrop(String dropId) async {
+    try {
+      await widget.sync.cancelDrop(dropId);
+      if (mounted) {
+        AioToast.show(context, '已取消传输', duration: const Duration(milliseconds: 1400));
+      }
+    } catch (e) {
+      if (mounted) {
+        AioToast.show(context, '取消失败：$e', tone: AioToastTone.error);
+      }
+    }
+  }
+
+  Future<void> _openLocalFile(String path) async {
+    if (!File(path).existsSync()) {
+      if (mounted) {
+        AioToast.show(context, '本地文件已移动或被删除', tone: AioToastTone.warning);
+      }
+      return;
+    }
+    try {
+      await QuickDropPlatform.openFile(path);
+    } catch (e) {
+      if (mounted) {
+        AioToast.show(context, '无法打开文件：$e', tone: AioToastTone.error);
+      }
+    }
+  }
+
+  Future<void> _saveImageToGallery(String path) async {
+    if (!File(path).existsSync()) {
+      if (mounted) {
+        AioToast.show(context, '图片文件不存在', tone: AioToastTone.warning);
+      }
+      return;
+    }
+    try {
+      await QuickDropPlatform.saveImageToGallery(path);
+      if (mounted) {
+        AioToast.show(
+          context,
+          '已保存到系统相册（Pictures/AiO）',
+          tone: AioToastTone.success,
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        AioToast.show(context, '保存失败：$e', tone: AioToastTone.error);
+      }
+    }
+  }
+
+  Future<void> _shareFileAndroid(String path) async {
+    if (!File(path).existsSync()) {
+      if (mounted) {
+        AioToast.show(context, '本地文件不存在', tone: AioToastTone.warning);
+      }
+      return;
+    }
+    try {
+      await QuickDropPlatform.shareFile(path);
+    } catch (e) {
+      if (mounted) {
+        AioToast.show(context, '分享失败：$e', tone: AioToastTone.error);
+      }
+    }
+  }
+
+  void _openImageViewer(DropTransferItem item) {
+    final path = item.localPath;
+    if (path == null || !File(path).existsSync()) {
+      AioToast.show(context, '本地图片不存在', tone: AioToastTone.warning);
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => _QuickDropImageViewerPage(
+          title: item.title,
+          filePath: path,
+          onSaveGallery: Platform.isAndroid
+              ? () => _saveImageToGallery(path)
+              : null,
+          onOpenSystem: () => _openLocalFile(path),
+          onRevealFolder: Platform.isWindows
+              ? () => QuickDropPlatform.revealInFolder(path)
+              : null,
+        ),
+      ),
+    );
+  }
+
+  void _showFullTextDialog(DropTransferItem item) {
+    final body = item.textContent ?? item.title;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        title: Text(
+          item.direction == 'incoming'
+              ? '来自 ${item.fromDeviceName}'
+              : '发往 ${item.targetDeviceNames.join('、')}',
+          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+        ),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420, maxHeight: 340),
+          child: SingleChildScrollView(
+            child: SelectableText(
+              body,
+              style: const TextStyle(fontSize: 14, height: 1.55),
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('关闭'),
+          ),
+          FilledButton.icon(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: body));
+              if (ctx.mounted) Navigator.pop(ctx);
+              if (mounted) {
+                AioToast.show(context, '已复制到剪贴板', tone: AioToastTone.success);
+              }
+            },
+            icon: const Icon(Icons.copy_rounded, size: 16),
+            label: const Text('复制全部'),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: Listenable.merge([appState, sync]),
+      listenable: Listenable.merge([widget.appState, widget.sync]),
       builder: (context, _) {
         final scheme = Theme.of(context).colorScheme;
+        final sync = widget.sync;
         final st = sync.status;
+
         final sortedTasks = List<SyncTransferItem>.from(st.transferTasks)
           ..sort((a, b) {
             final ord =
@@ -114,16 +383,25 @@ class SyncQueueSheet extends StatelessWidget {
             return b.updatedAtMs.compareTo(a.updatedAtMs);
           });
 
-        final activeCount = sortedTasks
+        final activeSyncCount = sortedTasks
             .where((t) =>
                 t.state == 'downloading' ||
                 t.state == 'uploading' ||
                 t.state == 'queued')
             .length;
-        final offlineCount =
+        final offlineSyncCount =
             sortedTasks.where((t) => t.state == 'offline').length;
-        final completedCount =
+        final completedSyncCount =
             sortedTasks.where((t) => t.state == 'completed').length;
+
+        final dropItems = sync.dropItems;
+        final activeDropCount = dropItems
+            .where((d) => d.state == 'waiting' || d.state == 'transferring')
+            .length;
+        final completedDropCount = dropItems
+            .where((d) => d.state == 'completed' || d.state == 'failed')
+            .length;
+
         final downloading = sync.currentDownloadingTask;
         final uploading = sync.currentUploadingTask;
         final orderedDevices = List<SyncDeviceInfo>.from(st.devices)
@@ -136,27 +414,25 @@ class SyncQueueSheet extends StatelessWidget {
         final String headerSubtitle;
         if (!sync.isEnabled) {
           headerSubtitle = '纯本地离线模式';
-        } else if (uploading != null || downloading != null) {
+        } else if (sync.isUploading || sync.isDownloading) {
           final parts = <String>[];
-          if (uploading != null) {
-            final spd = _fmtSpeed(uploading.speedBps);
-            final rt = uploading.routeKind == 'direct'
+          if (sync.isUploading) {
+            final spd = uploading != null ? _fmtSpeed(uploading.speedBps) : '';
+            final rt = st.uploadRouteKind == 'direct'
                 ? 'P2P'
-                : (uploading.routeKind == 'relay' ? '中继' : '');
+                : (st.uploadRouteKind == 'relay' ? '中继' : '');
             final tag = [if (spd.isNotEmpty) spd, if (rt.isNotEmpty) rt].join(' ');
             parts.add(tag.isNotEmpty ? '↑ $tag' : '↑ 上传中');
           }
-          if (downloading != null) {
-            final spd = _fmtSpeed(downloading.speedBps);
-            final rt = downloading.routeKind == 'direct'
+          if (sync.isDownloading) {
+            final spd = downloading != null ? _fmtSpeed(downloading.speedBps) : '';
+            final rt = st.downloadRouteKind == 'direct'
                 ? 'P2P'
-                : (downloading.routeKind == 'relay' ? '中继' : '');
+                : (st.downloadRouteKind == 'relay' ? '中继' : '');
             final tag = [if (spd.isNotEmpty) spd, if (rt.isNotEmpty) rt].join(' ');
             parts.add(tag.isNotEmpty ? '↓ $tag' : '↓ 下载中');
           }
-          headerSubtitle = '进行中 $activeCount 项 · ${parts.join(' · ')}';
-        } else if (offlineCount > 0) {
-          headerSubtitle = '$offlineCount 项待源设备上线';
+          headerSubtitle = parts.join(' · ');
         } else if (sync.isOnline) {
           final onlineCount = orderedDevices.where((d) => d.online).length;
           headerSubtitle = '$onlineCount/${orderedDevices.length} 台设备在线';
@@ -164,16 +440,20 @@ class SyncQueueSheet extends StatelessWidget {
           headerSubtitle = st.lastError ?? '未连接，正在重连…';
         }
 
+        final canClear = _tabIndex == 0
+            ? completedDropCount > 0
+            : (sync.isEnabled && completedSyncCount > 0);
+
         return DraggableScrollableSheet(
           expand: false,
-          initialChildSize: 0.62,
-          minChildSize: 0.38,
-          maxChildSize: 0.92,
+          initialChildSize: 0.72,
+          minChildSize: 0.42,
+          maxChildSize: 0.94,
           builder: (ctx, scrollCtrl) => Column(
             children: [
               // Header
               Padding(
-                padding: const EdgeInsets.fromLTRB(20, 0, 16, 12),
+                padding: const EdgeInsets.fromLTRB(20, 0, 14, 10),
                 child: Row(
                   children: [
                     Expanded(
@@ -181,7 +461,7 @@ class SyncQueueSheet extends StatelessWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           const Text(
-                            '同步列表',
+                            '互联中心',
                             style: TextStyle(
                               fontSize: 18,
                               fontWeight: FontWeight.w600,
@@ -200,11 +480,18 @@ class SyncQueueSheet extends StatelessWidget {
                         ],
                       ),
                     ),
-                    if (sync.isEnabled && completedCount > 0)
+                    if (canClear)
                       IconButton(
-                        tooltip: '清空已完成',
+                        tooltip: _tabIndex == 0 ? '清空互传记录' : '清空已完成',
                         icon: const Icon(Icons.cleaning_services_outlined, size: 20),
-                        onPressed: sync.clearCompletedTransfers,
+                        onPressed: () {
+                          if (_tabIndex == 0) {
+                            sync.clearDropHistory();
+                            AioToast.show(context, '已清空互传记录（保留本地文件）');
+                          } else {
+                            sync.clearCompletedTransfers();
+                          }
+                        },
                       ),
                     if (sync.isEnabled)
                       IconButton(
@@ -216,12 +503,12 @@ class SyncQueueSheet extends StatelessWidget {
                       IconButton(
                         tooltip: '扫描本地目录',
                         icon: const Icon(Icons.refresh_rounded),
-                        onPressed: () => appState.scanLibrary(),
+                        onPressed: () => widget.appState.scanLibrary(),
                       ),
                     TextButton(
                       onPressed: () {
                         Navigator.pop(ctx);
-                        onOpenSettings();
+                        widget.onOpenSettings();
                       },
                       child: const Text('设置'),
                     ),
@@ -229,94 +516,38 @@ class SyncQueueSheet extends StatelessWidget {
                 ),
               ),
 
-              // Compact online devices bar when connected (left-to-right registration order matching ring dots)
-              if (sync.isEnabled && orderedDevices.isNotEmpty)
-                SizedBox(
-                  height: 36,
-                  child: ListView.separated(
-                    scrollDirection: Axis.horizontal,
-                    padding: const EdgeInsets.symmetric(horizontal: 20),
-                    itemCount: orderedDevices.length,
-                    separatorBuilder: (_, _) => const SizedBox(width: 8),
-                    itemBuilder: (_, i) {
-                      final dev = orderedDevices[i];
-                      return Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 5,
-                        ),
-                        decoration: BoxDecoration(
-                          color: scheme.surfaceContainerHighest
-                              .withValues(alpha: 0.5),
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(
-                            color: dev.online
-                                ? const Color(0xFF34C759).withValues(alpha: 0.35)
-                                : scheme.outlineVariant,
-                          ),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              width: 7,
-                              height: 7,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: dev.online
-                                    ? const Color(0xFF34C759)
-                                    : scheme.outline.withValues(alpha: 0.6),
-                              ),
-                            ),
-                            const SizedBox(width: 5),
-                            Icon(
-                              dev.deviceType == 'pc' || dev.deviceId.startsWith('win_')
-                                  ? Icons.computer_rounded
-                                  : (dev.deviceType == 'tablet'
-                                      ? Icons.tablet_android_rounded
-                                      : Icons.smartphone_rounded),
-                              size: 13,
-                              color: scheme.onSurfaceVariant,
-                            ),
-                            const SizedBox(width: 4),
-                            Text(
-                              dev.isSelf ? '${dev.name}(本机)' : dev.name,
-                              style: const TextStyle(fontSize: 12),
-                            ),
-                          ],
-                        ),
-                      );
-                    },
-                  ),
+              // Dual-Tab Segmented Switcher: [ 互传 | 书库同步 ]
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                child: _buildSegmentedTabs(
+                  scheme,
+                  dropBadge: activeDropCount,
+                  syncBadge: activeSyncCount > 0 ? activeSyncCount : offlineSyncCount,
+                  syncBadgeActive: activeSyncCount > 0,
                 ),
+              ),
 
-              if (sync.isEnabled && st.devices.isNotEmpty)
-                const SizedBox(height: 10),
-              if (updater != null)
+              if (widget.updater != null)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
                   child: AppUpdateCard(
-                    updater: updater!,
+                    updater: widget.updater!,
                     onlyWhenAvailable: true,
                   ),
                 ),
+
               const Divider(height: 1),
 
-              // Body: Transfer List or Empty State
               Expanded(
-                child: !sync.isEnabled
-                    ? _buildOfflineModeHint(ctx, scheme)
-                    : sortedTasks.isEmpty
-                        ? _buildAllSyncedHint(scheme)
-                        : ListView.separated(
-                            controller: scrollCtrl,
-                            padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
-                            itemCount: sortedTasks.length,
-                            separatorBuilder: (_, _) =>
-                                const SizedBox(height: 10),
-                            itemBuilder: (_, i) =>
-                                _buildTaskCard(context, sortedTasks[i]),
-                          ),
+                child: _tabIndex == 0
+                    ? _buildQuickDropTab(ctx, scrollCtrl, scheme, dropItems)
+                    : _buildLibrarySyncTab(
+                        ctx,
+                        scrollCtrl,
+                        scheme,
+                        orderedDevices,
+                        sortedTasks,
+                      ),
               ),
             ],
           ),
@@ -325,7 +556,882 @@ class SyncQueueSheet extends StatelessWidget {
     );
   }
 
-  Widget _buildOfflineModeHint(BuildContext ctx, ColorScheme scheme) {
+  Widget _buildSegmentedTabs(
+    ColorScheme scheme, {
+    required int dropBadge,
+    required int syncBadge,
+    required bool syncBadgeActive,
+  }) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Container(
+      height: 38,
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest.withValues(alpha: isDark ? 0.55 : 0.65),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: _buildSegmentPill(
+              selected: _tabIndex == 0,
+              icon: Icons.swap_horiz_rounded,
+              label: '互传',
+              badgeCount: dropBadge,
+              badgeColor: const Color(0xFF0A84FF),
+              onTap: () => setState(() => _tabIndex = 0),
+            ),
+          ),
+          const SizedBox(width: 4),
+          Expanded(
+            child: _buildSegmentPill(
+              selected: _tabIndex == 1,
+              icon: Icons.cloud_sync_outlined,
+              label: '书库同步',
+              badgeCount: syncBadge,
+              badgeColor: syncBadgeActive
+                  ? const Color(0xFF34C759)
+                  : const Color(0xFFFF9F0A),
+              onTap: () => setState(() => _tabIndex = 1),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSegmentPill({
+    required bool selected,
+    required IconData icon,
+    required String label,
+    required int badgeCount,
+    required Color badgeColor,
+    required VoidCallback onTap,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    return Material(
+      color: selected ? scheme.surface : Colors.transparent,
+      elevation: selected ? 1 : 0,
+      shadowColor: Colors.black.withValues(alpha: 0.12),
+      borderRadius: BorderRadius.circular(9),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(9),
+        onTap: onTap,
+        child: Center(
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                icon,
+                size: 16,
+                color: selected ? scheme.primary : scheme.onSurfaceVariant,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                  color: selected ? scheme.onSurface : scheme.onSurfaceVariant,
+                ),
+              ),
+              if (badgeCount > 0) ...[
+                const SizedBox(width: 5),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1),
+                  decoration: BoxDecoration(
+                    color: badgeColor.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(99),
+                  ),
+                  child: Text(
+                    '$badgeCount',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w700,
+                      color: badgeColor,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // Tab 0: AiO 互传 (Quick Drop)
+  // ───────────────────────────────────────────────────────────────────────────
+
+  Widget _buildQuickDropTab(
+    BuildContext ctx,
+    ScrollController scrollCtrl,
+    ColorScheme scheme,
+    List<DropTransferItem> dropItems,
+  ) {
+    final sync = widget.sync;
+    final otherDevices = sync.otherDevices;
+    final validSelected = _selectedDeviceIds
+        .where((id) => otherDevices.any((d) => d.deviceId == id))
+        .toSet();
+    final targetDevs = validSelected.isEmpty
+        ? otherDevices
+        : otherDevices.where((d) => validSelected.contains(d.deviceId)).toList();
+    final hasOfflineTarget = targetDevs.any((d) => !d.online);
+
+    if (!sync.isEnabled && dropItems.isEmpty) {
+      return _buildOfflineModeHint(
+        ctx,
+        scheme,
+        description: '连接你的私有云并配对多台设备后，可随时端到端加密互传文字、链接、图片与任意文件（云端不存文件）。',
+      );
+    }
+
+    return ListView(
+      controller: scrollCtrl,
+      padding: EdgeInsets.fromLTRB(
+        16,
+        12,
+        16,
+        24 + MediaQuery.viewInsetsOf(ctx).bottom,
+      ),
+      children: [
+        if (!sync.isEnabled) ...[
+          Container(
+            padding: const EdgeInsets.all(12),
+            margin: const EdgeInsets.only(bottom: 12),
+            decoration: BoxDecoration(
+              color: scheme.surfaceContainerHighest.withValues(alpha: 0.45),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.cloud_off_rounded, size: 18, color: scheme.onSurfaceVariant),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '当前处于离线模式，以下为历史接收记录',
+                    style: TextStyle(fontSize: 12.5, color: scheme.onSurfaceVariant),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    widget.onOpenSettings();
+                  },
+                  child: const Text('连接云端'),
+                ),
+              ],
+            ),
+          ),
+        ] else ...[
+          if (otherDevices.isEmpty)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              margin: const EdgeInsets.only(bottom: 14),
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerHighest.withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: scheme.outlineVariant.withValues(alpha: 0.6),
+                ),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.devices_other_rounded, size: 20, color: scheme.primary),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      '配对第二台设备后即可互传文字、图片与文件',
+                      style: TextStyle(fontSize: 12.5, color: scheme.onSurfaceVariant),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () {
+                      Navigator.pop(ctx);
+                      widget.onOpenSettings();
+                    },
+                    child: const Text('去配对'),
+                  ),
+                ],
+              ),
+            )
+          else ...[
+            QuickDropDevicePickerBar(
+              otherDevices: otherDevices,
+              selectedDeviceIds: validSelected,
+              padding: EdgeInsets.zero,
+              onChanged: (next) => setState(() => _selectedDeviceIds = next),
+            ),
+            if (hasOfflineTarget)
+              Padding(
+                padding: const EdgeInsets.only(top: 6, left: 2),
+                child: Text(
+                  '目标离线时会自动加密暂存，对方上线后立即直传',
+                  style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
+                ),
+              ),
+            const SizedBox(height: 10),
+            _buildComposerCard(scheme),
+            const SizedBox(height: 14),
+          ],
+        ],
+
+        if (dropItems.isEmpty)
+          _buildEmptyDropHint(scheme)
+        else ...[
+          for (var i = 0; i < dropItems.length; i++) ...[
+            _buildDropCard(context, dropItems[i]),
+            if (i != dropItems.length - 1) const SizedBox(height: 10),
+          ],
+          const SizedBox(height: 14),
+          Center(
+            child: Text(
+              '接收的文件保存在 Library/Inbox/，不混入书架',
+              style: TextStyle(
+                fontSize: 11.5,
+                color: scheme.onSurfaceVariant.withValues(alpha: 0.78),
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildComposerCard(ColorScheme scheme) {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      decoration: BoxDecoration(
+        color: scheme.surface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: scheme.outlineVariant.withValues(alpha: 0.75),
+        ),
+      ),
+      child: Column(
+        children: [
+          Focus(
+            onKeyEvent: (_, event) {
+              if (Platform.isWindows &&
+                  event is KeyDownEvent &&
+                  event.logicalKey == LogicalKeyboardKey.enter &&
+                  !HardwareKeyboard.instance.isShiftPressed) {
+                if (_textCtrl.text.trim().isNotEmpty) {
+                  _sendText(_textCtrl.text);
+                  return KeyEventResult.handled;
+                }
+              }
+              return KeyEventResult.ignored;
+            },
+            child: TextField(
+              controller: _textCtrl,
+              focusNode: _textFocus,
+              minLines: 1,
+              maxLines: 3,
+              textInputAction: TextInputAction.newline,
+              onChanged: (_) => setState(() {}),
+              style: const TextStyle(fontSize: 13.5, height: 1.4),
+              decoration: InputDecoration(
+                isDense: true,
+                border: InputBorder.none,
+                contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                hintText: '输入文字、链接发给其他设备…',
+                hintStyle: TextStyle(
+                  fontSize: 13.5,
+                  color: scheme.onSurfaceVariant.withValues(alpha: 0.65),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              _buildComposerToolChip(
+                scheme,
+                icon: Icons.content_paste_go_rounded,
+                label: '粘贴发送',
+                onTap: _sending ? null : _pasteAndSendClipboard,
+              ),
+              const SizedBox(width: 8),
+              _buildComposerToolChip(
+                scheme,
+                icon: Icons.attach_file_rounded,
+                label: '文件/图片',
+                onTap: _sending ? null : _pickAndSendFiles,
+              ),
+              const Spacer(),
+              FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onPressed: (_sending || _textCtrl.text.trim().isEmpty)
+                    ? null
+                    : () => _sendText(_textCtrl.text),
+                icon: _sending
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : const Icon(Icons.send_rounded, size: 15),
+                label: const Text('发送', style: TextStyle(fontSize: 12.5)),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildComposerToolChip(
+    ColorScheme scheme, {
+    required IconData icon,
+    required String label,
+    required VoidCallback? onTap,
+  }) {
+    return Material(
+      color: scheme.surfaceContainerHighest.withValues(alpha: 0.5),
+      borderRadius: BorderRadius.circular(10),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 15, color: scheme.primary),
+              const SizedBox(width: 5),
+              Text(
+                label,
+                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEmptyDropHint(ColorScheme scheme) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 34, horizontal: 20),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.swap_horizontal_circle_outlined,
+            size: 40,
+            color: scheme.onSurfaceVariant.withValues(alpha: 0.55),
+          ),
+          const SizedBox(height: 10),
+          const Text(
+            '跨设备加密直传',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            Platform.isWindows
+                ? '直接拖拽任意文件到窗口，或在上方粘贴文字/选择文件发送；手机相册也可直接分享到「AiO 互传」。'
+                : '在相册、微信或浏览器点「分享 → AiO 互传」，或在上方一键粘贴剪贴板发送给电脑与平板。',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 12.5,
+              height: 1.55,
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDropCard(BuildContext context, DropTransferItem item) {
+    final scheme = Theme.of(context).colorScheme;
+    final isOutgoing = item.direction == 'outgoing';
+    final isActive = item.state == 'transferring';
+    final isWaiting = item.state == 'waiting';
+    final isCompleted = item.state == 'completed';
+    final isFailed = item.state == 'failed';
+    final total = item.totalBytes.toInt();
+    final done = item.transferredBytes.toInt();
+    final ratio = total > 0 ? (done / total).clamp(0.0, 1.0) : 0.0;
+    final pct = (ratio * 100).round();
+    final speed = _fmtSpeed(item.speedBps);
+
+    final Color accent;
+    final String statusText;
+    if (isActive) {
+      accent = _routeAccent(item.routeKind);
+      statusText = '${isOutgoing ? '↑' : '↓'} $pct%';
+    } else if (isWaiting) {
+      accent = const Color(0xFFFF9F0A);
+      if (isOutgoing && item.targetDeviceIds.length > 1 && item.ackedDeviceIds.isNotEmpty) {
+        statusText = '已达 ${item.ackedDeviceIds.length}/${item.targetDeviceIds.length}';
+      } else {
+        statusText = '等待上线';
+      }
+    } else if (isCompleted) {
+      accent = const Color(0xFF34C759);
+      statusText = isOutgoing ? '已送达' : '已接收';
+    } else {
+      accent = scheme.error;
+      statusText = '失败';
+    }
+
+    final peerLabel = isOutgoing
+        ? '发往 ${item.targetDeviceNames.isEmpty ? '全部设备' : item.targetDeviceNames.join('、')}'
+        : '来自 ${item.fromDeviceName}';
+    final timeStr = _fmtShortTime(item.createdAtMs);
+
+    String detailLine;
+    if (isActive) {
+      final spd = speed.isNotEmpty ? ' · $speed' : '';
+      detailLine = '${_fmtBytes(item.transferredBytes)} / ${_fmtBytes(item.totalBytes)}$spd';
+    } else if (isWaiting) {
+      if (isOutgoing) {
+        final unackedNames = <String>[];
+        for (var i = 0; i < item.targetDeviceIds.length; i++) {
+          if (!item.ackedDeviceIds.contains(item.targetDeviceIds[i])) {
+            final name = i < item.targetDeviceNames.length
+                ? item.targetDeviceNames[i]
+                : '目标设备';
+            unackedNames.add(name);
+          }
+        }
+        final waitWho = unackedNames.isEmpty ? '目标设备' : unackedNames.join('、');
+        detailLine = item.kind == 'text'
+            ? '等待 $waitWho 上线接收'
+            : '等待 $waitWho 上线后自动传输 · ${_fmtBytes(item.totalBytes)}';
+      } else {
+        detailLine = '等待 ${item.fromDeviceName} 上线后自动接收 · ${_fmtBytes(item.totalBytes)}';
+      }
+    } else if (isFailed) {
+      detailLine = item.error ?? '传输失败';
+    } else {
+      detailLine = item.kind == 'text'
+          ? '$peerLabel${timeStr.isNotEmpty ? ' · $timeStr' : ''}'
+          : '${_fmtBytes(item.totalBytes)} · $peerLabel${timeStr.isNotEmpty ? ' · $timeStr' : ''}';
+    }
+
+    final localPath = item.localPath;
+    final hasLocalFile = localPath != null &&
+        localPath.isNotEmpty &&
+        File(localPath).existsSync();
+    final showImageThumb = item.kind == 'image' && hasLocalFile;
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: scheme.surface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: isActive
+              ? accent.withValues(alpha: 0.45)
+              : scheme.outlineVariant.withValues(alpha: 0.72),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Leading thumbnail or crisp icon
+              if (showImageThumb)
+                GestureDetector(
+                  onTap: () => _openImageViewer(item),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(10),
+                    child: Image.file(
+                      File(localPath),
+                      width: 48,
+                      height: 48,
+                      cacheWidth: 256,
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) => _dropTypeIconBox(item.kind, accent),
+                    ),
+                  ),
+                )
+              else
+                _dropTypeIconBox(item.kind, accent),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (item.kind == 'text')
+                      GestureDetector(
+                        onTap: () => _showFullTextDialog(item),
+                        child: Text(
+                          item.textContent ?? item.title,
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w500,
+                            height: 1.4,
+                          ),
+                        ),
+                      )
+                    else
+                      Text(
+                        item.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    const SizedBox(height: 3),
+                    Text(
+                      detailLine,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: isFailed ? scheme.error : scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (item.routeKind == 'direct' || item.routeKind == 'relay') ...[
+                        _routePill(item.routeKind),
+                        const SizedBox(width: 5),
+                      ],
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                        decoration: BoxDecoration(
+                          color: accent.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(7),
+                        ),
+                        child: Text(
+                          statusText,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: accent,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (isWaiting || isActive) ...[
+                    const SizedBox(height: 2),
+                    if (isOutgoing)
+                      IconButton(
+                        tooltip: '取消传输',
+                        visualDensity: VisualDensity.compact,
+                        constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                        padding: EdgeInsets.zero,
+                        icon: Icon(Icons.close_rounded, size: 16, color: scheme.onSurfaceVariant),
+                        onPressed: () => _cancelDrop(item.dropId),
+                      ),
+                  ] else ...[
+                    const SizedBox(height: 2),
+                    IconButton(
+                      tooltip: '移除记录',
+                      visualDensity: VisualDensity.compact,
+                      constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                      padding: EdgeInsets.zero,
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 15,
+                        color: scheme.onSurfaceVariant.withValues(alpha: 0.7),
+                      ),
+                      onPressed: () => widget.sync.clearDropHistory(dropId: item.dropId),
+                    ),
+                  ],
+                ],
+              ),
+            ],
+          ),
+
+          if (isActive) ...[
+            const SizedBox(height: 10),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(
+                value: total > 0 ? ratio : null,
+                minHeight: 4,
+                backgroundColor: scheme.surfaceContainerHighest,
+                color: accent,
+              ),
+            ),
+          ],
+
+          // Quick action bar on completed items (or outgoing text)
+          if (isCompleted || item.kind == 'text') ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                if (item.kind == 'text') ...[
+                  _dropActionChip(
+                    scheme,
+                    icon: Icons.copy_rounded,
+                    label: '复制',
+                    onTap: () async {
+                      await Clipboard.setData(
+                        ClipboardData(text: item.textContent ?? item.title),
+                      );
+                      if (context.mounted) {
+                        AioToast.show(context, '已复制', tone: AioToastTone.success);
+                      }
+                    },
+                  ),
+                  if ((item.textContent?.length ?? 0) > 60)
+                    _dropActionChip(
+                      scheme,
+                      icon: Icons.open_in_full_rounded,
+                      label: '查看全文',
+                      onTap: () => _showFullTextDialog(item),
+                    ),
+                ] else if (hasLocalFile) ...[
+                  if (item.kind == 'image')
+                    _dropActionChip(
+                      scheme,
+                      icon: Icons.visibility_outlined,
+                      label: '查看',
+                      onTap: () => _openImageViewer(item),
+                    )
+                  else
+                    _dropActionChip(
+                      scheme,
+                      icon: Icons.open_in_new_rounded,
+                      label: '打开',
+                      onTap: () => _openLocalFile(localPath),
+                    ),
+                  if (Platform.isWindows) ...[
+                    if (item.kind == 'image')
+                      _dropActionChip(
+                        scheme,
+                        icon: Icons.open_in_new_rounded,
+                        label: '系统打开',
+                        onTap: () => _openLocalFile(localPath),
+                      ),
+                    _dropActionChip(
+                      scheme,
+                      icon: Icons.folder_open_rounded,
+                      label: '所在目录',
+                      onTap: () => QuickDropPlatform.revealInFolder(localPath),
+                    ),
+                  ],
+                  if (Platform.isAndroid) ...[
+                    if (item.kind == 'image')
+                      _dropActionChip(
+                        scheme,
+                        icon: Icons.photo_library_outlined,
+                        label: '存相册',
+                        onTap: () => _saveImageToGallery(localPath),
+                      ),
+                    _dropActionChip(
+                      scheme,
+                      icon: Icons.share_outlined,
+                      label: '分享',
+                      onTap: () => _shareFileAndroid(localPath),
+                    ),
+                  ],
+                ],
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _dropTypeIconBox(String kind, Color accent) {
+    final IconData icon;
+    switch (kind) {
+      case 'text':
+        icon = Icons.notes_rounded;
+      case 'image':
+        icon = Icons.image_outlined;
+      default:
+        icon = Icons.insert_drive_file_outlined;
+    }
+    return Container(
+      width: 40,
+      height: 40,
+      decoration: BoxDecoration(
+        color: accent.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(11),
+      ),
+      alignment: Alignment.center,
+      child: Icon(icon, size: 20, color: accent),
+    );
+  }
+
+  Widget _dropActionChip(
+    ColorScheme scheme, {
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      color: scheme.surfaceContainerHighest.withValues(alpha: 0.55),
+      borderRadius: BorderRadius.circular(8),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(8),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 13.5, color: scheme.primary),
+              const SizedBox(width: 4),
+              Text(
+                label,
+                style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _routePill(String routeKind) {
+    final isDirect = routeKind == 'direct';
+    final color = isDirect ? const Color(0xFF28A745) : const Color(0xFF0A84FF);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
+      decoration: BoxDecoration(
+        color: (isDirect ? const Color(0xFF34C759) : const Color(0xFF0A84FF))
+            .withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(7),
+      ),
+      child: Text(
+        isDirect ? 'P2P' : '中继',
+        style: TextStyle(
+          fontSize: 10.5,
+          fontWeight: FontWeight.w600,
+          color: color,
+        ),
+      ),
+    );
+  }
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // Tab 1: 书库同步 (Existing Library Sync Queue & Devices)
+  // ───────────────────────────────────────────────────────────────────────────
+
+  Widget _buildLibrarySyncTab(
+    BuildContext ctx,
+    ScrollController scrollCtrl,
+    ColorScheme scheme,
+    List<SyncDeviceInfo> orderedDevices,
+    List<SyncTransferItem> sortedTasks,
+  ) {
+    final sync = widget.sync;
+    if (!sync.isEnabled) {
+      return _buildOfflineModeHint(
+        ctx,
+        scheme,
+        description: '前往设置连接你的私有云或粘贴配对码后，这里会实时显示多端书库同步队列与下载进度。',
+      );
+    }
+
+    return Column(
+      children: [
+        if (orderedDevices.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          SizedBox(
+            height: 36,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              itemCount: orderedDevices.length,
+              separatorBuilder: (_, _) => const SizedBox(width: 8),
+              itemBuilder: (_, i) {
+                final dev = orderedDevices[i];
+                return Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerHighest.withValues(alpha: 0.5),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                      color: dev.online
+                          ? const Color(0xFF34C759).withValues(alpha: 0.35)
+                          : scheme.outlineVariant,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: dev.online
+                              ? const Color(0xFF34C759)
+                              : scheme.outline.withValues(alpha: 0.6),
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Icon(
+                        deviceTypeIcon(dev),
+                        size: 13,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        dev.isSelf ? '${dev.name}(本机)' : dev.name,
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+          const SizedBox(height: 8),
+        ],
+        Expanded(
+          child: sortedTasks.isEmpty
+              ? _buildAllSyncedHint(scheme)
+              : ListView.separated(
+                  controller: scrollCtrl,
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
+                  itemCount: sortedTasks.length,
+                  separatorBuilder: (_, _) => const SizedBox(height: 10),
+                  itemBuilder: (_, i) => _buildTaskCard(context, sortedTasks[i]),
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildOfflineModeHint(
+    BuildContext ctx,
+    ColorScheme scheme, {
+    required String description,
+  }) {
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(28),
@@ -344,7 +1450,7 @@ class SyncQueueSheet extends StatelessWidget {
             ),
             const SizedBox(height: 6),
             Text(
-              '前往设置连接你的私有云或粘贴配对码后，这里会实时显示多端同步队列与下载进度。',
+              description,
               textAlign: TextAlign.center,
               style: TextStyle(
                 fontSize: 12.5,
@@ -356,7 +1462,7 @@ class SyncQueueSheet extends StatelessWidget {
             FilledButton.tonal(
               onPressed: () {
                 Navigator.pop(ctx);
-                onOpenSettings();
+                widget.onOpenSettings();
               },
               child: const Text('前往同步设置'),
             ),
@@ -533,29 +1639,7 @@ class SyncQueueSheet extends StatelessWidget {
               ),
               const SizedBox(width: 8),
               if (task.routeKind == 'direct' || task.routeKind == 'relay') ...[
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 3,
-                  ),
-                  decoration: BoxDecoration(
-                    color: (task.routeKind == 'direct'
-                            ? const Color(0xFF34C759)
-                            : const Color(0xFF0A84FF))
-                        .withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(7),
-                  ),
-                  child: Text(
-                    task.routeKind == 'direct' ? 'P2P' : '中继',
-                    style: TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w600,
-                      color: task.routeKind == 'direct'
-                          ? const Color(0xFF28A745)
-                          : const Color(0xFF0A84FF),
-                    ),
-                  ),
-                ),
+                _routePill(task.routeKind),
                 const SizedBox(width: 6),
               ],
               Container(
@@ -581,7 +1665,7 @@ class SyncQueueSheet extends StatelessWidget {
                   constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
                   padding: EdgeInsets.zero,
                   icon: Icon(Icons.refresh_rounded, size: 17, color: scheme.primary),
-                  onPressed: sync.triggerNow,
+                  onPressed: widget.sync.triggerNow,
                 ),
               ],
             ],
@@ -599,6 +1683,72 @@ class SyncQueueSheet extends StatelessWidget {
             ),
           ],
         ],
+      ),
+    );
+  }
+}
+
+class _QuickDropImageViewerPage extends StatelessWidget {
+  final String title;
+  final String filePath;
+  final VoidCallback? onSaveGallery;
+  final VoidCallback onOpenSystem;
+  final VoidCallback? onRevealFolder;
+
+  const _QuickDropImageViewerPage({
+    required this.title,
+    required this.filePath,
+    this.onSaveGallery,
+    required this.onOpenSystem,
+    this.onRevealFolder,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        backgroundColor: Colors.black.withValues(alpha: 0.72),
+        foregroundColor: Colors.white,
+        title: Text(
+          title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 15),
+        ),
+        actions: [
+          if (onSaveGallery != null)
+            IconButton(
+              tooltip: '保存到相册',
+              icon: const Icon(Icons.save_alt_rounded),
+              onPressed: onSaveGallery,
+            ),
+          if (onRevealFolder != null)
+            IconButton(
+              tooltip: '打开所在目录',
+              icon: const Icon(Icons.folder_open_rounded),
+              onPressed: onRevealFolder,
+            ),
+          IconButton(
+            tooltip: '系统打开',
+            icon: const Icon(Icons.open_in_new_rounded),
+            onPressed: onOpenSystem,
+          ),
+        ],
+      ),
+      body: Center(
+        child: InteractiveViewer(
+          minScale: 0.5,
+          maxScale: 5.0,
+          child: Image.file(
+            File(filePath),
+            fit: BoxFit.contain,
+            errorBuilder: (_, _, _) => const Text(
+              '无法加载图片',
+              style: TextStyle(color: Colors.white70),
+            ),
+          ),
+        ),
       ),
     );
   }

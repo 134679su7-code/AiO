@@ -2,6 +2,7 @@ package com.aio.media.aio
 
 import android.Manifest
 import android.app.Activity
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -10,6 +11,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
+import android.media.MediaScannerConnection
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -17,10 +19,14 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.provider.Settings
+import android.webkit.MimeTypeMap
 import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.core.app.ActivityCompat
@@ -46,6 +52,7 @@ class MainActivity : AudioServiceActivity() {
     private var volumeChannel: MethodChannel? = null
     private var networkChannel: MethodChannel? = null
     private var lyricsChannel: MethodChannel? = null
+    private var shareChannel: MethodChannel? = null
     private var floatingLyrics: FloatingLyricsOverlay? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -54,6 +61,9 @@ class MainActivity : AudioServiceActivity() {
     private var interceptVolumeKeys: Boolean = false
     private var pendingQrResult: MethodChannel.Result? = null
     private val pdfExecutor = Executors.newSingleThreadExecutor()
+    private val shareExecutor = Executors.newSingleThreadExecutor()
+    private var shareDartReady: Boolean = false
+    private var pendingSharePayload: Map<String, Any?>? = null
     private var cachedPdfPath: String? = null
     private var cachedPdfMtime: Long = 0L
     private var cachedPdfPfd: ParcelFileDescriptor? = null
@@ -62,6 +72,14 @@ class MainActivity : AudioServiceActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applyEdgeToEdge(isDark = isSystemNightMode(), bgColor = null)
+        cleanupOldIncomingShares()
+        handleIncomingShareIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
     }
 
     private fun isSystemNightMode(): Boolean {
@@ -515,6 +533,279 @@ class MainActivity : AudioServiceActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        val shareCh = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.aio.media.aio/share_drop"
+        )
+        shareChannel = shareCh
+        shareCh.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "consumePendingShare" -> {
+                    shareDartReady = true
+                    val payload = pendingSharePayload
+                    pendingSharePayload = null
+                    result.success(payload)
+                }
+                "saveImageToGallery" -> {
+                    val path = (call.arguments as? String)?.trim() ?: ""
+                    if (path.isEmpty()) {
+                        result.error("BAD_ARG", "图片路径为空", null)
+                        return@setMethodCallHandler
+                    }
+                    shareExecutor.execute {
+                        try {
+                            saveImageFileToGallery(File(path))
+                            mainHandler.post { result.success(true) }
+                        } catch (e: Exception) {
+                            mainHandler.post {
+                                result.error("SAVE_ERR", e.message ?: "保存到相册失败", null)
+                            }
+                        }
+                    }
+                }
+                "openFileWithSystem" -> {
+                    val path = (call.arguments as? String)?.trim() ?: ""
+                    if (path.isEmpty()) {
+                        result.error("BAD_ARG", "文件路径为空", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        openLocalFileWithSystem(File(path))
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.error("OPEN_ERR", e.message ?: "无法打开文件", null)
+                    }
+                }
+                "shareFileWithSystem" -> {
+                    val path = (call.arguments as? String)?.trim() ?: ""
+                    if (path.isEmpty()) {
+                        result.error("BAD_ARG", "文件路径为空", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        shareLocalFileWithSystem(File(path))
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.error("SHARE_ERR", e.message ?: "无法分享文件", null)
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    private fun cleanupOldIncomingShares() {
+        shareExecutor.execute {
+            val cutoff = System.currentTimeMillis() - 24L * 3600L * 1000L
+            for (sub in listOf("incoming_share", "share_open")) {
+                val dir = File(cacheDir, sub)
+                if (!dir.isDirectory) continue
+                dir.listFiles()?.forEach { f ->
+                    if (f.lastModified() < cutoff) {
+                        try { f.deleteRecursively() } catch (_: Exception) {}
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleIncomingShareIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action ?: return
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+
+        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+        val uris = mutableListOf<Uri>()
+        if (action == Intent.ACTION_SEND) {
+            val single = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (single != null) uris.add(single)
+        } else {
+            val multi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+            }
+            if (multi != null) uris.addAll(multi)
+        }
+
+        if (uris.isEmpty() && sharedText.isNullOrEmpty()) return
+
+        // Clear action so Android config changes don't re-trigger the same share
+        intent.action = null
+
+        shareExecutor.execute {
+            val copiedPaths = mutableListOf<String>()
+            val stageDir = File(cacheDir, "incoming_share").apply { mkdirs() }
+            val batchTs = System.currentTimeMillis()
+            for ((idx, uri) in uris.withIndex()) {
+                try {
+                    val fileName = resolveSharedDisplayName(uri, idx)
+                    val itemDir = File(stageDir, "${batchTs}_$idx").apply { mkdirs() }
+                    val dest = File(itemDir, fileName)
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        dest.outputStream().use { output ->
+                            input.copyTo(output, 64 * 1024)
+                        }
+                    }
+                    if (dest.isFile && dest.length() > 0) {
+                        copiedPaths.add(dest.absolutePath)
+                    }
+                } catch (_: Exception) {}
+            }
+
+            if (copiedPaths.isEmpty() && sharedText.isNullOrEmpty()) return@execute
+
+            val payload = mapOf<String, Any?>(
+                "text" to (if (copiedPaths.isEmpty()) sharedText else null),
+                "files" to copiedPaths
+            )
+
+            mainHandler.post {
+                if (shareDartReady && shareChannel != null) {
+                    shareChannel?.invokeMethod("onShareReceived", payload)
+                } else {
+                    pendingSharePayload = payload
+                }
+            }
+        }
+    }
+
+    private fun resolveSharedDisplayName(uri: Uri, idx: Int): String {
+        var name: String? = null
+        try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val col = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (col >= 0) name = c.getString(col)
+                }
+            }
+        } catch (_: Exception) {}
+
+        if (name.isNullOrBlank()) {
+            name = uri.lastPathSegment?.substringAfterLast('/')
+        }
+        var safe = (name ?: "shared_${idx + 1}")
+            .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+            .trim()
+        if (safe.isEmpty() || safe == "." || safe == "..") {
+            safe = "shared_${idx + 1}"
+        }
+        if (!safe.contains('.')) {
+            val mime = contentResolver.getType(uri)
+            val ext = if (!mime.isNullOrBlank()) {
+                MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+            } else null
+            if (!ext.isNullOrBlank()) {
+                safe = "$safe.$ext"
+            }
+        }
+        return safe
+    }
+
+    private fun detectMimeType(file: File): String {
+        val ext = file.extension.lowercase()
+        if (ext.isNotEmpty()) {
+            val fromMap = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            if (!fromMap.isNullOrBlank()) return fromMap
+        }
+        return when (ext) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "pdf" -> "application/pdf"
+            "txt" -> "text/plain"
+            "apk" -> "application/vnd.android.package-archive"
+            else -> "*/*"
+        }
+    }
+
+    private fun resolveShareableUri(file: File): Uri {
+        return try {
+            FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        } catch (_: IllegalArgumentException) {
+            val stageDir = File(cacheDir, "share_open").apply { mkdirs() }
+            val copy = File(stageDir, file.name)
+            file.copyTo(copy, overwrite = true)
+            FileProvider.getUriForFile(this, "$packageName.fileprovider", copy)
+        }
+    }
+
+    private fun openLocalFileWithSystem(file: File) {
+        if (!file.isFile) throw IllegalStateException("文件不存在")
+        val uri = resolveShareableUri(file)
+        val mime = detectMimeType(file)
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val chooser = Intent.createChooser(viewIntent, "打开方式").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(chooser)
+    }
+
+    private fun shareLocalFileWithSystem(file: File) {
+        if (!file.isFile) throw IllegalStateException("文件不存在")
+        val uri = resolveShareableUri(file)
+        val mime = detectMimeType(file)
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(sendIntent, "分享文件").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(chooser)
+    }
+
+    private fun saveImageFileToGallery(file: File) {
+        if (!file.isFile) throw IllegalStateException("图片文件不存在")
+        val mime = detectMimeType(file).let { if (it.startsWith("image/")) it else "image/jpeg" }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, file.name)
+                put(MediaStore.Images.Media.MIME_TYPE, mime)
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/AiO")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("无法写入系统相册")
+            try {
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    file.inputStream().use { inp -> inp.copyTo(out, 64 * 1024) }
+                } ?: throw IllegalStateException("无法打开相册输出流")
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+            } catch (e: Exception) {
+                contentResolver.delete(uri, null, null)
+                throw e
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val picsDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                "AiO"
+            ).apply { mkdirs() }
+            val dest = File(picsDir, file.name)
+            file.copyTo(dest, overwrite = true)
+            MediaScannerConnection.scanFile(
+                applicationContext,
+                arrayOf(dest.absolutePath),
+                arrayOf(mime),
+                null
+            )
+        }
     }
 
     private fun openPdfRendererCached(path: String): PdfRenderer {
@@ -606,6 +897,7 @@ class MainActivity : AudioServiceActivity() {
         }
         floatingLyrics = null
         lyricsChannel = null
+        shareChannel = null
         networkCallback?.let { cb ->
             try {
                 val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -615,6 +907,7 @@ class MainActivity : AudioServiceActivity() {
         networkCallback = null
         pdfExecutor.execute { closePdfRendererCached() }
         pdfExecutor.shutdown()
+        shareExecutor.shutdown()
         super.onDestroy()
     }
 

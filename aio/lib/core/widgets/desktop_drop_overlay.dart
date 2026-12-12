@@ -7,18 +7,27 @@ import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/widgets/aio_brand_icon.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
+import 'package:aio/features/sync/quick_drop_picker_sheet.dart';
+import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
 
-/// Listens for native Windows OLE drag-and-drop events and handles smart media import.
+/// Listens for native Windows OLE drag-and-drop events and handles smart media import
+/// as well as instant AiO 互传 for arbitrary non-library files.
 /// On non-Windows platforms this widget is a zero-cost transparent pass-through.
 class DesktopDropHost extends StatefulWidget {
   final AioAppState appState;
+  final SyncController? sync;
+  final VoidCallback? onOpenSettings;
+  final VoidCallback? onOpenDropCenter;
   final Widget child;
 
   const DesktopDropHost({
     super.key,
     required this.appState,
+    this.sync,
+    this.onOpenSettings,
+    this.onOpenDropCenter,
     required this.child,
   });
 
@@ -140,11 +149,25 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
 
     final totalRecognized =
         preview.musicCount + preview.novelCount + preview.comicCount;
+    final regularFiles =
+        paths.where((p) => File(p).existsSync()).toList(growable: false);
+
     if (totalRecognized == 0) {
+      if (regularFiles.isNotEmpty && widget.sync != null) {
+        if (!mounted) return;
+        await QuickDropPickerSheet.show(
+          context,
+          sync: widget.sync!,
+          onOpenSettings: widget.onOpenSettings ?? () {},
+          onOpenDropCenter: widget.onOpenDropCenter,
+          filePaths: regularFiles,
+        );
+        return;
+      }
       if (mounted) {
         AioToast.show(
           context,
-          '未识别到可导入的音乐、图书或漫画文件',
+          '未识别到可导入的书库文件（暂不支持直接互传文件夹）',
           tone: AioToastTone.warning,
         );
       }
@@ -159,8 +182,22 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
     } else if (behavior == 'move') {
       moveFiles = true;
     } else {
-      final choice = await _showDropChoiceDialog(preview);
+      final choice = await _showDropChoiceDialog(
+        preview,
+        canQuickDrop: widget.sync != null && regularFiles.isNotEmpty,
+      );
       if (choice == null) return;
+      if (choice.quickDrop) {
+        if (!mounted || widget.sync == null) return;
+        await QuickDropPickerSheet.show(
+          context,
+          sync: widget.sync!,
+          onOpenSettings: widget.onOpenSettings ?? () {},
+          onOpenDropCenter: widget.onOpenDropCenter,
+          filePaths: regularFiles,
+        );
+        return;
+      }
       moveFiles = choice.moveFiles;
       if (choice.remember) {
         await widget.appState.updateDevice(
@@ -209,7 +246,10 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
     }
   }
 
-  Future<_DropChoice?> _showDropChoiceDialog(DropInspectResult preview) async {
+  Future<_DropChoice?> _showDropChoiceDialog(
+    DropInspectResult preview, {
+    required bool canQuickDrop,
+  }) async {
     bool remember = true;
     final parts = <String>[];
     if (preview.novelCount > 0) parts.add('${preview.novelCount} 项图书 → Novels/');
@@ -231,7 +271,7 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
               ],
             ),
             content: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 400),
+              constraints: const BoxConstraints(maxWidth: 420),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -280,6 +320,34 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
                       style: TextStyle(fontSize: 13),
                     ),
                   ),
+                  if (canQuickDrop) ...[
+                    const SizedBox(height: 4),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton.icon(
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        onPressed: () => Navigator.pop(
+                          ctx,
+                          const _DropChoice(
+                            moveFiles: false,
+                            remember: false,
+                            quickDrop: true,
+                          ),
+                        ),
+                        icon: const Icon(Icons.swap_horiz_rounded, size: 17),
+                        label: const Text(
+                          '改为互传给其他设备',
+                          style: TextStyle(fontSize: 13),
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -358,7 +426,7 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
                             _importing
                                 ? '正在整理归位到本地目录…'
                                 : (hasRoot
-                                    ? '松手导入到 AiO 本地媒体库'
+                                    ? '松手导入书库或跨设备互传'
                                     : '松手将此文件夹设为 AiO 本地目录'),
                             style: const TextStyle(
                               fontSize: 18,
@@ -369,7 +437,7 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
                           Text(
                             _importing
                                 ? '原文件结构保持开放透明'
-                                : '自动识别音乐 / 图书 / 漫画并按目录归位',
+                                : '自动识别音乐 / 图书 / 漫画入库 · 其他文件自动唤起 AiO 互传',
                             style: TextStyle(
                               fontSize: 13.5,
                               color: scheme.onSurfaceVariant,
@@ -391,5 +459,10 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
 class _DropChoice {
   final bool moveFiles;
   final bool remember;
-  const _DropChoice({required this.moveFiles, required this.remember});
+  final bool quickDrop;
+  const _DropChoice({
+    required this.moveFiles,
+    required this.remember,
+    this.quickDrop = false,
+  });
 }

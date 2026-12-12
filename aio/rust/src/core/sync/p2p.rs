@@ -879,3 +879,190 @@ where
     // stays warm across subsequent files and sync cycles!
     Ok(route_kind)
 }
+
+/// Pulls a single file (`remote_rel_path` inside peer's library root, e.g. `.aio-transfer/outbox/<id>.blob`)
+/// directly to an explicit local `final_dest` path (e.g. `Library/Inbox/<safe_name>`),
+/// reusing pooled P2P Direct / Relay QUIC connections, byte-range resume, and BLAKE3 verification.
+pub async fn pull_file_to_dest<F>(
+    endpoint: &Endpoint,
+    conn_pool: &PeerConnPool,
+    peer_addr_json: &str,
+    library_root: &Path,
+    remote_rel_path: &str,
+    final_dest: &Path,
+    expected_blake3: &str,
+    mut on_progress: F,
+) -> Result<String>
+where
+    F: FnMut(u64, u64, u64, &str),
+{
+    let peer_addr: EndpointAddr = serde_json::from_str(peer_addr_json)
+        .map_err(|e| anyhow!("解析对端 iroh 地址失败: {}", e))?;
+    let peer_id = peer_addr.id;
+
+    let tmp_root = library_root.join(".aio_tmp");
+    fs::create_dir_all(&tmp_root).await?;
+    let stage_key = make_stage_key(remote_rel_path, expected_blake3);
+    let primary_part = tmp_root.join(format!("drop_{}.part", stage_key));
+
+    let existing_part_len = if primary_part.is_file() {
+        tokio::fs::metadata(&primary_part)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut conn = get_or_connect_peer(endpoint, conn_pool, peer_addr.clone(), true).await?;
+    let (mut send, mut recv) = match tokio::time::timeout(STREAM_IDLE_TIMEOUT, conn.open_bi()).await {
+        Ok(Ok(pair)) => pair,
+        _ => {
+            {
+                let mut guard = conn_pool.lock().await;
+                guard.remove(&peer_id);
+            }
+            conn = get_or_connect_peer(endpoint, conn_pool, peer_addr, true).await?;
+            tokio::time::timeout(STREAM_IDLE_TIMEOUT, conn.open_bi())
+                .await
+                .map_err(|_| anyhow!("建立传输通道超时"))??
+        }
+    };
+
+    tokio::time::timeout(
+        STREAM_IDLE_TIMEOUT,
+        write_frame_json(
+            &mut send,
+            &PullRequest {
+                rel_path: remote_rel_path.to_string(),
+                is_dir: false,
+                sidecars: Vec::new(),
+                start_offset: existing_part_len,
+            },
+        ),
+    )
+    .await
+    .map_err(|_| anyhow!("发送互传拉取请求超时"))??;
+    send.finish()?;
+
+    let resp: PullResponseHeader =
+        tokio::time::timeout(STREAM_IDLE_TIMEOUT, read_frame_json(&mut recv))
+            .await
+            .map_err(|_| anyhow!("等待发送端响应超时"))??;
+    if !resp.ok || resp.files.is_empty() {
+        return Err(anyhow!(
+            "发送端拒绝或未找到暂存文件: {}",
+            resp.error.unwrap_or_default()
+        ));
+    }
+
+    let meta = &resp.files[0];
+    let total_bytes = meta.size;
+    let resumed_bytes = if resp.resumed_offset > 0
+        && resp.resumed_offset <= existing_part_len
+        && resp.resumed_offset < total_bytes
+    {
+        resp.resumed_offset
+    } else {
+        0
+    };
+
+    let mut transferred_bytes: u64 = resumed_bytes;
+    let started_at = Instant::now();
+    let mut last_emit = Instant::now();
+    let mut last_emit_bytes: u64 = resumed_bytes;
+    let mut route_kind = detect_route_kind(&conn);
+    on_progress(transferred_bytes, total_bytes, 0, &route_kind);
+
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut hasher = blake3::Hasher::new();
+    let mut out_file;
+    let mut remaining;
+
+    if resumed_bytes > 0 {
+        let mut existing = File::open(&primary_part).await?;
+        let mut left_to_hash = resumed_bytes;
+        while left_to_hash > 0 {
+            let take = (left_to_hash as usize).min(buf.len());
+            let n = existing.read(&mut buf[..take]).await?;
+            if n == 0 {
+                return Err(anyhow!("断点缓存文件读取异常"));
+            }
+            hasher.update(&buf[..n]);
+            left_to_hash -= n as u64;
+        }
+        drop(existing);
+
+        out_file = OpenOptions::new().write(true).open(&primary_part).await?;
+        out_file.set_len(resumed_bytes).await?;
+        out_file.seek(SeekFrom::Start(resumed_bytes)).await?;
+        remaining = total_bytes.saturating_sub(resumed_bytes);
+    } else {
+        out_file = File::create(&primary_part).await?;
+        remaining = total_bytes;
+    }
+
+    let stream_res: Result<()> = async {
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            let read_res =
+                tokio::time::timeout(STREAM_IDLE_TIMEOUT, recv.read(&mut buf[..to_read]))
+                    .await
+                    .map_err(|_| anyhow!("发送端断开或响应超时"))?;
+            let n = read_res?.ok_or_else(|| anyhow!("发送端中断连接"))?;
+            if n == 0 {
+                return Err(anyhow!("发送端提前中断"));
+            }
+            out_file.write_all(&buf[..n]).await?;
+            hasher.update(&buf[..n]);
+            remaining -= n as u64;
+            transferred_bytes += n as u64;
+
+            let dt = last_emit.elapsed();
+            if dt >= Duration::from_millis(180) {
+                let delta_b = transferred_bytes.saturating_sub(last_emit_bytes);
+                let dt_ms = dt.as_millis().max(1) as u64;
+                let instant_bps = delta_b.saturating_mul(1000) / dt_ms;
+                let new_bytes = transferred_bytes.saturating_sub(resumed_bytes);
+                let avg_ms = started_at.elapsed().as_millis().max(1) as u64;
+                let avg_bps = new_bytes.saturating_mul(1000) / avg_ms;
+                let smooth_bps = if instant_bps > 0 {
+                    (instant_bps * 7 + avg_bps * 3) / 10
+                } else {
+                    avg_bps
+                };
+                route_kind = detect_route_kind(&conn);
+                on_progress(transferred_bytes, total_bytes, smooth_bps, &route_kind);
+                last_emit = Instant::now();
+                last_emit_bytes = transferred_bytes;
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    let _ = out_file.flush().await;
+    drop(out_file);
+
+    if let Err(e) = stream_res {
+        return Err(e);
+    }
+
+    if !expected_blake3.is_empty() {
+        let actual = hasher.finalize().to_hex().to_string();
+        if actual != expected_blake3 {
+            let _ = fs::remove_file(&primary_part).await;
+            return Err(anyhow!("BLAKE3 完整性校验不匹配，已丢弃损坏缓存"));
+        }
+    }
+
+    atomic_place_file(&primary_part, final_dest).await?;
+
+    let elapsed_ms = started_at.elapsed().as_millis().max(1) as u64;
+    let new_bytes = transferred_bytes.saturating_sub(resumed_bytes);
+    let final_bps = new_bytes.saturating_mul(1000) / elapsed_ms;
+    route_kind = detect_route_kind(&conn);
+    on_progress(total_bytes, total_bytes, final_bps, &route_kind);
+
+    Ok(route_kind)
+}

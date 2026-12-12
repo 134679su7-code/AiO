@@ -66,6 +66,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DropPreviewItem dco_decode_drop_preview_item(dynamic raw);
 
   @protected
+  DropTransferItem dco_decode_drop_transfer_item(dynamic raw);
+
+  @protected
   double dco_decode_f_64(dynamic raw);
 
   @protected
@@ -88,6 +91,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<DropPreviewItem> dco_decode_list_drop_preview_item(dynamic raw);
+
+  @protected
+  List<DropTransferItem> dco_decode_list_drop_transfer_item(dynamic raw);
 
   @protected
   List<LrcLine> dco_decode_list_lrc_line(dynamic raw);
@@ -248,6 +254,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DropPreviewItem sse_decode_drop_preview_item(SseDeserializer deserializer);
 
   @protected
+  DropTransferItem sse_decode_drop_transfer_item(SseDeserializer deserializer);
+
+  @protected
   double sse_decode_f_64(SseDeserializer deserializer);
 
   @protected
@@ -274,6 +283,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<DropPreviewItem> sse_decode_list_drop_preview_item(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<DropTransferItem> sse_decode_list_drop_transfer_item(
     SseDeserializer deserializer,
   );
 
@@ -471,6 +485,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_drop_transfer_item(
+    DropTransferItem self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_f_64(double self, SseSerializer serializer);
 
   @protected
@@ -506,6 +526,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_drop_preview_item(
     List<DropPreviewItem> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_drop_transfer_item(
+    List<DropTransferItem> self,
     SseSerializer serializer,
   );
 

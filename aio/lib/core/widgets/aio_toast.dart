@@ -22,6 +22,8 @@ class AioToast {
     Duration duration = const Duration(milliseconds: 2000),
     AioToastTone tone = AioToastTone.neutral,
     IconData? icon,
+    String? actionLabel,
+    VoidCallback? onTap,
   }) {
     final trimmed = message.trim();
     if (trimmed.isEmpty) return;
@@ -42,6 +44,8 @@ class AioToast {
         duration: duration,
         tone: tone,
         icon: icon,
+        actionLabel: actionLabel,
+        onTap: onTap,
         brightness: brightness,
         onFinished: () {
           if (_activeEntry == entry) {
@@ -78,6 +82,8 @@ class _AioToastOverlay extends StatefulWidget {
   final Duration duration;
   final AioToastTone tone;
   final IconData? icon;
+  final String? actionLabel;
+  final VoidCallback? onTap;
   final Brightness brightness;
   final VoidCallback onFinished;
 
@@ -87,6 +93,8 @@ class _AioToastOverlay extends StatefulWidget {
     required this.duration,
     required this.tone,
     required this.icon,
+    required this.actionLabel,
+    required this.onTap,
     required this.brightness,
     required this.onFinished,
   });
@@ -198,73 +206,107 @@ class _AioToastOverlayState extends State<_AioToastOverlay>
     final iconData = _resolvedIcon();
     final accentColor = _resolvedAccent(isDark);
 
+    final interactive = widget.onTap != null;
+    final card = Material(
+      color: Colors.transparent,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxWidth: math.max(140.0, maxCardWidth),
+        ),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: bgColor,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: borderColor, width: 1),
+            boxShadow: [
+              BoxShadow(
+                color: shadowColor,
+                blurRadius: 20,
+                offset: const Offset(0, 8),
+              ),
+            ],
+          ),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(14),
+            onTap: interactive
+                ? () {
+                    final cb = widget.onTap;
+                    AioToast.dismiss();
+                    cb?.call();
+                  }
+                : null,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: 16,
+                vertical: 10,
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (iconData != null) ...[
+                    Icon(iconData, size: 16, color: accentColor),
+                    const SizedBox(width: 8),
+                  ],
+                  Flexible(
+                    child: Text(
+                      widget.message,
+                      textAlign: iconData == null && !interactive
+                          ? TextAlign.center
+                          : TextAlign.start,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: textColor,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                        height: 1.35,
+                      ),
+                    ),
+                  ),
+                  if (interactive) ...[
+                    const SizedBox(width: 10),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF0A84FF).withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        widget.actionLabel ?? '查看',
+                        style: const TextStyle(
+                          color: Color(0xFF0A84FF),
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
     return Positioned(
       left: 24,
       right: 24,
       bottom: bottomOffset,
-      child: IgnorePointer(
-        ignoring: true,
-        child: Align(
-          alignment: Alignment.bottomCenter,
+      child: Align(
+        alignment: Alignment.bottomCenter,
+        child: IgnorePointer(
+          ignoring: !interactive,
           child: FadeTransition(
             opacity: _opacity,
             child: SlideTransition(
               position: _slide,
               child: ScaleTransition(
                 scale: _scale,
-                child: Material(
-                  color: Colors.transparent,
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(
-                      maxWidth: math.max(140.0, maxCardWidth),
-                    ),
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: bgColor,
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: borderColor, width: 1),
-                        boxShadow: [
-                          BoxShadow(
-                            color: shadowColor,
-                            blurRadius: 20,
-                            offset: const Offset(0, 8),
-                          ),
-                        ],
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 10,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (iconData != null) ...[
-                              Icon(iconData, size: 16, color: accentColor),
-                              const SizedBox(width: 8),
-                            ],
-                            Flexible(
-                              child: Text(
-                                widget.message,
-                                textAlign: iconData == null
-                                    ? TextAlign.center
-                                    : TextAlign.start,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: textColor,
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w500,
-                                  height: 1.35,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
+                child: card,
               ),
             ),
           ),
