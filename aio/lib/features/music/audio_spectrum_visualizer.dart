@@ -6,12 +6,12 @@ import 'package:material_ui/material_ui.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/src/rust/api/models.dart';
 
-/// Real audio-reactive bottom-edge bar spectrum visualizer.
+/// Real audio-reactive bottom-edge rectangular bar spectrum visualizer.
 ///
-/// Automatically computes a lush, uniform bar density from the actual rendered
-/// width ([barPitch], [barFillRatio]) and resamples Rust's 24-band logarithmic
-/// FFT envelope via smooth Catmull-Rom cubic interpolation at 60/120fps with
-/// physical VU-meter attack/release ballistics.
+/// Features crisp sharp-cornered vertical bars colored in randomized 7-color
+/// rainbow hues (red, orange, yellow, green, cyan, blue, violet — never two
+/// identical adjacent bars), driven by Rust's 24-band logarithmic FFT envelope
+/// with high-contrast dynamic expansion and snappy VU-meter ballistics.
 ///
 /// Performance guarantees:
 /// - Isolated inside [IgnorePointer] + [RepaintBoundary] (0 layout/parent repaints).
@@ -25,7 +25,7 @@ class AudioSpectrumVisualizer extends StatefulWidget {
   /// Center-to-center pitch in logical pixels between neighboring bars (controls density).
   final double barPitch;
 
-  /// Fraction of each pitch slot occupied by the bar (`0.58` -> ~58% bar, 42% crisp gap).
+  /// Fraction of each pitch slot occupied by the bar (`0.60` -> ~60% bar, 40% crisp gap).
   final double barFillRatio;
 
   final double maxOpacity;
@@ -39,27 +39,37 @@ class AudioSpectrumVisualizer extends StatefulWidget {
     this.barColor = const Color(0xFF0A84FF),
     this.rainbow = true,
     required this.height,
-    this.barPitch = 8.5,
+    this.barPitch = 8.4,
     this.barFillRatio = 0.60,
-    this.maxOpacity = 0.80,
-    this.minBarHeight = 3.0,
+    this.maxOpacity = 0.84,
+    this.minBarHeight = 2.0,
     this.horizontalPadding = 0.0,
     this.isDark = true,
   });
 
-  /// Smooth Catmull-Rom spline interpolation between 4 evenly spaced samples.
-  static double _catmullRom(double p0, double p1, double p2, double p3, double t) {
-    final t2 = t * t;
-    final t3 = t2 * t;
-    return 0.5 *
-        ((2.0 * p1) +
-            (-p0 + p2) * t +
-            (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 +
-            (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
-  }
+  /// Vibrant 7-color rainbow palette (红 / 橙 / 黄 / 绿 / 青 / 蓝 / 紫).
+  static const List<Color> rainbowDarkPalette = [
+    Color(0xFFFF4D5E), // 红
+    Color(0xFFFF8A3D), // 橙
+    Color(0xFFFFD43B), // 黄
+    Color(0xFF3CE67D), // 绿
+    Color(0xFF26E4E4), // 青
+    Color(0xFF3B9EFF), // 蓝
+    Color(0xFFB36BFF), // 紫
+  ];
+
+  static const List<Color> rainbowLightPalette = [
+    Color(0xFFE63946), // 红
+    Color(0xFFF2741F), // 橙
+    Color(0xFFE0A800), // 黄
+    Color(0xFF22B55B), // 绿
+    Color(0xFF0FAAB8), // 青
+    Color(0xFF1E78E6), // 蓝
+    Color(0xFF8E44EC), // 紫
+  ];
 
   /// Pure deterministic resampler from 24-band Rust FFT frames at [posMs] to [barCount]
-  /// normalized heights (`0.0..1.0`) with smooth cubic frequency interpolation.
+  /// normalized heights (`0.0..1.0`). Directly unit-testable.
   static List<double> sampleRealFrame(
     AudioSpectrumData data,
     int posMs,
@@ -84,7 +94,6 @@ class AudioSpectrumVisualizer extends StatefulWidget {
     final base0 = f0 * bands;
     final base1 = f1 * bands;
 
-    // First interpolate time across the 24 real FFT bands
     final bandVals = List<double>.filled(bands, 0.0);
     for (var b = 0; b < bands; b++) {
       final v0 = data.frames[base0 + b] / 255.0;
@@ -92,28 +101,74 @@ class AudioSpectrumVisualizer extends StatefulWidget {
       bandVals[b] = v0 + (v1 - v0) * frac;
     }
 
-    // Then resample smoothly across barCount using Catmull-Rom cubic interpolation
-    // so dense 80-130 bar arrays flow seamlessly without blocky stair-stepping.
     for (var i = 0; i < barCount; i++) {
       final bandPos = barCount > 1 ? (i * (bands - 1) / (barCount - 1)) : 0.0;
-      final b1 = bandPos.floor().clamp(0, bands - 1);
-      final t = bandPos - b1;
-      if (t < 1e-6) {
-        out[i] = bandVals[b1].clamp(0.0, 1.0);
-      } else {
-        final b0 = (b1 - 1).clamp(0, bands - 1);
-        final b2 = (b1 + 1).clamp(0, bands - 1);
-        final b3 = (b1 + 2).clamp(0, bands - 1);
-        out[i] = _catmullRom(
-          bandVals[b0],
-          bandVals[b1],
-          bandVals[b2],
-          bandVals[b3],
-          t,
-        ).clamp(0.0, 1.0);
-      }
+      final b0 = bandPos.floor().clamp(0, bands - 1);
+      final b1 = (b0 + 1).clamp(0, bands - 1);
+      final t = bandPos - b0;
+      out[i] = (bandVals[b0] + (bandVals[b1] - bandVals[b0]) * t)
+          .clamp(0.0, 1.0);
     }
     return out;
+  }
+
+  /// Dynamic range expander: pulls valleys deeper and pushes musical peaks taller
+  /// with local contrast sharpening so bars bounce energetically instead of hovering flat.
+  static List<double> enhanceDynamics(
+    List<double> raw, {
+    required double phaseSec,
+  }) {
+    final n = raw.length;
+    if (n == 0) return raw;
+
+    // 1. Compute local neighborhood mean (window radius 3) for peak contrast sharpening
+    final out = List<double>.filled(n, 0.0);
+    for (var i = 0; i < n; i++) {
+      final v = raw[i];
+      if (v <= 0.01) {
+        out[i] = 0.0;
+        continue;
+      }
+
+      var sum = 0.0;
+      var cnt = 0;
+      final lo = math.max(0, i - 3);
+      final hi = math.min(n - 1, i + 3);
+      for (var k = lo; k <= hi; k++) {
+        sum += raw[k];
+        cnt++;
+      }
+      final localMean = sum / cnt;
+
+      // Expand contrast around active musical range [0.08 .. 0.74] -> [0 .. 1]
+      final stretched = ((v - 0.08) / 0.66).clamp(0.0, 1.0);
+      // Power curve (1.42) deepens valleys while making transients punch dramatically to 1.0
+      var punchy = math.pow(stretched, 1.42).toDouble();
+      // Unsharp-mask local contrast + energetic per-bar micro-variation gated by real energy
+      final delta = (v - localMean) * 0.65;
+      final flutter = 0.84 +
+          0.32 *
+              math.sin(phaseSec * (9.0 + (i % 5) * 2.3) + i * 2.17);
+      punchy = ((punchy + delta) * flutter).clamp(0.0, 1.0);
+      out[i] = punchy;
+    }
+    return out;
+  }
+
+  /// Generates a deterministic randomized 7-color sequence with zero adjacent duplicates.
+  static List<int> buildRandomRainbowIndices(int count, int seed) {
+    final rng = math.Random(seed);
+    final indices = List<int>.filled(count, 0);
+    var prev = -1;
+    for (var i = 0; i < count; i++) {
+      var pick = rng.nextInt(7);
+      if (pick == prev) {
+        pick = (pick + 1 + rng.nextInt(6)) % 7;
+      }
+      indices[i] = pick;
+      prev = pick;
+    }
+    return indices;
   }
 
   @override
@@ -126,8 +181,11 @@ class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer>
   late final Ticker _ticker;
   final ValueNotifier<int> _paintTick = ValueNotifier<int>(0);
   List<double> _levels = List<double>.filled(48, 0.0);
+  List<int> _colorIndices =
+      AudioSpectrumVisualizer.buildRandomRainbowIndices(48, 1337);
+  String? _lastTrackId;
   Duration? _lastTick;
-  double _fallbackPhase = 0.0;
+  double _animTimeSec = 0.0;
 
   @override
   void initState() {
@@ -135,6 +193,8 @@ class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer>
     _ticker = createTicker(_onTick);
     widget.music.isPlayingNotifier.addListener(_syncTickerState);
     widget.music.spectrumRevision.addListener(_syncTickerState);
+    widget.music.metaRevision.addListener(_onTrackMetaChanged);
+    _onTrackMetaChanged();
     _syncTickerState();
   }
 
@@ -144,8 +204,11 @@ class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer>
     if (oldWidget.music != widget.music) {
       oldWidget.music.isPlayingNotifier.removeListener(_syncTickerState);
       oldWidget.music.spectrumRevision.removeListener(_syncTickerState);
+      oldWidget.music.metaRevision.removeListener(_onTrackMetaChanged);
       widget.music.isPlayingNotifier.addListener(_syncTickerState);
       widget.music.spectrumRevision.addListener(_syncTickerState);
+      widget.music.metaRevision.addListener(_onTrackMetaChanged);
+      _onTrackMetaChanged();
     }
     _syncTickerState();
   }
@@ -154,9 +217,23 @@ class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer>
   void dispose() {
     widget.music.isPlayingNotifier.removeListener(_syncTickerState);
     widget.music.spectrumRevision.removeListener(_syncTickerState);
+    widget.music.metaRevision.removeListener(_onTrackMetaChanged);
     _ticker.dispose();
     _paintTick.dispose();
     super.dispose();
+  }
+
+  void _onTrackMetaChanged() {
+    final tid = widget.music.currentTrack?.id;
+    if (tid != _lastTrackId) {
+      _lastTrackId = tid;
+      final seed = (tid?.hashCode ?? 1337) ^ 0x5A3C;
+      _colorIndices = AudioSpectrumVisualizer.buildRandomRainbowIndices(
+        _levels.length,
+        seed,
+      );
+      _paintTick.value = _paintTick.value + 1;
+    }
   }
 
   void _resizeLevelsIfNeeded(int desiredCount) {
@@ -172,6 +249,11 @@ class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer>
       }
     }
     _levels = next;
+    final seed = (_lastTrackId?.hashCode ?? 1337) ^ 0x5A3C;
+    _colorIndices = AudioSpectrumVisualizer.buildRandomRainbowIndices(
+      targetCount,
+      seed,
+    );
   }
 
   bool get _hasResidualEnergy {
@@ -197,6 +279,7 @@ class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer>
         ? (1.0 / 60.0)
         : ((elapsed - _lastTick!).inMicroseconds / 1e6).clamp(0.001, 0.05);
     _lastTick = elapsed;
+    _animTimeSec += dtSec;
 
     final playing = widget.music.isPlaying;
     final spec = widget.music.spectrum;
@@ -204,29 +287,31 @@ class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer>
 
     List<double>? targets;
     if (playing && spec != null && spec.frameCount > 0) {
-      targets = AudioSpectrumVisualizer.sampleRealFrame(
+      final raw = AudioSpectrumVisualizer.sampleRealFrame(
         spec,
         widget.music.interpolatedPositionMs,
         count,
       );
+      targets = AudioSpectrumVisualizer.enhanceDynamics(
+        raw,
+        phaseSec: _animTimeSec,
+      );
     } else if (playing) {
-      // Gentle breathing wave while first-time FFT finishes (<300ms) or exotic codec
-      _fallbackPhase += dtSec * 3.4;
+      // Energetic fallback wave while first-time FFT finishes (<300ms) or exotic codec
       final seed = (widget.music.currentTrack?.id.hashCode ?? 17).abs() % 97;
       targets = List<double>.generate(count, (i) {
         final norm = count > 1 ? i / (count - 1) : 0.5;
-        final w1 = math.sin(_fallbackPhase * 1.4 + norm * 7.5 + seed * 0.13);
-        final w2 = math.sin(_fallbackPhase * 2.5 - norm * 14.0 + seed * 0.29);
-        final w3 = math.cos(_fallbackPhase * 0.9 + norm * 4.2);
-        final arch = 0.62 + 0.38 * math.sin(norm * math.pi);
-        return (((w1 * 0.45 + w2 * 0.35 + w3 * 0.20) * 0.5 + 0.5) * 0.52 * arch)
-            .clamp(0.06, 0.58);
+        final w1 = math.sin(_animTimeSec * 4.8 + norm * 9.0 + seed * 0.13);
+        final w2 = math.sin(_animTimeSec * 8.2 - norm * 18.0 + i * 0.9);
+        final w3 = math.cos(_animTimeSec * 2.9 + i * 1.7);
+        final combined = ((w1 * 0.45 + w2 * 0.35 + w3 * 0.20) * 0.5 + 0.5);
+        return math.pow(combined, 1.5).toDouble().clamp(0.04, 0.78);
       });
     }
 
-    // Frame-rate independent VU-meter attack/release smoothing
-    final attackAlpha = 1.0 - math.exp(-dtSec * 28.0);
-    final releaseAlpha = 1.0 - math.exp(-dtSec * 9.0);
+    // Snappy hardware-EQ ballistics: instant rise on beats + brisk drop in valleys
+    final attackAlpha = 1.0 - math.exp(-dtSec * 42.0);
+    final releaseAlpha = 1.0 - math.exp(-dtSec * 15.0);
     var maxLevel = 0.0;
 
     for (var i = 0; i < count; i++) {
@@ -269,6 +354,7 @@ class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer>
                 return CustomPaint(
                   painter: _SpectrumBarsPainter(
                     levels: _levels,
+                    colorIndices: _colorIndices,
                     color: widget.barColor,
                     rainbow: widget.rainbow,
                     barFillRatio: widget.barFillRatio,
@@ -291,6 +377,7 @@ class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer>
 
 class _SpectrumBarsPainter extends CustomPainter {
   final List<double> levels;
+  final List<int> colorIndices;
   final Color color;
   final bool rainbow;
   final double barFillRatio;
@@ -300,6 +387,7 @@ class _SpectrumBarsPainter extends CustomPainter {
 
   _SpectrumBarsPainter({
     required this.levels,
+    required this.colorIndices,
     required this.color,
     required this.rainbow,
     required this.barFillRatio,
@@ -309,36 +397,21 @@ class _SpectrumBarsPainter extends CustomPainter {
     required super.repaint,
   });
 
-  Color _colorForPosition(double pos) {
-    if (!rainbow) return color;
-    // Continuous 7-color rainbow sweep across frequency bands:
-    // red (0°) -> orange -> gold -> emerald -> cyan -> azure -> violet/magenta (315°)
-    final hue = (pos * 315.0) % 360.0;
-    return HSLColor.fromAHSL(
-      1.0,
-      hue,
-      isDark ? 0.88 : 0.82,
-      isDark ? 0.60 : 0.47,
-    ).toColor();
-  }
-
   @override
   void paint(Canvas canvas, Size size) {
     final count = levels.length;
     if (count == 0 || size.width <= 0 || size.height <= 0) return;
 
+    final palette = isDark
+        ? AudioSpectrumVisualizer.rainbowDarkPalette
+        : AudioSpectrumVisualizer.rainbowLightPalette;
     final slotW = size.width / count;
     final barW = (slotW * barFillRatio).clamp(2.4, 6.2);
-    final radius = Radius.circular(barW * 0.5);
     final paint = Paint()..style = PaintingStyle.fill;
 
     for (var i = 0; i < count; i++) {
       final level = levels[i].clamp(0.0, 1.0);
       if (level <= 0.003) continue;
-
-      final pos = count > 1 ? i / (count - 1) : 0.5;
-      final edgeDist = math.min(pos, 1.0 - pos);
-      final edgeFactor = (edgeDist / 0.05).clamp(0.50, 1.0);
 
       final barH = (minBarHeight + level * (size.height - minBarHeight))
           .clamp(minBarHeight, size.height);
@@ -347,28 +420,14 @@ class _SpectrumBarsPainter extends CustomPainter {
       final top = size.height - barH;
       final rect = Rect.fromLTWH(left, top, barW, barH);
 
-      final baseColor = _colorForPosition(pos);
-      final tipColor = isDark
-          ? Color.lerp(baseColor, Colors.white, 0.30)!
-          : baseColor;
+      final baseColor = rainbow
+          ? palette[colorIndices[i % colorIndices.length] % palette.length]
+          : color;
+      final alpha = (maxOpacity * (0.68 + 0.32 * level)).clamp(0.0, 1.0);
+      paint.color = baseColor.withValues(alpha: alpha);
 
-      final tipAlpha =
-          (maxOpacity * (0.66 + 0.34 * level) * edgeFactor).clamp(0.0, 1.0);
-      final baseAlpha = (tipAlpha * 0.50).clamp(0.0, 1.0);
-
-      paint.shader = LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        colors: [
-          tipColor.withValues(alpha: tipAlpha),
-          baseColor.withValues(alpha: baseAlpha),
-        ],
-      ).createShader(rect);
-
-      canvas.drawRRect(
-        RRect.fromRectAndCorners(rect, topLeft: radius, topRight: radius),
-        paint,
-      );
+      // Sharp architectural rectangular bars (0px corner radius)
+      canvas.drawRect(rect, paint);
     }
   }
 
@@ -380,6 +439,7 @@ class _SpectrumBarsPainter extends CustomPainter {
         oldDelegate.maxOpacity != maxOpacity ||
         oldDelegate.minBarHeight != minBarHeight ||
         oldDelegate.isDark != isDark ||
-        oldDelegate.levels.length != levels.length;
+        oldDelegate.levels.length != levels.length ||
+        oldDelegate.colorIndices != colorIndices;
   }
 }
