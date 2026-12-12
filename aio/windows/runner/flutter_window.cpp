@@ -12,6 +12,7 @@
 #include <commctrl.h>
 #include <flutter/standard_method_codec.h>
 #include <shellapi.h>
+#include <windowsx.h>
 
 #include <atomic>
 #include <optional>
@@ -130,6 +131,19 @@ LRESULT CALLBACK FlutterViewKeySubclassProc(HWND hwnd, UINT msg,
                                             UINT_PTR uIdSubclass,
                                             DWORD_PTR dwRefData) {
   (void)uIdSubclass;
+  if (msg == WM_NCHITTEST) {
+    HWND top = ::GetAncestor(hwnd, GA_ROOT);
+    if (top && !::IsZoomed(top)) {
+      POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+      ::ScreenToClient(top, &pt);
+      UINT dpi = ::GetDpiForWindow(top);
+      int border = static_cast<int>(6 * dpi / 96);
+      if (border < 5) border = 5;
+      if (pt.y < border) {
+        return HTTRANSPARENT;
+      }
+    }
+  }
   auto* state = reinterpret_cast<AioKeyPatchState*>(dwRefData);
   if (state) {
     const UINT scan_code = (static_cast<UINT>(lparam) >> 16) & 0xFF;
@@ -388,6 +402,31 @@ bool FlutterWindow::OnCreate() {
                                       ArgbToColorRef(border));
           }
           result->Success();
+        } else if (call.method_name() == "startWindowDrag") {
+          HWND top = GetHandle();
+          if (top) {
+            ::ReleaseCapture();
+            ::SendMessageW(top, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+          }
+          result->Success();
+        } else if (call.method_name() == "windowMinimize") {
+          if (HWND top = GetHandle()) {
+            ::ShowWindow(top, SW_MINIMIZE);
+          }
+          result->Success();
+        } else if (call.method_name() == "windowToggleMaximize") {
+          if (HWND top = GetHandle()) {
+            ::ShowWindow(top, ::IsZoomed(top) ? SW_RESTORE : SW_MAXIMIZE);
+          }
+          result->Success();
+        } else if (call.method_name() == "windowClose") {
+          if (HWND top = GetHandle()) {
+            ::PostMessageW(top, WM_CLOSE, 0, 0);
+          }
+          result->Success();
+        } else if (call.method_name() == "isWindowMaximized") {
+          bool max = GetHandle() && (::IsZoomed(GetHandle()) != FALSE);
+          result->Success(flutter::EncodableValue(max));
         } else if (call.method_name() == "setMinimizeToTray") {
           if (const auto* enabled = std::get_if<bool>(call.arguments())) {
             this->SetMinimizeToTrayOnClose(*enabled);
@@ -698,6 +737,16 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case WM_SIZE: {
+      if (chrome_channel_ &&
+          (wparam == SIZE_MAXIMIZED || wparam == SIZE_RESTORED)) {
+        bool is_max = (wparam == SIZE_MAXIMIZED);
+        chrome_channel_->InvokeMethod(
+            "windowMaximizedChanged",
+            std::make_unique<flutter::EncodableValue>(is_max));
+      }
+      break;
+    }
     case WM_ACTIVATE: {
       if (lyrics_channel_) {
         bool focused = (LOWORD(wparam) != WA_INACTIVE) &&

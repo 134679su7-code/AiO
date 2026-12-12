@@ -1475,6 +1475,7 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
                   Scaffold(
                 backgroundColor: Colors.transparent,
                 appBar: AppBar(
+                  toolbarHeight: Platform.isWindows ? 42 : kToolbarHeight,
                   backgroundColor: Colors.transparent,
                   elevation: 0,
                   scrolledUnderElevation: 0,

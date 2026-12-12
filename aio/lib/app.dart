@@ -1,8 +1,11 @@
+import 'dart:io';
+
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/layout/aio_shell.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
+import 'package:aio/core/widgets/windows_title_bar.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/update/update_controller.dart';
@@ -84,10 +87,44 @@ class _AioAppState extends State<AioApp> {
       theme: _lightTheme,
       darkTheme: _darkTheme,
       themeMode: _themeMode,
-      builder: (context, child) => ColoredBox(
-        color: Theme.of(context).scaffoldBackgroundColor,
-        child: child ?? const SizedBox.shrink(),
-      ),
+      builder: (context, child) {
+        final content = child ?? const SizedBox.shrink();
+        if (!Platform.isWindows) {
+          return ColoredBox(
+            color: Theme.of(context).scaffoldBackgroundColor,
+            child: content,
+          );
+        }
+        // Inject Windows' 32px integrated caption height as MediaQuery top safe inset
+        // (matching Android's edge-to-edge status bar) so every page canvas, gradient,
+        // texture, and modal scrim bleeds seamlessly to y = 0 with zero color seam.
+        final mq = MediaQuery.of(context);
+        final topInset = WindowsTitleBar.kBarHeight;
+        final paddedMq = mq.copyWith(
+          padding: mq.padding.copyWith(
+            top: mq.padding.top > topInset ? mq.padding.top : topInset,
+          ),
+          viewPadding: mq.viewPadding.copyWith(
+            top: mq.viewPadding.top > topInset ? mq.viewPadding.top : topInset,
+          ),
+        );
+        return ColoredBox(
+          color: Theme.of(context).scaffoldBackgroundColor,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              MediaQuery(data: paddedMq, child: content),
+              const Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                height: WindowsTitleBar.kBarHeight,
+                child: WindowsTitleBar(),
+              ),
+            ],
+          ),
+        );
+      },
       home: AioShell(
         appState: widget.appState,
         music: widget.music,

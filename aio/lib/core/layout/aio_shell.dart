@@ -375,8 +375,7 @@ class _AioShellState extends State<AioShell>
             child: DesktopDropHost(
               appState: widget.appState,
               child: Scaffold(
-              body: SafeArea(
-                child: Row(
+              body: Row(
                 children: [
                   Container(
                     width: 84,
@@ -388,7 +387,9 @@ class _AioShellState extends State<AioShell>
                         ),
                       ),
                     ),
-                    child: Column(
+                    child: SafeArea(
+                      right: false,
+                      child: Column(
                       children: [
                         const SizedBox(height: 18),
                         Container(
@@ -438,11 +439,11 @@ class _AioShellState extends State<AioShell>
                         ),
                       ],
                     ),
+                    ),
                   ),
-                  Expanded(child: content),
+                  Expanded(child: SafeArea(left: false, child: content)),
                 ],
               ),
-            ),
           ),
           ),
           );

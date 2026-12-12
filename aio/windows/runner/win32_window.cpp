@@ -2,6 +2,7 @@
 
 #include <dwmapi.h>
 #include <flutter_windows.h>
+#include <windowsx.h>
 
 #include <cstdio>
 
@@ -16,6 +17,12 @@ namespace {
 /// See: https://docs.microsoft.com/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWCP_ROUND
+#define DWMWCP_ROUND 2
 #endif
 #ifndef DWMWA_BORDER_COLOR
 #define DWMWA_BORDER_COLOR 34
@@ -207,6 +214,17 @@ bool Win32Window::Create(const std::wstring& title,
   }
 
   UpdateTheme(window);
+  // Extend DWM glass 1px at top + enable Win11 rounded corners while letting
+  // Flutter paint seamlessly all the way to y = 0 (zero caption-bar color seam).
+  MARGINS margins{0, 0, 1, 0};
+  ::DwmExtendFrameIntoClientArea(window, &margins);
+  DWORD corner_pref = DWMWCP_ROUND;
+  ::DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &corner_pref,
+                          sizeof(corner_pref));
+  ::SetWindowPos(window, nullptr, 0, 0, 0, 0,
+                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                     SWP_NOACTIVATE);
+
   taskbar_created_msg_ = ::RegisterWindowMessageW(L"TaskbarCreated");
   if (minimize_to_tray_on_close_) {
     EnsureTrayIcon();
@@ -264,6 +282,45 @@ Win32Window::MessageHandler(HWND hwnd,
   }
 
   switch (message) {
+    case WM_NCCALCSIZE: {
+      if (wparam == TRUE) {
+        auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
+        const LONG orig_top = params->rgrc[0].top;
+        LRESULT res = ::DefWindowProcW(hwnd, message, wparam, lparam);
+        if (res != 0) return res;
+        if (::IsZoomed(hwnd)) {
+          UINT dpi = ::GetDpiForWindow(hwnd);
+          int pad = ::GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+          int frame_y = ::GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + pad;
+          params->rgrc[0].top = orig_top + frame_y;
+        } else {
+          // Remove only the native top title bar; keep invisible left/right/bottom resize borders.
+          params->rgrc[0].top = orig_top;
+        }
+        return 0;
+      }
+      break;
+    }
+
+    case WM_NCHITTEST: {
+      LRESULT hit = ::DefWindowProcW(hwnd, message, wparam, lparam);
+      if (hit == HTCLIENT && !::IsZoomed(hwnd)) {
+        POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+        ::ScreenToClient(hwnd, &pt);
+        RECT rc{};
+        ::GetClientRect(hwnd, &rc);
+        UINT dpi = ::GetDpiForWindow(hwnd);
+        int border = static_cast<int>(6 * dpi / 96);
+        if (border < 5) border = 5;
+        if (pt.y < border) {
+          if (pt.x < border * 2) return HTTOPLEFT;
+          if (pt.x >= rc.right - border * 2) return HTTOPRIGHT;
+          return HTTOP;
+        }
+      }
+      return hit;
+    }
+
     case WM_CLOSE:
       SaveWindowBounds();
       if (minimize_to_tray_on_close_ && !force_quit_) {

@@ -37,6 +37,14 @@ class WindowChrome {
   static _ChromeSpec? _baseSpec;
   static final List<_ScopedChrome> _scopes = [];
 
+  /// Tracks whether the active topmost page is dark so Windows integrated
+  /// transparent caption controls automatically pick light/dark icons.
+  static final ValueNotifier<bool> isDarkNotifier = ValueNotifier<bool>(true);
+
+  /// Tracks whether the Windows host window is currently maximized.
+  static final ValueNotifier<bool> isMaximizedNotifier =
+      ValueNotifier<bool>(false);
+
   @visibleForTesting
   static Color? get activeBgColorForTest =>
       _scopes.isNotEmpty ? _scopes.last.spec.bg : _baseSpec?.bg;
@@ -83,8 +91,45 @@ class WindowChrome {
         } catch (_) {}
       } else if (call.method == 'networkChanged') {
         _onNetworkChanged?.call();
+      } else if (call.method == 'windowMaximizedChanged') {
+        isMaximizedNotifier.value = call.arguments == true;
       }
     });
+    _channel.invokeMethod<bool>('isWindowMaximized').then((v) {
+      if (v != null) isMaximizedNotifier.value = v;
+    }).catchError((_) {});
+  }
+
+  static Future<void> startWindowDrag() async {
+    if (!Platform.isWindows) return;
+    ensureInitialized();
+    try {
+      await _channel.invokeMethod<void>('startWindowDrag');
+    } catch (_) {}
+  }
+
+  static Future<void> minimizeWindow() async {
+    if (!Platform.isWindows) return;
+    ensureInitialized();
+    try {
+      await _channel.invokeMethod<void>('windowMinimize');
+    } catch (_) {}
+  }
+
+  static Future<void> toggleMaximizeWindow() async {
+    if (!Platform.isWindows) return;
+    ensureInitialized();
+    try {
+      await _channel.invokeMethod<void>('windowToggleMaximize');
+    } catch (_) {}
+  }
+
+  static Future<void> closeWindow() async {
+    if (!Platform.isWindows) return;
+    ensureInitialized();
+    try {
+      await _channel.invokeMethod<void>('windowClose');
+    } catch (_) {}
   }
 
   static Future<void> syncMinimizeToTray(bool enabled) async {
@@ -249,6 +294,9 @@ class WindowChrome {
     final b = border ??
         (isDark ? const Color(0xFF272B34) : const Color(0xFFE5E0D6));
     final sig = '$isDark:${bg.toARGB32()}:${text.toARGB32()}:${b.toARGB32()}';
+    if (isDarkNotifier.value != isDark) {
+      isDarkNotifier.value = isDark;
+    }
     if (sig == _lastSignature) return;
     _lastSignature = sig;
 
