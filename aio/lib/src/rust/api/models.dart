@@ -322,6 +322,11 @@ class MusicTrack {
   final bool hasEmbeddedCover;
   final String? folderCoverPath;
   final String? lrcPath;
+  final String format;
+  final int? sampleRate;
+  final int? bitDepth;
+  final int? bitrateKbps;
+  final int? channels;
 
   const MusicTrack({
     required this.id,
@@ -338,6 +343,11 @@ class MusicTrack {
     required this.hasEmbeddedCover,
     this.folderCoverPath,
     this.lrcPath,
+    required this.format,
+    this.sampleRate,
+    this.bitDepth,
+    this.bitrateKbps,
+    this.channels,
   });
 
   @override
@@ -355,7 +365,12 @@ class MusicTrack {
       modifiedMs.hashCode ^
       hasEmbeddedCover.hashCode ^
       folderCoverPath.hashCode ^
-      lrcPath.hashCode;
+      lrcPath.hashCode ^
+      format.hashCode ^
+      sampleRate.hashCode ^
+      bitDepth.hashCode ^
+      bitrateKbps.hashCode ^
+      channels.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -375,7 +390,12 @@ class MusicTrack {
           modifiedMs == other.modifiedMs &&
           hasEmbeddedCover == other.hasEmbeddedCover &&
           folderCoverPath == other.folderCoverPath &&
-          lrcPath == other.lrcPath;
+          lrcPath == other.lrcPath &&
+          format == other.format &&
+          sampleRate == other.sampleRate &&
+          bitDepth == other.bitDepth &&
+          bitrateKbps == other.bitrateKbps &&
+          channels == other.channels;
 }
 
 class NovelChapterContent {

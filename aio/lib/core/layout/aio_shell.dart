@@ -50,6 +50,11 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
     super.initState();
     _tabIndex = _resolveInitialTab();
     WidgetsBinding.instance.addObserver(this);
+    widget.music.onPlaybackError = (msg) {
+      if (mounted) {
+        AioToast.show(context, msg, tone: AioToastTone.error);
+      }
+    };
     if (Platform.isWindows) {
       HardwareKeyboard.instance.addHandler(_handleDesktopMediaKeys);
     }
@@ -82,6 +87,7 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    widget.music.onPlaybackError = null;
     if (Platform.isWindows) {
       HardwareKeyboard.instance.removeHandler(_handleDesktopMediaKeys);
     }
@@ -129,6 +135,12 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
       return true;
     } else if (key == LogicalKeyboardKey.space && isTopRoute) {
       widget.music.togglePlayPause();
+      return true;
+    } else if (ctrl && key == LogicalKeyboardKey.arrowUp && isTopRoute) {
+      widget.music.setVolume(widget.music.volume + 0.05);
+      return true;
+    } else if (ctrl && key == LogicalKeyboardKey.arrowDown && isTopRoute) {
+      widget.music.setVolume(widget.music.volume - 0.05);
       return true;
     }
     return false;

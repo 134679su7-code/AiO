@@ -11,6 +11,36 @@ import 'package:aio/src/rust/api/models.dart';
 
 enum AioPlayMode { sequence, loopOne, shuffle }
 
+String playModeToKey(AioPlayMode mode) {
+  switch (mode) {
+    case AioPlayMode.loopOne:
+      return 'loopOne';
+    case AioPlayMode.shuffle:
+      return 'shuffle';
+    case AioPlayMode.sequence:
+      return 'sequence';
+  }
+}
+
+AioPlayMode playModeFromKey(String raw) {
+  switch (raw) {
+    case 'loopOne':
+      return AioPlayMode.loopOne;
+    case 'shuffle':
+      return AioPlayMode.shuffle;
+    default:
+      return AioPlayMode.sequence;
+  }
+}
+
+typedef MusicSessionPersistCallback = void Function({
+  required String playMode,
+  required double volume,
+  required String lastTrackId,
+  required int positionMs,
+  required List<String> queueIds,
+});
+
 class MusicController extends ChangeNotifier {
   AudioPlayer? _player;
   _AioAudioHandler? _androidHandler;
@@ -25,11 +55,20 @@ class MusicController extends ChangeNotifier {
   Duration _duration = Duration.zero;
   double _volume = 1.0;
 
+  /// True when a track was silently restored from disk on startup and hasn't been
+  /// loaded into the native audio player yet (lazy-loaded on first Play/Seek).
+  bool _pendingLazyLoad = false;
+
   List<LrcLine> _lyrics = [];
   int _activeLyricIndex = -1;
 
   Timer? _sleepTimer;
+  Timer? _sleepTickTimer;
   DateTime? _sleepEndsAt;
+  bool _stopAfterCurrentTrack = false;
+
+  Timer? _sessionSaveDebounce;
+  DateTime? _lastPosPersistAt;
 
   final List<StreamSubscription<dynamic>> _subs = [];
   final Random _rng = Random();
@@ -37,6 +76,8 @@ class MusicController extends ChangeNotifier {
   Future<Uri?> Function(MusicTrack track)? artUriResolver;
   int Function(String trackId)? lyricOffsetProvider;
   void Function(MusicTrack track)? onTrackPlayed;
+  void Function(String message)? onPlaybackError;
+  MusicSessionPersistCallback? onSessionChanged;
 
   List<MusicTrack> get queue => List.unmodifiable(_queue);
   int get currentIndex => _currentIndex;
@@ -52,6 +93,20 @@ class MusicController extends ChangeNotifier {
   List<LrcLine> get lyrics => List.unmodifiable(_lyrics);
   int get activeLyricIndex => _activeLyricIndex;
   DateTime? get sleepEndsAt => _sleepEndsAt;
+  bool get stopAfterCurrentTrack => _stopAfterCurrentTrack;
+  bool get hasSleepTimer => _sleepEndsAt != null || _stopAfterCurrentTrack;
+
+  String? get sleepRemainingLabel {
+    if (_stopAfterCurrentTrack) return '本曲后停';
+    final ends = _sleepEndsAt;
+    if (ends == null) return null;
+    final rem = ends.difference(DateTime.now());
+    if (rem.isNegative || rem.inSeconds <= 0) return null;
+    if (rem.inMinutes >= 1) {
+      return '${rem.inMinutes + (rem.inSeconds % 60 >= 30 ? 1 : 0)}分';
+    }
+    return '${rem.inSeconds}秒';
+  }
 
   String? get currentLyricText {
     if (_activeLyricIndex >= 0 && _activeLyricIndex < _lyrics.length) {
@@ -79,6 +134,7 @@ class MusicController extends ChangeNotifier {
   Future<void> _doInit() async {
     final player = AudioPlayer();
     _player = player;
+    await player.setVolume(_volume);
 
     if (Platform.isAndroid) {
       try {
@@ -103,21 +159,33 @@ class MusicController extends ChangeNotifier {
     _subs.add(
       player.playingStream.listen((playing) {
         _isPlaying = playing;
+        if (!playing) {
+          _schedulePersistSession(immediate: true);
+        }
         notifyListeners();
       }),
     );
 
     _subs.add(
       player.positionStream.listen((pos) {
+        if (_pendingLazyLoad) return;
         _position = pos;
         _updateActiveLyric(pos.inMilliseconds);
+        final now = DateTime.now();
+        if (_isPlaying &&
+            (_lastPosPersistAt == null ||
+                now.difference(_lastPosPersistAt!) >=
+                    const Duration(seconds: 10))) {
+          _lastPosPersistAt = now;
+          _schedulePersistSession();
+        }
         notifyListeners();
       }),
     );
 
     _subs.add(
       player.durationStream.listen((dur) {
-        if (dur != null) {
+        if (dur != null && dur > Duration.zero) {
           _duration = dur;
           notifyListeners();
         }
@@ -133,16 +201,124 @@ class MusicController extends ChangeNotifier {
     );
   }
 
+  /// Restores last local playback context silently on startup (paused — never auto-blasts audio).
+  void restoreSession({
+    required List<MusicTrack> libraryTracks,
+    required String playModeKey,
+    required double volume,
+    required String lastTrackId,
+    required List<String> queueIds,
+    required int positionMs,
+  }) {
+    _playMode = playModeFromKey(playModeKey);
+    _volume = volume.clamp(0.0, 1.0);
+    _player?.setVolume(_volume);
+
+    if (libraryTracks.isEmpty || lastTrackId.isEmpty) {
+      notifyListeners();
+      return;
+    }
+
+    final byId = {for (final t in libraryTracks) t.id: t};
+    final restoredQueue = <MusicTrack>[];
+    for (final id in queueIds) {
+      final t = byId[id];
+      if (t != null) restoredQueue.add(t);
+    }
+    if (restoredQueue.isEmpty) {
+      final single = byId[lastTrackId];
+      if (single != null) restoredQueue.add(single);
+    }
+    if (restoredQueue.isEmpty) {
+      notifyListeners();
+      return;
+    }
+
+    var idx = restoredQueue.indexWhere((t) => t.id == lastTrackId);
+    if (idx < 0) idx = 0;
+
+    _queue = restoredQueue;
+    _currentIndex = idx;
+    final track = _queue[_currentIndex];
+    final maxMs = track.durationMs.toInt();
+    final safePosMs = maxMs > 0 ? positionMs.clamp(0, maxMs) : 0;
+    _position = Duration(milliseconds: safePosMs);
+    _duration = Duration(milliseconds: maxMs);
+    _pendingLazyLoad = true;
+    _loadLyricsAsync(track);
+    notifyListeners();
+  }
+
+  /// Keeps active queue track metadata fresh after a library rescan (e.g. updated artist/tags).
+  void syncLibraryMetadata(List<MusicTrack> freshTracks) {
+    if (_queue.isEmpty || freshTracks.isEmpty) return;
+    final byId = {for (final t in freshTracks) t.id: t};
+    var changed = false;
+    final nextQueue = <MusicTrack>[];
+    String? activeId = currentTrack?.id;
+    for (final old in _queue) {
+      final updated = byId[old.id];
+      if (updated != null) {
+        if (updated != old) changed = true;
+        nextQueue.add(updated);
+      } else {
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    _queue = nextQueue;
+    if (_queue.isEmpty) {
+      _currentIndex = -1;
+      _pendingLazyLoad = false;
+    } else if (activeId != null) {
+      final newIdx = _queue.indexWhere((t) => t.id == activeId);
+      _currentIndex = newIdx >= 0 ? newIdx : _currentIndex.clamp(0, _queue.length - 1);
+    }
+    notifyListeners();
+  }
+
+  void _schedulePersistSession({bool immediate = false}) {
+    final cb = onSessionChanged;
+    if (cb == null) return;
+    void emit() {
+      cb(
+        playMode: playModeToKey(_playMode),
+        volume: _volume,
+        lastTrackId: currentTrack?.id ?? '',
+        positionMs: _position.inMilliseconds,
+        queueIds: _queue.map((t) => t.id).toList(),
+      );
+    }
+
+    _sessionSaveDebounce?.cancel();
+    if (immediate) {
+      emit();
+    } else {
+      _sessionSaveDebounce = Timer(const Duration(milliseconds: 800), emit);
+    }
+  }
+
   Future<void> playQueue(List<MusicTrack> tracks, {int startIndex = 0}) async {
     if (tracks.isEmpty) return;
     _queue = List<MusicTrack>.from(tracks);
     _currentIndex = startIndex.clamp(0, _queue.length - 1);
+    _pendingLazyLoad = false;
+    await _loadAndPlayCurrent();
+  }
+
+  Future<void> playShuffled(List<MusicTrack> tracks) async {
+    if (tracks.isEmpty) return;
+    _playMode = AioPlayMode.shuffle;
+    _queue = List<MusicTrack>.from(tracks);
+    _currentIndex = _rng.nextInt(_queue.length);
+    _pendingLazyLoad = false;
     await _loadAndPlayCurrent();
   }
 
   Future<void> playAt(int index) async {
     if (index < 0 || index >= _queue.length) return;
     _currentIndex = index;
+    _pendingLazyLoad = false;
     await _loadAndPlayCurrent();
   }
 
@@ -153,6 +329,57 @@ class MusicController extends ChangeNotifier {
     }
     final insertAt = (_currentIndex + 1).clamp(0, _queue.length);
     _queue.insert(insertAt, track);
+    _schedulePersistSession();
+    notifyListeners();
+  }
+
+  Future<void> removeFromQueueAt(int index) async {
+    if (index < 0 || index >= _queue.length) return;
+    if (_queue.length == 1) {
+      await stopAndClear();
+      return;
+    }
+    final removingCurrent = index == _currentIndex;
+    _queue.removeAt(index);
+    if (index < _currentIndex) {
+      _currentIndex -= 1;
+      _schedulePersistSession();
+      notifyListeners();
+    } else if (removingCurrent) {
+      _currentIndex = _currentIndex.clamp(0, _queue.length - 1);
+      if (_isPlaying) {
+        await _loadAndPlayCurrent();
+      } else {
+        _pendingLazyLoad = true;
+        final t = _queue[_currentIndex];
+        _position = Duration.zero;
+        _duration = Duration(milliseconds: t.durationMs.toInt());
+        _loadLyricsAsync(t);
+        _schedulePersistSession(immediate: true);
+        notifyListeners();
+      }
+    } else {
+      _schedulePersistSession();
+      notifyListeners();
+    }
+  }
+
+  /// Moves queue track from [oldIndex] to final destination [newIndex] (matches Flutter's `onReorderItem`).
+  void reorderQueue(int oldIndex, int newIndex) {
+    if (oldIndex < 0 || oldIndex >= _queue.length) return;
+    final target = newIndex.clamp(0, _queue.length - 1);
+    if (target == oldIndex) return;
+
+    final currentId = currentTrack?.id;
+    final moved = _queue.removeAt(oldIndex);
+    _queue.insert(target, moved);
+    if (oldIndex == _currentIndex) {
+      _currentIndex = target;
+    } else if (currentId != null) {
+      final found = _queue.indexWhere((t) => t.id == currentId);
+      if (found >= 0) _currentIndex = found;
+    }
+    _schedulePersistSession();
     notifyListeners();
   }
 
@@ -167,26 +394,32 @@ class MusicController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _loadAndPlayCurrent() async {
+  Future<void> _loadAndPlayCurrent({Duration? startAt}) async {
     await init();
     final player = _player;
     final track = currentTrack;
     if (track == null || player == null) return;
+    _pendingLazyLoad = false;
     _lyrics = [];
     _activeLyricIndex = -1;
-    _position = Duration.zero;
+    _position = startAt ?? Duration.zero;
     _duration = Duration(milliseconds: track.durationMs.toInt());
     notifyListeners();
 
     try {
       await player.setFilePath(track.absPath);
+      if (startAt != null && startAt > Duration.zero) {
+        await player.seek(startAt);
+      }
       _androidHandler?.updateNowPlaying(track);
       onTrackPlayed?.call(track);
       _loadLyricsAsync(track);
       _loadLockscreenArtAsync(track);
+      _schedulePersistSession(immediate: true);
       await player.play();
     } catch (e) {
       debugPrint('Audio play error (${track.absPath}): $e');
+      onPlaybackError?.call('无法播放「${track.title}」');
     }
   }
 
@@ -235,6 +468,14 @@ class MusicController extends ChangeNotifier {
 
   Future<void> _onTrackCompleted() async {
     if (_queue.isEmpty) return;
+    if (_stopAfterCurrentTrack) {
+      _stopAfterCurrentTrack = false;
+      await _player?.pause();
+      await _player?.seek(Duration.zero);
+      _position = Duration.zero;
+      notifyListeners();
+      return;
+    }
     if (_playMode == AioPlayMode.loopOne) {
       await _player?.seek(Duration.zero);
       await _player?.play();
@@ -246,6 +487,10 @@ class MusicController extends ChangeNotifier {
   Future<void> togglePlayPause() async {
     if (currentTrack == null) return;
     await init();
+    if (_pendingLazyLoad) {
+      await _loadAndPlayCurrent(startAt: _position);
+      return;
+    }
     if (_isPlaying) {
       await _player?.pause();
     } else {
@@ -269,7 +514,7 @@ class MusicController extends ChangeNotifier {
 
   Future<void> previous() async {
     if (_queue.isEmpty) return;
-    if (_position.inSeconds > 4) {
+    if (_position.inSeconds > 4 && !_pendingLazyLoad) {
       await seek(Duration.zero);
       return;
     }
@@ -278,15 +523,33 @@ class MusicController extends ChangeNotifier {
   }
 
   Future<void> seek(Duration pos) async {
-    await _player?.seek(pos);
-    _position = pos;
-    _updateActiveLyric(pos.inMilliseconds);
+    final maxMs = _duration.inMilliseconds;
+    final clamped = Duration(
+      milliseconds: maxMs > 0 ? pos.inMilliseconds.clamp(0, maxMs) : 0,
+    );
+    if (_pendingLazyLoad) {
+      _position = clamped;
+      _updateActiveLyric(clamped.inMilliseconds);
+      _schedulePersistSession();
+      notifyListeners();
+      return;
+    }
+    await _player?.seek(clamped);
+    _position = clamped;
+    _updateActiveLyric(clamped.inMilliseconds);
+    _schedulePersistSession();
     notifyListeners();
+  }
+
+  Future<void> seekBy(Duration delta) async {
+    if (currentTrack == null) return;
+    await seek(_position + delta);
   }
 
   Future<void> setVolume(double v) async {
     _volume = v.clamp(0.0, 1.0);
     await _player?.setVolume(_volume);
+    _schedulePersistSession();
     notifyListeners();
   }
 
@@ -299,21 +562,44 @@ class MusicController extends ChangeNotifier {
       case AioPlayMode.shuffle:
         _playMode = AioPlayMode.sequence;
     }
+    _schedulePersistSession(immediate: true);
     notifyListeners();
   }
 
   void setSleepTimer(Duration? dur) {
     _sleepTimer?.cancel();
+    _sleepTickTimer?.cancel();
     _sleepTimer = null;
+    _sleepTickTimer = null;
     _sleepEndsAt = null;
-    if (dur != null) {
+    _stopAfterCurrentTrack = false;
+    if (dur != null && dur > Duration.zero) {
       _sleepEndsAt = DateTime.now().add(dur);
       _sleepTimer = Timer(dur, () {
         _player?.pause();
         _sleepEndsAt = null;
+        _sleepTickTimer?.cancel();
+        _sleepTickTimer = null;
+        notifyListeners();
+      });
+      _sleepTickTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+        if (_sleepEndsAt == null) {
+          _sleepTickTimer?.cancel();
+          return;
+        }
         notifyListeners();
       });
     }
+    notifyListeners();
+  }
+
+  void setStopAfterCurrentTrack(bool enable) {
+    _sleepTimer?.cancel();
+    _sleepTickTimer?.cancel();
+    _sleepTimer = null;
+    _sleepTickTimer = null;
+    _sleepEndsAt = null;
+    _stopAfterCurrentTrack = enable;
     notifyListeners();
   }
 
@@ -323,12 +609,19 @@ class MusicController extends ChangeNotifier {
     _currentIndex = -1;
     _lyrics = [];
     _activeLyricIndex = -1;
+    _position = Duration.zero;
+    _duration = Duration.zero;
+    _pendingLazyLoad = false;
+    _stopAfterCurrentTrack = false;
+    _schedulePersistSession(immediate: true);
     notifyListeners();
   }
 
   @override
   void dispose() {
+    _sessionSaveDebounce?.cancel();
     _sleepTimer?.cancel();
+    _sleepTickTimer?.cancel();
     for (final s in _subs) {
       s.cancel();
     }

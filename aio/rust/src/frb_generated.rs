@@ -1938,6 +1938,11 @@ impl SseDecode for crate::api::models::MusicTrack {
         let mut var_hasEmbeddedCover = <bool>::sse_decode(deserializer);
         let mut var_folderCoverPath = <Option<String>>::sse_decode(deserializer);
         let mut var_lrcPath = <Option<String>>::sse_decode(deserializer);
+        let mut var_format = <String>::sse_decode(deserializer);
+        let mut var_sampleRate = <Option<u32>>::sse_decode(deserializer);
+        let mut var_bitDepth = <Option<u8>>::sse_decode(deserializer);
+        let mut var_bitrateKbps = <Option<u32>>::sse_decode(deserializer);
+        let mut var_channels = <Option<u8>>::sse_decode(deserializer);
         return crate::api::models::MusicTrack {
             id: var_id,
             rel_path: var_relPath,
@@ -1953,6 +1958,11 @@ impl SseDecode for crate::api::models::MusicTrack {
             has_embedded_cover: var_hasEmbeddedCover,
             folder_cover_path: var_folderCoverPath,
             lrc_path: var_lrcPath,
+            format: var_format,
+            sample_rate: var_sampleRate,
+            bit_depth: var_bitDepth,
+            bitrate_kbps: var_bitrateKbps,
+            channels: var_channels,
         };
     }
 }
@@ -2095,6 +2105,17 @@ impl SseDecode for Option<u32> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<u32>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<u8> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<u8>::sse_decode(deserializer));
         } else {
             return None;
         }
@@ -2660,6 +2681,11 @@ impl flutter_rust_bridge::IntoDart for crate::api::models::MusicTrack {
             self.has_embedded_cover.into_into_dart().into_dart(),
             self.folder_cover_path.into_into_dart().into_dart(),
             self.lrc_path.into_into_dart().into_dart(),
+            self.format.into_into_dart().into_dart(),
+            self.sample_rate.into_into_dart().into_dart(),
+            self.bit_depth.into_into_dart().into_dart(),
+            self.bitrate_kbps.into_into_dart().into_dart(),
+            self.channels.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -3357,6 +3383,11 @@ impl SseEncode for crate::api::models::MusicTrack {
         <bool>::sse_encode(self.has_embedded_cover, serializer);
         <Option<String>>::sse_encode(self.folder_cover_path, serializer);
         <Option<String>>::sse_encode(self.lrc_path, serializer);
+        <String>::sse_encode(self.format, serializer);
+        <Option<u32>>::sse_encode(self.sample_rate, serializer);
+        <Option<u8>>::sse_encode(self.bit_depth, serializer);
+        <Option<u32>>::sse_encode(self.bitrate_kbps, serializer);
+        <Option<u8>>::sse_encode(self.channels, serializer);
     }
 }
 
@@ -3453,6 +3484,16 @@ impl SseEncode for Option<u32> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <u32>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<u8> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <u8>::sse_encode(value, serializer);
         }
     }
 }

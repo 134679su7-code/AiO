@@ -9,6 +9,9 @@ import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/stable_safe_area.dart';
 import 'package:aio/features/comic/comic_detail_page.dart';
 import 'package:aio/features/comic/comic_image_header.dart';
+import 'package:aio/features/music/cover_ambient_color.dart';
+import 'package:aio/features/music/music_controller.dart';
+import 'package:aio/features/music/music_playlist_dialogs.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/sync/sync_ring_button.dart';
 import 'package:aio/src/rust/api/models.dart';
@@ -582,5 +585,93 @@ void main() {
     expect(decodeComicImageHeaderSize(jpeg), const Size(800, 1150));
 
     expect(decodeComicImageHeaderSize(Uint8List.fromList([1, 2, 3])), isNull);
+  });
+
+  test('MusicDisplayMeta, CoverAmbientColor, and playlist reorder/sync work cleanly', () async {
+    final hiResFlac = MusicTrack(
+      id: 'trk_1',
+      relPath: 'Music/Viva La Vida - Coldplay.flac',
+      absPath: '/tmp/Viva La Vida - Coldplay.flac',
+      folder: '',
+      title: 'Viva La Vida',
+      artist: 'Coldplay',
+      album: '默认专辑',
+      trackNumber: null,
+      durationMs: BigInt.from(242000),
+      sizeBytes: BigInt.from(140 * 1024 * 1024),
+      modifiedMs: 1000,
+      hasEmbeddedCover: true,
+      folderCoverPath: null,
+      lrcPath: null,
+      format: 'flac',
+      sampleRate: 96000,
+      bitDepth: 24,
+      bitrateKbps: 2840,
+      channels: 2,
+    );
+    expect(MusicDisplayMeta.trackSubtitle(hiResFlac), 'Coldplay');
+    expect(MusicDisplayMeta.isHiRes(hiResFlac), true);
+    expect(MusicDisplayMeta.compactFormatTag(hiResFlac), 'Hi-Res');
+    expect(MusicDisplayMeta.detailedQualityPill(hiResFlac), 'FLAC · 24bit/96kHz');
+
+    // Ambient color extraction from RGBA buffer (predominantly deep cobalt blue)
+    final rgba = Uint8List(4 * 16);
+    for (int i = 0; i < 16; i++) {
+      rgba[i * 4 + 0] = 30;
+      rgba[i * 4 + 1] = 110;
+      rgba[i * 4 + 2] = 220;
+      rgba[i * 4 + 3] = 255;
+    }
+    final seed = CoverAmbientColor.extractFromRgba(rgba);
+    expect(seed, isNotNull);
+    expect(seed!.b > seed.r, true);
+
+    // Playlist batch assignment, reordering, and cloud sync
+    final pc = AioAppState();
+    final pl = await pc.createPlaylist('深夜循环');
+    await pc.setTracksForPlaylist(pl.id, ['trk_1', 'trk_2', 'trk_3']);
+    await pc.reorderPlaylistTrack(pl.id, 0, 2);
+    expect(pc.playlists.first.trackIds, ['trk_2', 'trk_3', 'trk_1']);
+
+    final bundle = pc.exportGlobalSyncBundleJson();
+    final phone = AioAppState();
+    await phone.mergeRemoteGlobalSyncBundleJson(bundle, 9);
+    expect(phone.playlists.first.trackIds, ['trk_2', 'trk_3', 'trk_1']);
+
+    // Queue restore & reorder on MusicController
+    final ctrl = MusicController();
+    final t2 = MusicTrack(
+      id: 'trk_2',
+      relPath: 'Music/B.mp3',
+      absPath: '/tmp/B.mp3',
+      folder: '',
+      title: 'B',
+      artist: 'Artist B',
+      album: 'Album B',
+      durationMs: BigInt.from(180000),
+      sizeBytes: BigInt.from(5000000),
+      modifiedMs: 1000,
+      hasEmbeddedCover: false,
+      format: 'mp3',
+      bitrateKbps: 320,
+    );
+    ctrl.restoreSession(
+      libraryTracks: [hiResFlac, t2],
+      playModeKey: 'shuffle',
+      volume: 0.75,
+      lastTrackId: 'trk_2',
+      queueIds: ['trk_1', 'trk_2'],
+      positionMs: 42000,
+    );
+    expect(ctrl.playMode, AioPlayMode.shuffle);
+    expect(ctrl.volume, closeTo(0.75, 1e-6));
+    expect(ctrl.currentTrack?.id, 'trk_2');
+    expect(ctrl.position.inMilliseconds, 42000);
+    ctrl.reorderQueue(1, 0);
+    expect(ctrl.queue.first.id, 'trk_2');
+    expect(ctrl.currentIndex, 0);
+    ctrl.setStopAfterCurrentTrack(true);
+    expect(ctrl.sleepRemainingLabel, '本曲后停');
+    ctrl.dispose();
   });
 }

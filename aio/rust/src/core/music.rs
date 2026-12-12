@@ -47,6 +47,94 @@ pub fn scan_music_dir(library_root: &Path, music_root: &Path) -> Vec<MusicTrack>
     tracks
 }
 
+/// Parses common Chinese & international audio filenames when ID3/Vorbis tags are incomplete:
+/// - `"01 - Song Title"` / `"01. Song Title"` -> `(Some(1), "Song Title", None)`
+/// - `"Song Title - Artist Name"` -> `(None, "Song Title", Some("Artist Name"))`
+/// - `"02. Song Title - Artist Name"` -> `(Some(2), "Song Title", Some("Artist Name"))`
+fn parse_filename_fallback(stem: &str) -> (Option<u32>, String, Option<String>) {
+    let trimmed = stem.trim();
+    if trimmed.is_empty() {
+        return (None, "Unknown Track".to_string(), None);
+    }
+
+    let mut track_num: Option<u32> = None;
+    let mut rest = trimmed;
+
+    // Strip leading numeric track index like "01. Title", "01 - Title", "1、Title"
+    if let Some(pos) = rest.find(|c: char| !c.is_ascii_digit()) {
+        if pos > 0 && pos <= 3 {
+            let num_part = &rest[..pos];
+            let after = &rest[pos..];
+            let sep_stripped = if let Some(s) = after.strip_prefix(" - ") {
+                Some(s)
+            } else if let Some(s) = after.strip_prefix(". ") {
+                Some(s)
+            } else if let Some(s) = after.strip_prefix('.') {
+                Some(s)
+            } else if let Some(s) = after.strip_prefix('、') {
+                Some(s)
+            } else if let Some(s) = after.strip_prefix(' ') {
+                Some(s)
+            } else {
+                None
+            };
+            if let Some(clean_after) = sep_stripped {
+                let candidate = clean_after.trim();
+                if !candidate.is_empty() {
+                    if let Ok(n) = num_part.parse::<u32>() {
+                        if n > 0 && n <= 999 {
+                            track_num = Some(n);
+                            rest = candidate;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Split "Title - Artist" (uses rsplit_once so titles with internal " - " stay intact)
+    for sep in [" - ", " — ", " – "] {
+        if let Some((left, right)) = rest.rsplit_once(sep) {
+            let l = left.trim();
+            let r = right.trim();
+            if !l.is_empty() && !r.is_empty() {
+                return (track_num, l.to_string(), Some(r.to_string()));
+            }
+        }
+    }
+
+    (track_num, rest.to_string(), None)
+}
+
+fn find_sibling_lrc(audio_path: &Path) -> Option<String> {
+    let direct = audio_path.with_extension("lrc");
+    if direct.is_file() {
+        return Some(direct.to_string_lossy().to_string());
+    }
+    let parent = audio_path.parent()?;
+    let stem = audio_path.file_stem()?.to_string_lossy();
+    let entries = fs::read_dir(parent).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let is_lrc = p
+            .extension()
+            .map(|e| e.to_string_lossy().eq_ignore_ascii_case("lrc"))
+            .unwrap_or(false);
+        if !is_lrc {
+            continue;
+        }
+        if let Some(s) = p.file_stem() {
+            if s.to_string_lossy().eq_ignore_ascii_case(&stem) {
+                return Some(p.to_string_lossy().to_string());
+            }
+        }
+    }
+    None
+}
+
 fn parse_track(library_root: &Path, music_root: &Path, path: &Path) -> Result<MusicTrack> {
     let meta = fs::metadata(path)?;
     let rel_path = normalize_rel_path(library_root, path);
@@ -55,43 +143,54 @@ fn parse_track(library_root: &Path, music_root: &Path, path: &Path) -> Result<Mu
         .parent()
         .map(|p| normalize_rel_path(music_root, p))
         .unwrap_or_default();
+    let format = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
 
-    let fallback_title = path
+    let raw_stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "Unknown Track".to_string());
+    let (fn_track_num, fn_title, fn_artist) = parse_filename_fallback(&raw_stem);
 
-    let mut title = fallback_title.clone();
-    let mut artist = String::from("未知艺术家");
-    let mut album = if folder.is_empty() {
-        String::from("默认专辑")
-    } else {
-        folder.split('/').next_back().unwrap_or("默认专辑").to_string()
-    };
+    let mut tag_title: Option<String> = None;
+    let mut tag_artist: Option<String> = None;
+    let mut tag_album: Option<String> = None;
     let mut track_number = None;
     let mut duration_ms = 0u64;
     let mut has_embedded_cover = false;
+    let mut sample_rate: Option<u32> = None;
+    let mut bit_depth: Option<u8> = None;
+    let mut bitrate_kbps: Option<u32> = None;
+    let mut channels: Option<u8> = None;
 
     if let Ok(probe) = Probe::open(path) {
         if let Ok(tagged) = probe.read() {
-            duration_ms = tagged.properties().duration().as_millis() as u64;
+            let props = tagged.properties();
+            duration_ms = props.duration().as_millis() as u64;
+            sample_rate = props.sample_rate();
+            bit_depth = props.bit_depth();
+            bitrate_kbps = props.audio_bitrate().or_else(|| props.overall_bitrate());
+            channels = props.channels();
+
             if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
                 if let Some(t) = tag.title() {
                     let trimmed = t.trim();
                     if !trimmed.is_empty() {
-                        title = trimmed.to_string();
+                        tag_title = Some(trimmed.to_string());
                     }
                 }
                 if let Some(a) = tag.artist() {
                     let trimmed = a.trim();
                     if !trimmed.is_empty() {
-                        artist = trimmed.to_string();
+                        tag_artist = Some(trimmed.to_string());
                     }
                 }
                 if let Some(al) = tag.album() {
                     let trimmed = al.trim();
                     if !trimmed.is_empty() {
-                        album = trimmed.to_string();
+                        tag_album = Some(trimmed.to_string());
                     }
                 }
                 track_number = tag.track();
@@ -100,13 +199,41 @@ fn parse_track(library_root: &Path, music_root: &Path, path: &Path) -> Result<Mu
         }
     }
 
-    let folder_cover_path = find_sibling_cover(path);
-    let lrc_candidate = path.with_extension("lrc");
-    let lrc_path = if lrc_candidate.is_file() {
-        Some(lrc_candidate.to_string_lossy().to_string())
-    } else {
-        None
+    // If embedded artist is missing AND embedded title is missing (or literally just the raw filename),
+    // use the smart "Title - Artist" split so downloaded FLACs organize cleanly by artist.
+    let (title, artist) = match (tag_title, tag_artist) {
+        (Some(t), Some(a)) => (t, a),
+        (Some(t), None) => {
+            if t == raw_stem {
+                (
+                    fn_title,
+                    fn_artist.unwrap_or_else(|| "未知歌手".to_string()),
+                )
+            } else {
+                (t, fn_artist.unwrap_or_else(|| "未知歌手".to_string()))
+            }
+        }
+        (None, Some(a)) => (fn_title, a),
+        (None, None) => (
+            fn_title,
+            fn_artist.unwrap_or_else(|| "未知歌手".to_string()),
+        ),
     };
+
+    let album = tag_album.unwrap_or_else(|| {
+        if folder.is_empty() {
+            "默认专辑".to_string()
+        } else {
+            folder.split('/').next_back().unwrap_or("默认专辑").to_string()
+        }
+    });
+
+    if track_number.is_none() {
+        track_number = fn_track_num;
+    }
+
+    let folder_cover_path = find_sibling_cover(path);
+    let lrc_path = find_sibling_lrc(path);
 
     Ok(MusicTrack {
         id: make_stable_id("trk", &rel_path),
@@ -123,6 +250,11 @@ fn parse_track(library_root: &Path, music_root: &Path, path: &Path) -> Result<Mu
         has_embedded_cover,
         folder_cover_path,
         lrc_path,
+        format,
+        sample_rate,
+        bit_depth,
+        bitrate_kbps,
+        channels,
     })
 }
 
@@ -130,7 +262,7 @@ pub fn get_track_cover_bytes(abs_path: &str, folder_cover_path: Option<String>) 
     let path = Path::new(abs_path);
     if let Ok(probe) = Probe::open(path) {
         if let Ok(tagged) = probe.read() {
-            if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+            for tag in tagged.tags() {
                 if let Some(pic) = tag.pictures().first() {
                     return Ok(Some(pic.data().to_vec()));
                 }
@@ -158,12 +290,46 @@ pub fn load_lyrics(abs_path: &str, lrc_path: Option<String>) -> Result<Vec<LrcLi
             }
         }
     }
+    // Check sibling .lrc dynamically even if added after scan
     let path = Path::new(abs_path);
+    if let Some(live_lrc) = find_sibling_lrc(path) {
+        let p = Path::new(&live_lrc);
+        if p.is_file() {
+            if let Ok(bytes) = fs::read(p) {
+                let text = decode_text_bytes(&bytes);
+                let parsed = parse_lrc_text(&text);
+                if !parsed.is_empty() {
+                    return Ok(parsed);
+                }
+            }
+        }
+    }
     if let Ok(probe) = Probe::open(path) {
         if let Ok(tagged) = probe.read() {
-            if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+            for tag in tagged.tags() {
                 if let Some(item) = tag.get_string(&ItemKey::Lyrics) {
-                    return Ok(parse_lrc_text(item));
+                    let parsed = parse_lrc_text(item);
+                    if !parsed.is_empty() {
+                        return Ok(parsed);
+                    }
+                }
+                for item in tag.items() {
+                    let is_lyric_key = match item.key() {
+                        ItemKey::Lyrics => true,
+                        ItemKey::Unknown(k) => matches!(
+                            k.to_ascii_lowercase().as_str(),
+                            "lyrics" | "unsyncedlyrics" | "syncedlyrics" | "lyric" | "uslt" | "©lyr"
+                        ),
+                        _ => false,
+                    };
+                    if is_lyric_key {
+                        if let Some(raw) = item.value().text() {
+                            let parsed = parse_lrc_text(raw);
+                            if !parsed.is_empty() {
+                                return Ok(parsed);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -173,17 +339,46 @@ pub fn load_lyrics(abs_path: &str, lrc_path: Option<String>) -> Result<Vec<LrcLi
 
 fn lrc_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]").unwrap())
+    RE.get_or_init(|| Regex::new(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]").unwrap())
+}
+
+fn enhanced_word_ts_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>").unwrap())
+}
+
+fn offset_tag_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^\[offset:\s*([+-]?\d+)\s*\]$").unwrap())
+}
+
+fn meta_tag_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^\[(ti|ar|al|au|by|re|ve|length|offset):.*\]$").unwrap())
 }
 
 pub fn parse_lrc_text(raw: &str) -> Vec<LrcLine> {
     let re = lrc_regex();
+    let word_re = enhanced_word_ts_regex();
+    let off_re = offset_tag_regex();
+    let meta_re = meta_tag_regex();
+
+    let mut global_offset_ms: i64 = 0;
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(cap) = off_re.captures(trimmed) {
+            if let Ok(v) = cap[1].parse::<i64>() {
+                global_offset_ms = v;
+            }
+        }
+    }
+
     let mut lines = Vec::new();
     let mut has_timestamps = false;
 
     for raw_line in raw.lines() {
         let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || meta_re.is_match(trimmed) {
             continue;
         }
         let mut timestamps = Vec::new();
@@ -196,11 +391,15 @@ pub fn parse_lrc_text(raw: &str) -> Vec<LrcLine> {
                 Some(s) => s.parse::<u64>().unwrap_or(0),
                 None => 0,
             };
-            timestamps.push(mins * 60_000 + secs * 1_000 + frac_ms);
+            let raw_ms = (mins * 60_000 + secs * 1_000 + frac_ms) as i64;
+            // Standard LRC spec: positive [offset:+N] shifts lyrics earlier; subtract offset
+            let adjusted = (raw_ms - global_offset_ms).max(0) as u64;
+            timestamps.push(adjusted);
         }
         if !timestamps.is_empty() {
             has_timestamps = true;
-            let text = re.replace_all(trimmed, "").trim().to_string();
+            let stripped = re.replace_all(trimmed, "");
+            let text = word_re.replace_all(&stripped, "").trim().to_string();
             if !text.is_empty() {
                 for ts in timestamps {
                     lines.push(LrcLine {
@@ -216,7 +415,7 @@ pub fn parse_lrc_text(raw: &str) -> Vec<LrcLine> {
         // Plain unsynced lyrics fallback
         for (i, raw_line) in raw.lines().enumerate() {
             let t = raw_line.trim();
-            if !t.is_empty() {
+            if !t.is_empty() && !meta_re.is_match(t) {
                 lines.push(LrcLine {
                     time_ms: (i as u64) * 3_000,
                     text: t.to_string(),
@@ -255,16 +454,42 @@ mod tests {
     #[test]
     fn merges_bilingual_lrc_with_same_timestamp() {
         let sample = "\
-[00:10.50]Fly me to the moon
+[ti:Fly Me To The Moon]
+[offset:500]
+[00:10.50]<00:10.50>Fly <00:10.80>me to the moon
 [00:10.50]带我飞向月球
 [00:15.20]Let me play among the stars
 [00:15.21]让我在星辰间嬉戏
 ";
         let parsed = parse_lrc_text(sample);
         assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].time_ms, 10_500);
+        assert_eq!(parsed[0].time_ms, 10_000);
         assert_eq!(parsed[0].text, "Fly me to the moon\n带我飞向月球");
-        assert_eq!(parsed[1].time_ms, 15_200);
+        assert_eq!(parsed[1].time_ms, 14_700);
         assert_eq!(parsed[1].text, "Let me play among the stars\n让我在星辰间嬉戏");
+    }
+
+    #[test]
+    fn parses_title_and_artist_from_filename_fallback() {
+        assert_eq!(
+            parse_filename_fallback("Viva La Vida - Coldplay"),
+            (None, "Viva La Vida".to_string(), Some("Coldplay".to_string()))
+        );
+        assert_eq!(
+            parse_filename_fallback("Purple Girl (I'm Psycho) (feat. Andrea) - EnchantedMob、Andrea"),
+            (
+                None,
+                "Purple Girl (I'm Psycho) (feat. Andrea)".to_string(),
+                Some("EnchantedMob、Andrea".to_string())
+            )
+        );
+        assert_eq!(
+            parse_filename_fallback("03 - 精卫 - 30年前，50年后"),
+            (Some(3), "精卫".to_string(), Some("30年前，50年后".to_string()))
+        );
+        assert_eq!(
+            parse_filename_fallback("07. Night Drive"),
+            (Some(7), "Night Drive".to_string(), None)
+        );
     }
 }

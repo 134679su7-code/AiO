@@ -32,7 +32,54 @@ Future<void> main() async {
   final music = MusicController()
     ..artUriResolver = appState.resolveTrackArtUri
     ..lyricOffsetProvider = appState.lyricOffsetMs
-    ..onTrackPlayed = (track) => appState.recordRecentTrack(track.id);
+    ..onTrackPlayed = ((track) {
+      appState.recordRecentTrack(track.id);
+    })
+    ..onSessionChanged = ({
+      required String playMode,
+      required double volume,
+      required String lastTrackId,
+      required int positionMs,
+      required List<String> queueIds,
+    }) {
+      appState.saveLocalMusicSession(
+        playMode: playMode,
+        volume: volume,
+        lastTrackId: lastTrackId,
+        positionMs: positionMs,
+        queueIds: queueIds,
+      );
+    };
+
+  // Restore last paused session silently from cached library before frame #1
+  music.restoreSession(
+    libraryTracks: appState.tracks,
+    playModeKey: appState.device.musicPlayMode,
+    volume: appState.device.musicVolume,
+    lastTrackId: appState.device.lastPlayedTrackId,
+    queueIds: appState.device.lastPlayedQueueIds,
+    positionMs: appState.device.lastPlayedPositionMs,
+  );
+
+  // Keep active queue metadata synced whenever library rescans (e.g. improved tags/artists)
+  appState.addListener(() {
+    if (appState.tracks.isNotEmpty) {
+      if (music.currentTrack == null &&
+          appState.device.lastPlayedTrackId.isNotEmpty) {
+        music.restoreSession(
+          libraryTracks: appState.tracks,
+          playModeKey: appState.device.musicPlayMode,
+          volume: appState.device.musicVolume,
+          lastTrackId: appState.device.lastPlayedTrackId,
+          queueIds: appState.device.lastPlayedQueueIds,
+          positionMs: appState.device.lastPlayedPositionMs,
+        );
+      } else {
+        music.syncLibraryMetadata(appState.tracks);
+      }
+    }
+  });
+
   final sync = SyncController(appState);
   final updater = UpdateController(appState);
 

@@ -1577,6 +1577,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  int dco_decode_box_autoadd_u_8(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as int;
+  }
+
+  @protected
   ComicPageInfo dco_decode_comic_page_info(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -1815,8 +1821,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   MusicTrack dco_decode_music_track(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 14)
-      throw Exception('unexpected arr length: expect 14 but see ${arr.length}');
+    if (arr.length != 19)
+      throw Exception('unexpected arr length: expect 19 but see ${arr.length}');
     return MusicTrack(
       id: dco_decode_String(arr[0]),
       relPath: dco_decode_String(arr[1]),
@@ -1832,6 +1838,11 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       hasEmbeddedCover: dco_decode_bool(arr[11]),
       folderCoverPath: dco_decode_opt_String(arr[12]),
       lrcPath: dco_decode_opt_String(arr[13]),
+      format: dco_decode_String(arr[14]),
+      sampleRate: dco_decode_opt_box_autoadd_u_32(arr[15]),
+      bitDepth: dco_decode_opt_box_autoadd_u_8(arr[16]),
+      bitrateKbps: dco_decode_opt_box_autoadd_u_32(arr[17]),
+      channels: dco_decode_opt_box_autoadd_u_8(arr[18]),
     );
   }
 
@@ -1942,6 +1953,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   int? dco_decode_opt_box_autoadd_u_32(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_u_32(raw);
+  }
+
+  @protected
+  int? dco_decode_opt_box_autoadd_u_8(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_u_8(raw);
   }
 
   @protected
@@ -2170,6 +2187,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   int sse_decode_box_autoadd_u_32(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_u_32(deserializer));
+  }
+
+  @protected
+  int sse_decode_box_autoadd_u_8(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_u_8(deserializer));
   }
 
   @protected
@@ -2556,6 +2579,11 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_hasEmbeddedCover = sse_decode_bool(deserializer);
     var var_folderCoverPath = sse_decode_opt_String(deserializer);
     var var_lrcPath = sse_decode_opt_String(deserializer);
+    var var_format = sse_decode_String(deserializer);
+    var var_sampleRate = sse_decode_opt_box_autoadd_u_32(deserializer);
+    var var_bitDepth = sse_decode_opt_box_autoadd_u_8(deserializer);
+    var var_bitrateKbps = sse_decode_opt_box_autoadd_u_32(deserializer);
+    var var_channels = sse_decode_opt_box_autoadd_u_8(deserializer);
     return MusicTrack(
       id: var_id,
       relPath: var_relPath,
@@ -2571,6 +2599,11 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       hasEmbeddedCover: var_hasEmbeddedCover,
       folderCoverPath: var_folderCoverPath,
       lrcPath: var_lrcPath,
+      format: var_format,
+      sampleRate: var_sampleRate,
+      bitDepth: var_bitDepth,
+      bitrateKbps: var_bitrateKbps,
+      channels: var_channels,
     );
   }
 
@@ -2706,6 +2739,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
     if (sse_decode_bool(deserializer)) {
       return (sse_decode_box_autoadd_u_32(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  int? sse_decode_opt_box_autoadd_u_8(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_u_8(deserializer));
     } else {
       return null;
     }
@@ -3009,6 +3053,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_u_32(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_u_8(int self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_8(self, serializer);
   }
 
   @protected
@@ -3326,6 +3376,11 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.hasEmbeddedCover, serializer);
     sse_encode_opt_String(self.folderCoverPath, serializer);
     sse_encode_opt_String(self.lrcPath, serializer);
+    sse_encode_String(self.format, serializer);
+    sse_encode_opt_box_autoadd_u_32(self.sampleRate, serializer);
+    sse_encode_opt_box_autoadd_u_8(self.bitDepth, serializer);
+    sse_encode_opt_box_autoadd_u_32(self.bitrateKbps, serializer);
+    sse_encode_opt_box_autoadd_u_8(self.channels, serializer);
   }
 
   @protected
@@ -3431,6 +3486,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_box_autoadd_u_32(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_u_8(int? self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_u_8(self, serializer);
     }
   }
 

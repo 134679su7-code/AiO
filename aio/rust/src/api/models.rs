@@ -26,6 +26,11 @@ pub struct MusicTrack {
     pub has_embedded_cover: bool,
     pub folder_cover_path: Option<String>,
     pub lrc_path: Option<String>,
+    pub format: String,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u8>,
+    pub bitrate_kbps: Option<u32>,
+    pub channels: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

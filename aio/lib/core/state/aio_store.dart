@@ -237,6 +237,12 @@ class DeviceSettings {
   final bool minimizeToTrayOnClose;
   // Local custom font loaded from config/fonts/ (empty = built-in RobotoMono + system CJK)
   final String customFontFamily;
+  // Local playback memory (per-device, never synced to other devices)
+  final String musicPlayMode; // 'sequence' | 'loopOne' | 'shuffle'
+  final double musicVolume; // 0.0..1.0
+  final String lastPlayedTrackId;
+  final int lastPlayedPositionMs;
+  final List<String> lastPlayedQueueIds;
   // Manual opt-in private cloud sync config (never hardcoded; fresh install stays 100% offline)
   final bool syncEnabled;
   final String syncServerUrl;
@@ -263,6 +269,11 @@ class DeviceSettings {
     this.desktopDropBehavior = 'ask',
     this.minimizeToTrayOnClose = true,
     this.customFontFamily = '',
+    this.musicPlayMode = 'sequence',
+    this.musicVolume = 1.0,
+    this.lastPlayedTrackId = '',
+    this.lastPlayedPositionMs = 0,
+    this.lastPlayedQueueIds = const [],
     this.syncEnabled = false,
     this.syncServerUrl = '',
     this.syncRelayUrl = '',
@@ -327,6 +338,11 @@ class DeviceSettings {
     String? desktopDropBehavior,
     bool? minimizeToTrayOnClose,
     String? customFontFamily,
+    String? musicPlayMode,
+    double? musicVolume,
+    String? lastPlayedTrackId,
+    int? lastPlayedPositionMs,
+    List<String>? lastPlayedQueueIds,
     bool? syncEnabled,
     String? syncServerUrl,
     String? syncRelayUrl,
@@ -354,6 +370,11 @@ class DeviceSettings {
       minimizeToTrayOnClose:
           minimizeToTrayOnClose ?? this.minimizeToTrayOnClose,
       customFontFamily: customFontFamily ?? this.customFontFamily,
+      musicPlayMode: musicPlayMode ?? this.musicPlayMode,
+      musicVolume: musicVolume ?? this.musicVolume,
+      lastPlayedTrackId: lastPlayedTrackId ?? this.lastPlayedTrackId,
+      lastPlayedPositionMs: lastPlayedPositionMs ?? this.lastPlayedPositionMs,
+      lastPlayedQueueIds: lastPlayedQueueIds ?? this.lastPlayedQueueIds,
       syncEnabled: syncEnabled ?? this.syncEnabled,
       syncServerUrl: syncServerUrl ?? this.syncServerUrl,
       syncRelayUrl: syncRelayUrl ?? this.syncRelayUrl,
@@ -382,6 +403,11 @@ class DeviceSettings {
         'desktopDropBehavior': desktopDropBehavior,
         'minimizeToTrayOnClose': minimizeToTrayOnClose,
         'customFontFamily': customFontFamily,
+        'musicPlayMode': musicPlayMode,
+        'musicVolume': musicVolume,
+        'lastPlayedTrackId': lastPlayedTrackId,
+        'lastPlayedPositionMs': lastPlayedPositionMs,
+        'lastPlayedQueueIds': lastPlayedQueueIds,
         'syncEnabled': syncEnabled,
         'syncServerUrl': syncServerUrl,
         'syncRelayUrl': syncRelayUrl,
@@ -437,6 +463,18 @@ class DeviceSettings {
       desktopDropBehavior: (json['desktopDropBehavior'] as String?) ?? 'ask',
       minimizeToTrayOnClose: (json['minimizeToTrayOnClose'] as bool?) ?? true,
       customFontFamily: (json['customFontFamily'] as String?) ?? '',
+      musicPlayMode: (json['musicPlayMode'] as String?) ?? 'sequence',
+      musicVolume: ((json['musicVolume'] as num?)?.toDouble() ?? 1.0)
+          .clamp(0.0, 1.0)
+          .toDouble(),
+      lastPlayedTrackId: (json['lastPlayedTrackId'] as String?) ?? '',
+      lastPlayedPositionMs:
+          ((json['lastPlayedPositionMs'] as num?)?.toInt() ?? 0).clamp(0, 1 << 30).toInt(),
+      lastPlayedQueueIds: (json['lastPlayedQueueIds'] as List<dynamic>?)
+              ?.map((e) => e.toString())
+              .take(200)
+              .toList() ??
+          const [],
       syncEnabled: (json['syncEnabled'] as bool?) ?? false,
       syncServerUrl: (json['syncServerUrl'] as String?) ??
           (json['vpsEndpoint'] as String?) ??
@@ -1054,6 +1092,11 @@ class AioAppState extends ChangeNotifier {
                   'hasEmbeddedCover': t.hasEmbeddedCover,
                   'folderCoverPath': t.folderCoverPath,
                   'lrcPath': t.lrcPath,
+                  'format': t.format,
+                  'sampleRate': t.sampleRate,
+                  'bitDepth': t.bitDepth,
+                  'bitrateKbps': t.bitrateKbps,
+                  'channels': t.channels,
                 })
             .toList(),
         'novels': r.novels
@@ -1125,6 +1168,16 @@ class AioAppState extends ChangeNotifier {
                 hasEmbeddedCover: t['hasEmbeddedCover'] as bool? ?? false,
                 folderCoverPath: t['folderCoverPath'] as String?,
                 lrcPath: t['lrcPath'] as String?,
+                format: (t['format'] as String?) ??
+                    (() {
+                      final rel = (t['relPath'] as String?) ?? '';
+                      final dot = rel.lastIndexOf('.');
+                      return dot >= 0 ? rel.substring(dot + 1).toLowerCase() : '';
+                    })(),
+                sampleRate: (t['sampleRate'] as num?)?.toInt(),
+                bitDepth: (t['bitDepth'] as num?)?.toInt(),
+                bitrateKbps: (t['bitrateKbps'] as num?)?.toInt(),
+                channels: (t['channels'] as num?)?.toInt(),
               ))
           .toList(),
       novels: (m['novels'] as List<dynamic>? ?? const [])
@@ -2013,6 +2066,97 @@ class AioAppState extends ChangeNotifier {
     notifyListeners();
     await _saveToDisk();
     _emitGlobalChanged();
+  }
+
+  Set<String> playlistIdsForTrack(String trackId) {
+    return {
+      for (final p in playlists)
+        if (p.trackIds.contains(trackId)) p.id,
+    };
+  }
+
+  Future<void> setPlaylistsForTrack(
+    String trackId,
+    Set<String> selectedPlaylistIds,
+  ) async {
+    var changed = false;
+    for (var i = 0; i < playlists.length; i++) {
+      final p = playlists[i];
+      final wants = selectedPlaylistIds.contains(p.id);
+      final has = p.trackIds.contains(trackId);
+      if (wants != has) {
+        final next = List<String>.from(p.trackIds);
+        if (wants) {
+          next.add(trackId);
+        } else {
+          next.remove(trackId);
+        }
+        playlists[i] = p.copyWith(trackIds: next);
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  Future<void> setTracksForPlaylist(
+    String playlistId,
+    List<String> trackIds,
+  ) async {
+    final idx = playlists.indexWhere((p) => p.id == playlistId);
+    if (idx < 0) return;
+    final seen = <String>{};
+    final deduped = <String>[];
+    for (final id in trackIds) {
+      if (seen.add(id)) deduped.add(id);
+    }
+    playlists[idx] = playlists[idx].copyWith(trackIds: deduped);
+    _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  /// Moves track from [oldIndex] to final destination [newIndex] (matches Flutter's `onReorderItem`).
+  Future<void> reorderPlaylistTrack(
+    String playlistId,
+    int oldIndex,
+    int newIndex,
+  ) async {
+    final idx = playlists.indexWhere((p) => p.id == playlistId);
+    if (idx < 0) return;
+    final list = List<String>.from(playlists[idx].trackIds);
+    if (oldIndex < 0 || oldIndex >= list.length) return;
+    final target = newIndex.clamp(0, list.length - 1);
+    if (target == oldIndex) return;
+    final moved = list.removeAt(oldIndex);
+    list.insert(target, moved);
+    playlists[idx] = playlists[idx].copyWith(trackIds: list);
+    _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    notifyListeners();
+    await _saveToDisk();
+    _emitGlobalChanged();
+  }
+
+  Future<void> saveLocalMusicSession({
+    required String playMode,
+    required double volume,
+    required String lastTrackId,
+    required int positionMs,
+    required List<String> queueIds,
+  }) async {
+    final cappedQueue = queueIds.take(200).toList();
+    device = device.copyWith(
+      musicPlayMode: playMode,
+      musicVolume: volume.clamp(0.0, 1.0).toDouble(),
+      lastPlayedTrackId: lastTrackId,
+      lastPlayedPositionMs: positionMs < 0 ? 0 : positionMs,
+      lastPlayedQueueIds: cappedQueue,
+    );
+    await _saveToDisk();
   }
 
   List<MusicTrack> resolvePlaylistTracks(List<String> ids) {
