@@ -248,6 +248,7 @@ class DeviceSettings {
   final bool floatingLyricsEnabled;
   final bool floatingLyricsLocked;
   final int floatingLyricsSize; // 0 = small, 1 = medium, 2 = large
+  final bool floatingLyricsDualLine; // true = dual-line (translation or staggered next-line), false = single-line
   // Local playback memory (per-device, never synced to other devices)
   final String musicPlayMode; // 'sequence' | 'loopOne' | 'shuffle'
   final double musicVolume; // 0.0..1.0
@@ -284,6 +285,7 @@ class DeviceSettings {
     this.floatingLyricsEnabled = false,
     this.floatingLyricsLocked = false,
     this.floatingLyricsSize = 1,
+    this.floatingLyricsDualLine = true,
     this.musicPlayMode = 'sequence',
     this.musicVolume = 1.0,
     this.lastPlayedTrackId = '',
@@ -357,6 +359,7 @@ class DeviceSettings {
     bool? floatingLyricsEnabled,
     bool? floatingLyricsLocked,
     int? floatingLyricsSize,
+    bool? floatingLyricsDualLine,
     String? musicPlayMode,
     double? musicVolume,
     String? lastPlayedTrackId,
@@ -395,6 +398,8 @@ class DeviceSettings {
           floatingLyricsEnabled ?? this.floatingLyricsEnabled,
       floatingLyricsLocked: floatingLyricsLocked ?? this.floatingLyricsLocked,
       floatingLyricsSize: floatingLyricsSize ?? this.floatingLyricsSize,
+      floatingLyricsDualLine:
+          floatingLyricsDualLine ?? this.floatingLyricsDualLine,
       musicPlayMode: musicPlayMode ?? this.musicPlayMode,
       musicVolume: musicVolume ?? this.musicVolume,
       lastPlayedTrackId: lastPlayedTrackId ?? this.lastPlayedTrackId,
@@ -432,6 +437,7 @@ class DeviceSettings {
         'floatingLyricsEnabled': floatingLyricsEnabled,
         'floatingLyricsLocked': floatingLyricsLocked,
         'floatingLyricsSize': floatingLyricsSize,
+        'floatingLyricsDualLine': floatingLyricsDualLine,
         'musicPlayMode': musicPlayMode,
         'musicVolume': musicVolume,
         'lastPlayedTrackId': lastPlayedTrackId,
@@ -497,6 +503,8 @@ class DeviceSettings {
       floatingLyricsLocked: (json['floatingLyricsLocked'] as bool?) ?? false,
       floatingLyricsSize:
           ((json['floatingLyricsSize'] as num?)?.toInt() ?? 1).clamp(0, 2),
+      floatingLyricsDualLine:
+          (json['floatingLyricsDualLine'] as bool?) ?? true,
       musicPlayMode: (json['musicPlayMode'] as String?) ?? 'sequence',
       musicVolume: ((json['musicVolume'] as num?)?.toDouble() ?? 1.0)
           .clamp(0.0, 1.0)

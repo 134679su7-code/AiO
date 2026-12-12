@@ -963,38 +963,96 @@ void main() {
     ctrl.dispose();
   });
 
-  test('Floating lyrics local settings & bilingual line resolution work cleanly', () {
+  test('Floating lyrics local settings, dual-line alternating mode & karaoke timing work cleanly', () {
     // 1. DeviceSettings floating lyrics defaults & serialization (strictly per-device)
     final def = DeviceSettings.fromJson(const {});
     expect(def.floatingLyricsEnabled, false);
     expect(def.floatingLyricsLocked, false);
     expect(def.floatingLyricsSize, 1);
+    expect(def.floatingLyricsDualLine, true);
 
     final updated = def.copyWith(
       floatingLyricsEnabled: true,
       floatingLyricsLocked: true,
       floatingLyricsSize: 2,
+      floatingLyricsDualLine: false,
     );
     final roundtrip = DeviceSettings.fromJson(updated.toJson());
     expect(roundtrip.floatingLyricsEnabled, true);
     expect(roundtrip.floatingLyricsLocked, true);
     expect(roundtrip.floatingLyricsSize, 2);
+    expect(roundtrip.floatingLyricsDualLine, false);
 
-    // 2. Bilingual lyric resolution vs instrumental intro fallback
-    final bilingual = FloatingLyricsService.resolveLines(
-      lyricLines: const ['I really want to stay at your house', '我真的很想留在你的世界'],
+    // 2. Bilingual dual-line mode sweeps both original + translation together
+    final biLyrics = [
+      LrcLine(timeMs: BigInt.from(1000), text: 'First English line\n第一句中文译文'),
+      LrcLine(timeMs: BigInt.from(5000), text: 'Second English line\n第二句中文译文'),
+    ];
+    final bi = FloatingLyricsService.resolveDisplay(
+      lyrics: biLyrics,
+      activeIndex: 0,
+      effectivePosMs: 3000,
+      trackDurationMs: 180000,
       fallbackTitle: 'Track',
       fallbackArtist: 'Artist',
+      dualLine: true,
     );
-    expect(bilingual.primary, 'I really want to stay at your house');
-    expect(bilingual.secondary, '我真的很想留在你的世界');
+    expect(bi.topText, 'First English line');
+    expect(bi.bottomText, '第一句中文译文');
+    expect(bi.activeSlot, 2);
+    expect(bi.staggeredAlign, false);
+    expect(bi.durationMs, 4000);
+    expect(bi.progress, closeTo(0.5, 1e-6));
 
-    final intro = FloatingLyricsService.resolveLines(
-      lyricLines: const [],
-      fallbackTitle: 'Night Rain',
-      fallbackArtist: 'Lo-Fi Studio',
+    // 3. Monolingual dual-line mode alternates top-left (even) and bottom-right (odd)
+    final monoLyrics = [
+      LrcLine(timeMs: BigInt.from(1000), text: '第一句歌词'),
+      LrcLine(timeMs: BigInt.from(4000), text: '第二句歌词'),
+      LrcLine(timeMs: BigInt.from(7000), text: '第三句歌词'),
+    ];
+    final evenLine = FloatingLyricsService.resolveDisplay(
+      lyrics: monoLyrics,
+      activeIndex: 0,
+      effectivePosMs: 2500,
+      trackDurationMs: 180000,
+      fallbackTitle: 'Track',
+      fallbackArtist: 'Artist',
+      dualLine: true,
     );
-    expect(intro.primary, 'Night Rain');
-    expect(intro.secondary, 'Lo-Fi Studio');
+    expect(evenLine.topText, '第一句歌词');
+    expect(evenLine.bottomText, '第二句歌词');
+    expect(evenLine.activeSlot, 0);
+    expect(evenLine.staggeredAlign, true);
+    expect(evenLine.progress, closeTo(0.5, 1e-6));
+
+    final oddLine = FloatingLyricsService.resolveDisplay(
+      lyrics: monoLyrics,
+      activeIndex: 1,
+      effectivePosMs: 4900,
+      trackDurationMs: 180000,
+      fallbackTitle: 'Track',
+      fallbackArtist: 'Artist',
+      dualLine: true,
+    );
+    expect(oddLine.topText, '第三句歌词');
+    expect(oddLine.bottomText, '第二句歌词');
+    expect(oddLine.activeSlot, 1);
+    expect(oddLine.staggeredAlign, true);
+    expect(oddLine.progress, closeTo(0.3, 1e-6));
+
+    // 4. Single-line mode hides bottom slot cleanly
+    final single = FloatingLyricsService.resolveDisplay(
+      lyrics: monoLyrics,
+      activeIndex: 1,
+      effectivePosMs: 5500,
+      trackDurationMs: 180000,
+      fallbackTitle: 'Track',
+      fallbackArtist: 'Artist',
+      dualLine: false,
+    );
+    expect(single.topText, '第二句歌词');
+    expect(single.bottomText, '');
+    expect(single.staggeredAlign, false);
+    expect(single.progress, closeTo(0.5, 1e-6));
   });
 }

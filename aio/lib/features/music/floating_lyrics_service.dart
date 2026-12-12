@@ -7,18 +7,49 @@ import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/features/music/full_player_page.dart';
 import 'package:aio/features/music/music_controller.dart';
+import 'package:aio/src/rust/api/models.dart';
+
+/// Resolved native overlay frame for both Windows GDI+ and Android WindowManager.
+class FloatingLyricsPayload {
+  final String topText;
+  final String bottomText;
+
+  /// `0` = top line is active karaoke line;
+  /// `1` = bottom line is active karaoke line (staggered alternating dual-line);
+  /// `2` = bilingual pair (both top original & bottom translation sweep together).
+  final int activeSlot;
+
+  /// True for classic monolingual dual-line desktop mode (top left-aligned, bottom right-aligned).
+  final bool staggeredAlign;
+
+  /// Initial karaoke sweep fraction (`0.0..1.0`) at the moment this payload is emitted.
+  final double progress;
+
+  /// Duration of the active lyric line in milliseconds for smooth native 30fps sweep.
+  /// `0` disables sweep (e.g. title/artist fallback during instrumental intro).
+  final int durationMs;
+
+  const FloatingLyricsPayload({
+    required this.topText,
+    required this.bottomText,
+    required this.activeSlot,
+    required this.staggeredAlign,
+    required this.progress,
+    required this.durationMs,
+  });
+}
 
 /// Cross-platform native floating/desktop lyrics coordinator.
 ///
-/// - **Windows**: Drives a native Win32 + GDI+ layered transparent topmost window
-///   with hover transport controls, drag-to-move persistence, click-through lock,
-///   and system tray toggle/unlock — staying visible even when AiO is minimized to tray.
-/// - **Android**: Drives a native WindowManager `TYPE_APPLICATION_OVERLAY` overlay
-///   with on-demand permission flow, tap controls, drag persistence, and click-through
-///   lock — staying floating over other apps while AiO plays in the background.
+/// - **Windows**: Pure Win32 + GDI+ layered transparent topmost window with
+///   pixel-exact karaoke sweep fill, classic staggered dual-line / bilingual layout,
+///   unified vector hover toolbar, drag persistence, click-through lock & tray controls.
+/// - **Android**: Pure Kotlin WindowManager overlay with the EXACT SAME 5 custom
+///   vector icons, pixel-exact karaoke sweep fill, dual-line / bilingual layout,
+///   drag persistence, tap controls & click-through lock.
 ///
-/// Automatically hides while [FullPlayerPage] is open (preventing duplicate lyrics)
-/// and sends IPC updates ONLY when lyric text, play state, lock, or size changes.
+/// Sends IPC updates ONLY on lyric line changes, play/pause, seek, or setting changes
+/// (~1 tiny call every 3–5 seconds); smooth 30fps karaoke sweep runs natively on-platform.
 class FloatingLyricsService {
   FloatingLyricsService._();
   static final FloatingLyricsService instance = FloatingLyricsService._();
@@ -45,6 +76,7 @@ class FloatingLyricsService {
     _channel.setMethodCallHandler(_handleNativeCallback);
     appState.addListener(_syncToNative);
     music.lyricRevision.addListener(_syncToNative);
+    music.seekRevision.addListener(_syncOnSeek);
     music.metaRevision.addListener(_syncToNative);
     music.isPlayingNotifier.addListener(_syncToNative);
     FullPlayerPage.openCountNotifier.addListener(_syncToNative);
@@ -52,21 +84,94 @@ class FloatingLyricsService {
     _syncToNative();
   }
 
-  /// Pure helper for resolving primary & secondary floating lyric lines (testable).
-  static ({String primary, String secondary}) resolveLines({
-    required List<String> lyricLines,
+  static List<String> _splitLines(String raw) {
+    return raw
+        .split('\n')
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+  }
+
+  /// Pure deterministic dual-line + karaoke timing resolver (directly unit-testable).
+  static FloatingLyricsPayload resolveDisplay({
+    required List<LrcLine> lyrics,
+    required int activeIndex,
+    required int effectivePosMs,
+    required int trackDurationMs,
     required String fallbackTitle,
     required String fallbackArtist,
+    required bool dualLine,
   }) {
-    if (lyricLines.isNotEmpty) {
-      return (
-        primary: lyricLines.first,
-        secondary: lyricLines.length > 1 ? lyricLines[1] : '',
+    if (lyrics.isEmpty || activeIndex < 0 || activeIndex >= lyrics.length) {
+      return FloatingLyricsPayload(
+        topText: fallbackTitle,
+        bottomText: dualLine ? fallbackArtist : '',
+        activeSlot: 0,
+        staggeredAlign: false,
+        progress: 0.0,
+        durationMs: 0,
       );
     }
-    return (
-      primary: fallbackTitle,
-      secondary: fallbackArtist,
+
+    final curParts = _splitLines(lyrics[activeIndex].text);
+    final curPrimary = curParts.isNotEmpty ? curParts.first : fallbackTitle;
+    final curSecondary = curParts.length > 1 ? curParts[1] : '';
+
+    final startMs = lyrics[activeIndex].timeMs.toInt();
+    int rawDurMs;
+    if (activeIndex + 1 < lyrics.length) {
+      rawDurMs = lyrics[activeIndex + 1].timeMs.toInt() - startMs;
+    } else if (trackDurationMs > startMs) {
+      rawDurMs = trackDurationMs - startMs;
+    } else {
+      rawDurMs = 4500;
+    }
+    // Keep sweep cadence natural: avoid ultra-fast flashes or 60s outro crawls
+    final durMs = rawDurMs.clamp(650, 12000);
+    final progress =
+        ((effectivePosMs - startMs) / durMs).clamp(0.0, 1.0);
+
+    // 1. Single-line compact mode
+    if (!dualLine) {
+      return FloatingLyricsPayload(
+        topText: curPrimary,
+        bottomText: '',
+        activeSlot: 0,
+        staggeredAlign: false,
+        progress: progress,
+        durationMs: durMs,
+      );
+    }
+
+    // 2. Dual-line bilingual track (original + translation)
+    if (curSecondary.isNotEmpty) {
+      return FloatingLyricsPayload(
+        topText: curPrimary,
+        bottomText: curSecondary,
+        activeSlot: 2,
+        staggeredAlign: false,
+        progress: progress,
+        durationMs: durMs,
+      );
+    }
+
+    // 3. Dual-line monolingual track: classic staggered alternating 2-line karaoke
+    //    (even lines on top-left, odd lines on bottom-right; inactive line previews next lyric).
+    String nextPrimary = '';
+    if (activeIndex + 1 < lyrics.length) {
+      final nextParts = _splitLines(lyrics[activeIndex + 1].text);
+      if (nextParts.isNotEmpty) {
+        nextPrimary = nextParts.first;
+      }
+    }
+    final activeIsTop = (activeIndex % 2 == 0);
+    return FloatingLyricsPayload(
+      topText: activeIsTop ? curPrimary : nextPrimary,
+      bottomText: activeIsTop ? nextPrimary : curPrimary,
+      activeSlot: activeIsTop ? 0 : 1,
+      staggeredAlign: true,
+      progress: progress,
+      durationMs: durMs,
     );
   }
 
@@ -157,6 +262,14 @@ class FloatingLyricsService {
     );
   }
 
+  Future<void> setDualLine(bool dualLine) async {
+    final appState = _appState;
+    if (appState == null) return;
+    await appState.updateDevice(
+      appState.device.copyWith(floatingLyricsDualLine: dualLine),
+    );
+  }
+
   Future<void> resetPosition() async {
     try {
       await _channel.invokeMethod<bool>('resetPosition');
@@ -207,10 +320,16 @@ class FloatingLyricsService {
         await appState.updateDevice(
           appState.device.copyWith(
             floatingLyricsEnabled: next,
-            floatingLyricsLocked: next ? appState.device.floatingLyricsLocked : false,
+            floatingLyricsLocked:
+                next ? appState.device.floatingLyricsLocked : false,
           ),
         );
     }
+  }
+
+  void _syncOnSeek() {
+    _lastSignature = null;
+    _syncToNative();
   }
 
   void _syncToNative() {
@@ -226,17 +345,35 @@ class FloatingLyricsService {
     final playing = music.isPlaying;
     final locked = d.floatingLyricsLocked;
     final sizeLevel = d.floatingLyricsSize.clamp(0, 2);
+    final dualLine = d.floatingLyricsDualLine;
 
-    final resolved = track != null
-        ? resolveLines(
-            lyricLines: music.currentLyricLines,
+    final effectivePosMs =
+        music.interpolatedPositionMs + music.currentLyricOffsetMs;
+    final payload = track != null
+        ? resolveDisplay(
+            lyrics: music.lyrics,
+            activeIndex: music.activeLyricIndex,
+            effectivePosMs: effectivePosMs,
+            trackDurationMs: music.duration.inMilliseconds,
             fallbackTitle: track.title,
             fallbackArtist: track.artist,
+            dualLine: dualLine,
           )
-        : (primary: '', secondary: '');
+        : const FloatingLyricsPayload(
+            topText: '',
+            bottomText: '',
+            activeSlot: 0,
+            staggeredAlign: false,
+            progress: 0.0,
+            durationMs: 0,
+          );
 
+    // Include quantized progress only when paused or seeking so playing ticks don't re-send
     final sig =
-        '$enabled|$visible|$playing|$locked|$sizeLevel|${resolved.primary}|${resolved.secondary}';
+        '$enabled|$visible|$playing|$locked|$sizeLevel|$dualLine|'
+        '${music.activeLyricIndex}|${track?.id}|${payload.activeSlot}|'
+        '${payload.staggeredAlign}|${payload.topText}|${payload.bottomText}|'
+        '${payload.durationMs}';
     if (sig == _lastSignature) return;
     _lastSignature = sig;
 
@@ -246,8 +383,12 @@ class FloatingLyricsService {
       'playing': playing,
       'locked': locked,
       'sizeLevel': sizeLevel,
-      'primary': resolved.primary,
-      'secondary': resolved.secondary,
+      'primary': payload.topText,
+      'secondary': payload.bottomText,
+      'activeSlot': payload.activeSlot,
+      'staggeredAlign': payload.staggeredAlign,
+      'progress': payload.progress,
+      'durationMs': payload.durationMs,
     }).catchError((_) => false);
   }
 }

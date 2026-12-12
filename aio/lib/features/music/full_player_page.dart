@@ -412,6 +412,19 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
                             },
                           ),
                           for (final entry in const [
+                            (true, '双行'),
+                            (false, '单行'),
+                          ])
+                            ChoiceChip(
+                              label: Text(
+                                entry.$2,
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                              selected: d.floatingLyricsDualLine == entry.$1,
+                              onSelected: (_) => FloatingLyricsService.instance
+                                  .setDualLine(entry.$1),
+                            ),
+                          for (final entry in const [
                             (0, '小'),
                             (1, '中'),
                             (2, '大'),

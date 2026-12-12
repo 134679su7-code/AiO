@@ -790,6 +790,21 @@ class _SettingsTabState extends State<SettingsTab> {
                         ),
                         const Divider(),
                         _ResponsiveSegmentedTile(
+                          icon: Icons.view_stream_outlined,
+                          title: '${FloatingLyricsService.featureLabel}行数',
+                          control: SegmentedButton<bool>(
+                            segments: const [
+                              ButtonSegment(value: false, label: Text('单行')),
+                              ButtonSegment(value: true, label: Text('双行')),
+                            ],
+                            selected: {d.floatingLyricsDualLine},
+                            onSelectionChanged: (s) => FloatingLyricsService
+                                .instance
+                                .setDualLine(s.first),
+                          ),
+                        ),
+                        const Divider(),
+                        _ResponsiveSegmentedTile(
                           icon: Icons.format_size_rounded,
                           title: '${FloatingLyricsService.featureLabel}字号',
                           control: SegmentedButton<int>(

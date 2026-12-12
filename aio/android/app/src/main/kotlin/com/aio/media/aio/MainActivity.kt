@@ -306,7 +306,22 @@ class MainActivity : AudioServiceActivity() {
                     val playing = (args?.get("playing") as? Boolean) == true
                     val locked = (args?.get("locked") as? Boolean) == true
                     val sizeLevel = (args?.get("sizeLevel") as? Number)?.toInt() ?: 1
-                    overlay.update(visible, primary, secondary, playing, locked, sizeLevel)
+                    val activeSlot = (args?.get("activeSlot") as? Number)?.toInt() ?: 0
+                    val staggeredAlign = (args?.get("staggeredAlign") as? Boolean) == true
+                    val progress = (args?.get("progress") as? Number)?.toDouble() ?: 0.0
+                    val durationMs = (args?.get("durationMs") as? Number)?.toInt() ?: 0
+                    overlay.update(
+                        visible,
+                        primary,
+                        secondary,
+                        playing,
+                        locked,
+                        sizeLevel,
+                        activeSlot,
+                        staggeredAlign,
+                        progress,
+                        durationMs
+                    )
                     result.success(true)
                 }
                 else -> result.notImplemented()

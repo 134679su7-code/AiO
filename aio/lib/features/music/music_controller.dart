@@ -70,6 +70,9 @@ class MusicController extends ChangeNotifier {
   /// allowing the lyrics scroll view to stay decoupled from 5-10Hz position ticks.
   final ValueNotifier<int> lyricRevision = ValueNotifier<int>(0);
 
+  /// Fires ONLY on explicit seek actions so native floating lyrics snap karaoke progress immediately.
+  final ValueNotifier<int> seekRevision = ValueNotifier<int>(0);
+
   /// Fires ONLY on play/pause transitions (zero rebuilds on 5-10Hz position ticks).
   /// Used by Android readers to yield physical volume keys while music is playing.
   final ValueNotifier<bool> isPlayingNotifier = ValueNotifier<bool>(false);
@@ -651,6 +654,7 @@ class MusicController extends ChangeNotifier {
       _position = clamped;
       _syncPositionAnchor(clamped);
       _updateActiveLyric(clamped.inMilliseconds);
+      seekRevision.value = seekRevision.value + 1;
       _schedulePersistSession();
       notifyListeners();
       return;
@@ -659,6 +663,7 @@ class MusicController extends ChangeNotifier {
     _position = clamped;
     _syncPositionAnchor(clamped);
     _updateActiveLyric(clamped.inMilliseconds);
+    seekRevision.value = seekRevision.value + 1;
     _schedulePersistSession();
     notifyListeners();
   }
@@ -764,6 +769,7 @@ class MusicController extends ChangeNotifier {
     }
     _player?.dispose();
     lyricRevision.dispose();
+    seekRevision.dispose();
     isPlayingNotifier.dispose();
     metaRevision.dispose();
     spectrumRevision.dispose();

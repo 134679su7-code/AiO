@@ -15,6 +15,8 @@ using std::min;
 namespace {
 
 constexpr const wchar_t kLyricsClassName[] = L"AIO_DESKTOP_LYRICS_WINDOW";
+constexpr UINT_PTR kKaraokeTimerId = 0xA10F;
+constexpr UINT kKaraokeTimerIntervalMs = 33;  // ~30fps silky character sweep
 
 void AddRoundedRectPath(Gdiplus::GraphicsPath& path,
                         const Gdiplus::RectF& r,
@@ -29,23 +31,29 @@ void AddRoundedRectPath(Gdiplus::GraphicsPath& path,
   path.CloseFigure();
 }
 
-void DrawOutlinedCenteredText(Gdiplus::Graphics& g,
-                              const std::wstring& text,
-                              const Gdiplus::FontFamily& family,
-                              INT style,
-                              float font_px,
-                              const Gdiplus::RectF& rect,
-                              const Gdiplus::Color& fill_color,
-                              float outline_px) {
+/// Renders crisp outlined text with optional pixel-exact left-to-right karaoke fill sweep.
+/// When [sweep_progress] > 0, measures the exact glyph bounding box so the very first
+/// character starts lighting up at 0.0 and the final character finishes at 1.0.
+void DrawKaraokeOutlinedText(Gdiplus::Graphics& g,
+                             const std::wstring& text,
+                             const Gdiplus::FontFamily& family,
+                             INT style,
+                             float font_px,
+                             const Gdiplus::RectF& rect,
+                             Gdiplus::StringAlignment align,
+                             const Gdiplus::Color& base_color,
+                             const Gdiplus::Color& highlight_color,
+                             float sweep_progress,
+                             float outline_px) {
   if (text.empty()) return;
 
   Gdiplus::StringFormat fmt;
-  fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
+  fmt.SetAlignment(align);
   fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
   fmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
   fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
 
-  // Soft dark drop shadow offset slightly downward
+  // Soft dark drop shadow
   {
     Gdiplus::GraphicsPath shadow_path;
     Gdiplus::RectF shadow_rect(rect.X, rect.Y + 2.0f, rect.Width, rect.Height);
@@ -56,15 +64,31 @@ void DrawOutlinedCenteredText(Gdiplus::Graphics& g,
     g.DrawPath(&shadow_pen, &shadow_path);
   }
 
-  // Crisp dark outline + luminous fill
+  // Crisp dark outline + base fill
   Gdiplus::GraphicsPath path;
   path.AddString(text.c_str(), -1, &family, style, font_px, rect, &fmt);
-  Gdiplus::Pen outline_pen(Gdiplus::Color(220, 10, 12, 16), outline_px);
+  Gdiplus::Pen outline_pen(Gdiplus::Color(225, 10, 12, 16), outline_px);
   outline_pen.SetLineJoin(Gdiplus::LineJoinRound);
   g.DrawPath(&outline_pen, &path);
 
-  Gdiplus::SolidBrush fill_brush(fill_color);
-  g.FillPath(&fill_brush, &path);
+  Gdiplus::SolidBrush base_brush(base_color);
+  g.FillPath(&base_brush, &path);
+
+  // Left-to-right progressive karaoke color sweep clipped strictly to glyph bounds
+  if (sweep_progress > 0.002f) {
+    Gdiplus::RectF bounds;
+    if (path.GetBounds(&bounds) == Gdiplus::Ok && bounds.Width > 0.5f) {
+      float clamped = std::max(0.0f, std::min(1.0f, sweep_progress));
+      Gdiplus::RectF clip_rect(bounds.X - 2.0f, bounds.Y - 4.0f,
+                               bounds.Width * clamped + 2.0f,
+                               bounds.Height + 8.0f);
+      Gdiplus::GraphicsState state = g.Save();
+      g.SetClip(clip_rect, Gdiplus::CombineModeIntersect);
+      Gdiplus::SolidBrush hi_brush(highlight_color);
+      g.FillPath(&hi_brush, &path);
+      g.Restore(state);
+    }
+  }
 }
 
 void DrawVectorToolbarIcon(Gdiplus::Graphics& g,
@@ -85,7 +109,7 @@ void DrawVectorToolbarIcon(Gdiplus::Graphics& g,
   }
 
   Gdiplus::Color fg = hovered ? Gdiplus::Color(255, 255, 255, 255)
-                              : Gdiplus::Color(220, 236, 238, 244);
+                              : Gdiplus::Color(225, 236, 238, 244);
   Gdiplus::SolidBrush brush(fg);
   Gdiplus::Pen pen(fg, std::max(1.6f, s * 0.24f));
   pen.SetStartCap(Gdiplus::LineCapRound);
@@ -177,10 +201,37 @@ float DesktopLyricsWindow::GetDpiScale() const {
 
 void DesktopLyricsWindow::ComputeLayoutMetrics(int& out_w, int& out_h) const {
   float scale = GetDpiScale();
-  float base_h = (size_level_ <= 0) ? 116.0f
-                 : (size_level_ >= 2 ? 148.0f : 130.0f);
-  out_w = static_cast<int>(std::round(860.0f * scale));
+  float base_h = (size_level_ <= 0) ? 122.0f
+                 : (size_level_ >= 2 ? 156.0f : 138.0f);
+  out_w = static_cast<int>(std::round(880.0f * scale));
   out_h = static_cast<int>(std::round(base_h * scale));
+}
+
+double DesktopLyricsWindow::CurrentKaraokeProgress() const {
+  if (duration_ms_ <= 0) return 0.0;
+  if (!is_playing_) {
+    return std::max(0.0, std::min(1.0, base_progress_));
+  }
+  ULONGLONG elapsed = ::GetTickCount64() - progress_anchor_tick_;
+  double p = base_progress_ +
+             static_cast<double>(elapsed) / static_cast<double>(duration_ms_);
+  return std::max(0.0, std::min(1.0, p));
+}
+
+void DesktopLyricsWindow::SyncKaraokeTimer() {
+  if (!hwnd_ || !::IsWindow(hwnd_)) {
+    timer_active_ = false;
+    return;
+  }
+  bool should_run =
+      visible_ && is_playing_ && duration_ms_ > 0 && CurrentKaraokeProgress() < 0.999;
+  if (should_run && !timer_active_) {
+    ::SetTimer(hwnd_, kKaraokeTimerId, kKaraokeTimerIntervalMs, nullptr);
+    timer_active_ = true;
+  } else if (!should_run && timer_active_) {
+    ::KillTimer(hwnd_, kKaraokeTimerId);
+    timer_active_ = false;
+  }
 }
 
 bool DesktopLyricsWindow::EnsureCreated() {
@@ -195,7 +246,8 @@ bool DesktopLyricsWindow::EnsureCreated() {
     wc.hInstance = ::GetModuleHandleW(nullptr);
     wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = kLyricsClassName;
-    if (::RegisterClassExW(&wc) || ::GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+    if (::RegisterClassExW(&wc) ||
+        ::GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
       registered = true;
     }
   }
@@ -270,7 +322,11 @@ void DesktopLyricsWindow::Update(bool visible,
                                  const std::wstring& secondary_line,
                                  bool is_playing,
                                  bool locked,
-                                 int size_level) {
+                                 int size_level,
+                                 int active_slot,
+                                 bool staggered_align,
+                                 double progress,
+                                 int duration_ms) {
   int clamped_size = std::max(0, std::min(2, size_level));
   bool size_changed = (clamped_size != size_level_);
   bool lock_changed = (locked != locked_);
@@ -281,8 +337,14 @@ void DesktopLyricsWindow::Update(bool visible,
   is_playing_ = is_playing;
   locked_ = locked;
   size_level_ = clamped_size;
+  active_slot_ = std::max(0, std::min(2, active_slot));
+  staggered_align_ = staggered_align;
+  base_progress_ = std::max(0.0, std::min(1.0, progress));
+  duration_ms_ = std::max(0, duration_ms);
+  progress_anchor_tick_ = ::GetTickCount64();
 
   if (!visible_) {
+    SyncKaraokeTimer();
     if (hwnd_ && ::IsWindow(hwnd_)) {
       hovered_ = false;
       hover_btn_ = -1;
@@ -296,7 +358,6 @@ void DesktopLyricsWindow::Update(bool visible,
   if (size_changed) {
     int old_h = win_h_;
     ComputeLayoutMetrics(win_w_, win_h_);
-    // Anchor bottom edge smoothly when changing font size
     win_y_ -= (win_h_ - old_h);
     ::SetWindowPos(hwnd_, HWND_TOPMOST, win_x_, win_y_, win_w_, win_h_,
                    SWP_NOACTIVATE);
@@ -309,10 +370,15 @@ void DesktopLyricsWindow::Update(bool visible,
   ::ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
   ::SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  SyncKaraokeTimer();
 }
 
 void DesktopLyricsWindow::Destroy() {
   if (hwnd_ && ::IsWindow(hwnd_)) {
+    if (timer_active_) {
+      ::KillTimer(hwnd_, kKaraokeTimerId);
+      timer_active_ = false;
+    }
     ::DestroyWindow(hwnd_);
   }
   hwnd_ = nullptr;
@@ -339,7 +405,7 @@ void DesktopLyricsWindow::RenderLayered() {
   BITMAPINFO bmi{};
   bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
   bmi.bmiHeader.biWidth = win_w_;
-  bmi.bmiHeader.biHeight = -win_h_;  // top-down 32bpp DIB
+  bmi.bmiHeader.biHeight = -win_h_;
   bmi.bmiHeader.biPlanes = 1;
   bmi.bmiHeader.biBitCount = 32;
   bmi.bmiHeader.biCompression = BI_RGB;
@@ -364,7 +430,6 @@ void DesktopLyricsWindow::RenderLayered() {
     const float w = static_cast<float>(win_w_);
     const float h = static_cast<float>(win_h_);
 
-    // Subtle frosted backdrop + mini control bar ONLY while hovered & unlocked
     const float toolbar_h = 34.0f * scale;
     if (hovered_ && !locked_) {
       Gdiplus::RectF card(2.0f, 2.0f, w - 4.0f, h - 4.0f);
@@ -393,35 +458,68 @@ void DesktopLyricsWindow::RenderLayered() {
       }
     }
 
-    // Typography sizes scaled cleanly by DPI & user size_level (0/1/2)
-    const float primary_pt =
-        (size_level_ <= 0 ? 22.0f : (size_level_ >= 2 ? 32.0f : 27.0f)) * scale;
-    const float secondary_pt =
-        (size_level_ <= 0 ? 14.0f : (size_level_ >= 2 ? 19.5f : 16.5f)) * scale;
-    const float pad_x = 22.0f * scale;
+    const float active_pt =
+        (size_level_ <= 0 ? 22.0f : (size_level_ >= 2 ? 31.0f : 26.5f)) * scale;
+    const float preview_pt = active_pt * 0.82f;
+    const float trans_pt =
+        (size_level_ <= 0 ? 14.5f : (size_level_ >= 2 ? 20.0f : 17.0f)) * scale;
+    const float pad_x = (staggered_align_ ? 34.0f : 22.0f) * scale;
 
     Gdiplus::FontFamily family(L"Microsoft YaHei UI");
-    const bool has_secondary = !secondary_.empty();
+    const bool has_bottom = !secondary_.empty();
     const float text_top = toolbar_h + 2.0f * scale;
     const float text_avail_h = h - text_top - 8.0f * scale;
+    const float sweep = static_cast<float>(CurrentKaraokeProgress());
 
-    if (has_secondary) {
+    const Gdiplus::Color active_base(255, 250, 252, 255);
+    const Gdiplus::Color active_hi(255, 74, 188, 255);
+    const Gdiplus::Color preview_base(215, 218, 224, 236);
+    const Gdiplus::Color trans_base(235, 216, 234, 250);
+    const Gdiplus::Color trans_hi(255, 112, 208, 255);
+
+    if (staggered_align_ && has_bottom) {
+      // Classic monolingual alternating dual-line desktop lyrics (top-left / bottom-right)
+      float half_h = text_avail_h * 0.5f;
+      bool top_active = (active_slot_ == 0);
+      DrawKaraokeOutlinedText(
+          g, primary_, family,
+          top_active ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular,
+          top_active ? active_pt : preview_pt,
+          Gdiplus::RectF(pad_x, text_top, w - pad_x * 2.0f, half_h),
+          Gdiplus::StringAlignmentNear,
+          top_active ? active_base : preview_base, active_hi,
+          top_active ? sweep : 0.0f, (top_active ? 3.0f : 2.4f) * scale);
+      DrawKaraokeOutlinedText(
+          g, secondary_, family,
+          !top_active ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular,
+          !top_active ? active_pt : preview_pt,
+          Gdiplus::RectF(pad_x, text_top + half_h, w - pad_x * 2.0f, half_h),
+          Gdiplus::StringAlignmentFar,
+          !top_active ? active_base : preview_base, active_hi,
+          !top_active ? sweep : 0.0f, (!top_active ? 3.0f : 2.4f) * scale);
+    } else if (has_bottom) {
+      // Centered bilingual pair (top original + bottom translation) or title + artist
       float prim_h = text_avail_h * 0.58f;
       float sec_h = text_avail_h * 0.42f;
-      DrawOutlinedCenteredText(
-          g, primary_, family, Gdiplus::FontStyleBold, primary_pt,
+      bool bilingual_sweep = (active_slot_ == 2);
+      DrawKaraokeOutlinedText(
+          g, primary_, family, Gdiplus::FontStyleBold, active_pt,
           Gdiplus::RectF(pad_x, text_top, w - pad_x * 2.0f, prim_h),
-          Gdiplus::Color(255, 255, 255, 255), 3.0f * scale);
-      DrawOutlinedCenteredText(
-          g, secondary_, family, Gdiplus::FontStyleRegular, secondary_pt,
+          Gdiplus::StringAlignmentCenter, active_base, active_hi, sweep,
+          3.0f * scale);
+      DrawKaraokeOutlinedText(
+          g, secondary_, family, Gdiplus::FontStyleRegular, trans_pt,
           Gdiplus::RectF(pad_x, text_top + prim_h - 2.0f * scale,
                          w - pad_x * 2.0f, sec_h),
-          Gdiplus::Color(245, 134, 202, 255), 2.4f * scale);
+          Gdiplus::StringAlignmentCenter, trans_base, trans_hi,
+          bilingual_sweep ? sweep : 0.0f, 2.4f * scale);
     } else {
-      DrawOutlinedCenteredText(
-          g, primary_, family, Gdiplus::FontStyleBold, primary_pt,
+      // Single-line centered mode
+      DrawKaraokeOutlinedText(
+          g, primary_, family, Gdiplus::FontStyleBold, active_pt,
           Gdiplus::RectF(pad_x, text_top, w - pad_x * 2.0f, text_avail_h),
-          Gdiplus::Color(255, 255, 255, 255), 3.0f * scale);
+          Gdiplus::StringAlignmentCenter, active_base, active_hi, sweep,
+          3.0f * scale);
     }
   }
 
@@ -499,6 +597,21 @@ LRESULT CALLBACK DesktopLyricsWindow::WndProc(HWND hwnd,
   switch (message) {
     case WM_MOUSEACTIVATE:
       return MA_NOACTIVATE;
+
+    case WM_TIMER: {
+      if (wparam == kKaraokeTimerId) {
+        if (!self->visible_ || !self->is_playing_ || self->duration_ms_ <= 0) {
+          self->SyncKaraokeTimer();
+          return 0;
+        }
+        self->RenderLayered();
+        if (self->CurrentKaraokeProgress() >= 0.999) {
+          self->SyncKaraokeTimer();
+        }
+        return 0;
+      }
+      break;
+    }
 
     case WM_MOUSEMOVE: {
       if (self->locked_) return 0;

@@ -548,16 +548,33 @@ bool FlutterWindow::OnCreate() {
               }
               return {};
             };
+            auto get_double = [&](const char* k, double fb) -> double {
+              auto it = args->find(flutter::EncodableValue(k));
+              if (it == args->end()) return fb;
+              if (const auto* d = std::get_if<double>(&it->second)) return *d;
+              if (const auto* v32 = std::get_if<int32_t>(&it->second)) {
+                return static_cast<double>(*v32);
+              }
+              if (const auto* v64 = std::get_if<int64_t>(&it->second)) {
+                return static_cast<double>(*v64);
+              }
+              return fb;
+            };
             bool visible = get_bool("visible", false);
             bool user_enabled = get_bool("enabled", visible);
             bool playing = get_bool("playing", false);
             bool locked = get_bool("locked", false);
             int size_level = get_int("sizeLevel", 1);
+            int active_slot = get_int("activeSlot", 0);
+            bool staggered_align = get_bool("staggeredAlign", false);
+            double progress = get_double("progress", 0.0);
+            int duration_ms = get_int("durationMs", 0);
             std::wstring primary = get_wstr("primary");
             std::wstring secondary = get_wstr("secondary");
             lyrics_user_enabled_ = user_enabled;
             lyrics_window_->Update(visible, primary, secondary, playing,
-                                   locked, size_level);
+                                   locked, size_level, active_slot,
+                                   staggered_align, progress, duration_ms);
           }
           result->Success(flutter::EncodableValue(true));
         } else {

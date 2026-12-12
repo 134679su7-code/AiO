@@ -4,12 +4,15 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
@@ -20,13 +23,15 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
  * Pure native Android WindowManager overlay for background floating lyrics.
- * - Zero third-party dependencies, ~10KB footprint.
- * - Crisp stroked bilingual text legible over both light & dark apps.
- * - Drag-to-move with saved Y position, tap to reveal mini controls (auto-hides in 3.5s),
+ * - Identical custom-drawn monochrome vector toolbar icons as Windows Desktop Lyrics.
+ * - Pixel-exact left-to-right karaoke character sweep (including wrapped multi-line support!).
+ * - Dual-line bilingual & classic staggered alternating monolingual layout.
+ * - Drag-to-move with saved Y position, tap to reveal controls (3.5s auto-hide),
  *   and true click-through lock mode (FLAG_NOT_TOUCHABLE).
  */
 class FloatingLyricsOverlay(
@@ -36,6 +41,7 @@ class FloatingLyricsOverlay(
     companion object {
         @Volatile
         private var currentOverlay: FloatingLyricsOverlay? = null
+        private const val KARAOKE_FRAME_MS = 33L
     }
 
     init {
@@ -50,9 +56,9 @@ class FloatingLyricsOverlay(
 
     private var rootView: LinearLayout? = null
     private var toolbarView: LinearLayout? = null
-    private var primaryView: OutlinedTextView? = null
-    private var secondaryView: OutlinedTextView? = null
-    private var playPauseBtn: TextView? = null
+    private var topLineView: KaraokeOutlinedTextView? = null
+    private var bottomLineView: KaraokeOutlinedTextView? = null
+    private var playPauseIcon: VectorToolbarIconView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
 
     private var isAdded = false
@@ -60,9 +66,33 @@ class FloatingLyricsOverlay(
     private var isLocked = false
     private var isPlaying = false
     private var sizeLevel = 1
+    private var activeSlot = 0
+    private var staggeredAlign = false
+
+    // Native smooth karaoke sweep state
+    private var baseProgress = 0.0
+    private var durationMs = 0
+    private var anchorUptimeMs = 0L
+    private var sweepRunning = false
 
     private val autoHideRunnable = Runnable {
         setControlsVisible(false)
+    }
+
+    private val karaokeTickRunnable = object : Runnable {
+        override fun run() {
+            if (!isAdded || !isPlaying || durationMs <= 0) {
+                sweepRunning = false
+                return
+            }
+            val p = currentKaraokeProgress()
+            applySweepProgress(p)
+            if (p < 0.999f) {
+                handler.postDelayed(this, KARAOKE_FRAME_MS)
+            } else {
+                sweepRunning = false
+            }
+        }
     }
 
     fun hasPermission(): Boolean {
@@ -75,13 +105,22 @@ class FloatingLyricsOverlay(
         secondary: String,
         playing: Boolean,
         locked: Boolean,
-        sizeLevel: Int
+        sizeLevel: Int,
+        activeSlot: Int,
+        staggeredAlign: Boolean,
+        progress: Double,
+        durationMs: Int
     ) {
         handler.post {
             val clampedSize = sizeLevel.coerceIn(0, 2)
             this.isPlaying = playing
             this.isLocked = locked
             this.sizeLevel = clampedSize
+            this.activeSlot = activeSlot.coerceIn(0, 2)
+            this.staggeredAlign = staggeredAlign
+            this.baseProgress = progress.coerceIn(0.0, 1.0)
+            this.durationMs = max(0, durationMs)
+            this.anchorUptimeMs = SystemClock.uptimeMillis()
 
             if (!visible || !hasPermission()) {
                 hideInternal()
@@ -89,32 +128,86 @@ class FloatingLyricsOverlay(
             }
 
             ensureView()
-            primaryView?.text = primary
-            primaryView?.setTextSize(
-                TypedValue.COMPLEX_UNIT_SP,
-                when (clampedSize) {
-                    0 -> 17f
-                    2 -> 24f
-                    else -> 20.5f
-                }
-            )
-            if (secondary.isNotBlank()) {
-                secondaryView?.text = secondary
-                secondaryView?.setTextSize(
-                    TypedValue.COMPLEX_UNIT_SP,
-                    when (clampedSize) {
-                        0 -> 12f
-                        2 -> 16f
-                        else -> 14f
-                    }
-                )
-                secondaryView?.visibility = View.VISIBLE
-            } else {
-                secondaryView?.visibility = View.GONE
-            }
-            playPauseBtn?.text = if (playing) "⏸" else "▶"
 
+            val activeSp = when (clampedSize) {
+                0 -> 17.5f
+                2 -> 24f
+                else -> 20.5f
+            }
+            val previewSp = activeSp * 0.82f
+            val transSp = when (clampedSize) {
+                0 -> 12.5f
+                2 -> 16.5f
+                else -> 14.5f
+            }
+
+            val activeBaseColor = Color.rgb(250, 252, 255)
+            val activeHiColor = Color.rgb(74, 188, 255)
+            val previewColor = Color.argb(218, 218, 224, 236)
+            val transBaseColor = Color.argb(236, 216, 234, 250)
+            val transHiColor = Color.rgb(112, 208, 255)
+
+            val hasBottom = secondary.isNotBlank()
+            val topView = topLineView
+            val botView = bottomLineView
+
+            if (staggeredAlign && hasBottom) {
+                val topActive = (this.activeSlot == 0)
+                topView?.apply {
+                    text = primary
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, if (topActive) activeSp else previewSp)
+                    typeface = Typeface.create(
+                        if (topActive) "sans-serif-medium" else "sans-serif",
+                        if (topActive) Typeface.BOLD else Typeface.NORMAL
+                    )
+                    baseFillColor = if (topActive) activeBaseColor else previewColor
+                    highlightFillColor = activeHiColor
+                    outlineWidthPx = dp(if (topActive) 3.2f else 2.5f).toFloat()
+                }
+                botView?.apply {
+                    text = secondary
+                    visibility = View.VISIBLE
+                    gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, if (!topActive) activeSp else previewSp)
+                    typeface = Typeface.create(
+                        if (!topActive) "sans-serif-medium" else "sans-serif",
+                        if (!topActive) Typeface.BOLD else Typeface.NORMAL
+                    )
+                    baseFillColor = if (!topActive) activeBaseColor else previewColor
+                    highlightFillColor = activeHiColor
+                    outlineWidthPx = dp(if (!topActive) 3.2f else 2.5f).toFloat()
+                }
+            } else {
+                topView?.apply {
+                    text = primary
+                    gravity = Gravity.CENTER
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, activeSp)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                    baseFillColor = activeBaseColor
+                    highlightFillColor = activeHiColor
+                    outlineWidthPx = dp(3.2f).toFloat()
+                }
+                if (hasBottom) {
+                    botView?.apply {
+                        text = secondary
+                        visibility = View.VISIBLE
+                        gravity = Gravity.CENTER
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, transSp)
+                        typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+                        baseFillColor = transBaseColor
+                        highlightFillColor = transHiColor
+                        outlineWidthPx = dp(2.6f).toFloat()
+                    }
+                } else {
+                    botView?.visibility = View.GONE
+                }
+            }
+
+            playPauseIcon?.setPlaying(playing)
+            applySweepProgress(currentKaraokeProgress())
             applyLockFlags(locked)
+
             if (!isAdded) {
                 try {
                     wm.addView(rootView, layoutParams)
@@ -127,6 +220,8 @@ class FloatingLyricsOverlay(
                     wm.updateViewLayout(rootView, layoutParams)
                 } catch (_: Exception) {}
             }
+
+            syncKaraokeLoop()
         }
     }
 
@@ -147,8 +242,47 @@ class FloatingLyricsOverlay(
         handler.post { hideInternal() }
     }
 
+    private fun currentKaraokeProgress(): Float {
+        if (durationMs <= 0) return 0f
+        if (!isPlaying) return baseProgress.toFloat().coerceIn(0f, 1f)
+        val elapsed = (SystemClock.uptimeMillis() - anchorUptimeMs).coerceAtLeast(0L)
+        return (baseProgress + elapsed.toDouble() / durationMs.toDouble())
+            .toFloat()
+            .coerceIn(0f, 1f)
+    }
+
+    private fun applySweepProgress(p: Float) {
+        val hasBottom = bottomLineView?.visibility == View.VISIBLE
+        if (staggeredAlign && hasBottom) {
+            val topActive = (activeSlot == 0)
+            topLineView?.setSweepProgress(if (topActive) p else 0f)
+            bottomLineView?.setSweepProgress(if (!topActive) p else 0f)
+        } else if (hasBottom && activeSlot == 2) {
+            topLineView?.setSweepProgress(p)
+            bottomLineView?.setSweepProgress(p)
+        } else {
+            topLineView?.setSweepProgress(p)
+            bottomLineView?.setSweepProgress(0f)
+        }
+    }
+
+    private fun syncKaraokeLoop() {
+        val shouldRun =
+            isAdded && isPlaying && durationMs > 0 && currentKaraokeProgress() < 0.999f
+        if (shouldRun && !sweepRunning) {
+            sweepRunning = true
+            handler.removeCallbacks(karaokeTickRunnable)
+            handler.postDelayed(karaokeTickRunnable, KARAOKE_FRAME_MS)
+        } else if (!shouldRun && sweepRunning) {
+            sweepRunning = false
+            handler.removeCallbacks(karaokeTickRunnable)
+        }
+    }
+
     private fun hideInternal() {
         handler.removeCallbacks(autoHideRunnable)
+        handler.removeCallbacks(karaokeTickRunnable)
+        sweepRunning = false
         controlsVisible = false
         if (isAdded && rootView != null) {
             try {
@@ -177,7 +311,7 @@ class FloatingLyricsOverlay(
         val container = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(14f), dp(8f), dp(14f), dp(10f))
+            setPadding(dp(16f), dp(8f), dp(16f), dp(10f))
             setBackgroundColor(Color.TRANSPARENT)
         }
 
@@ -188,15 +322,11 @@ class FloatingLyricsOverlay(
             setPadding(dp(4f), 0, dp(4f), dp(6f))
         }
 
-        fun makeBtn(symbol: String, action: String): TextView {
-            return TextView(ctx).apply {
-                text = symbol
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                gravity = Gravity.CENTER
+        fun makeBtn(kind: Int, action: String): VectorToolbarIconView {
+            return VectorToolbarIconView(ctx, kind).apply {
                 val sz = dp(34f)
                 layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
-                    setMargins(dp(4f), 0, dp(4f), 0)
+                    setMargins(dp(5f), 0, dp(5f), 0)
                 }
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
@@ -209,17 +339,18 @@ class FloatingLyricsOverlay(
             }
         }
 
-        bar.addView(makeBtn("⏮", "prev"))
-        val pp = makeBtn(if (isPlaying) "⏸" else "▶", "toggle")
-        playPauseBtn = pp
+        bar.addView(makeBtn(VectorToolbarIconView.KIND_PREV, "prev"))
+        val pp = makeBtn(VectorToolbarIconView.KIND_TOGGLE, "toggle").apply {
+            setPlaying(isPlaying)
+        }
+        playPauseIcon = pp
         bar.addView(pp)
-        bar.addView(makeBtn("⏭", "next"))
-        bar.addView(makeBtn("🔒", "lock"))
-        bar.addView(makeBtn("✕", "close"))
+        bar.addView(makeBtn(VectorToolbarIconView.KIND_NEXT, "next"))
+        bar.addView(makeBtn(VectorToolbarIconView.KIND_LOCK, "lock"))
+        bar.addView(makeBtn(VectorToolbarIconView.KIND_CLOSE, "close"))
         container.addView(bar)
 
-        val prim = OutlinedTextView(ctx).apply {
-            setTextColor(Color.WHITE)
+        val top = KaraokeOutlinedTextView(ctx).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             gravity = Gravity.CENTER
@@ -229,16 +360,15 @@ class FloatingLyricsOverlay(
             outlineWidthPx = dp(3.2f).toFloat()
         }
         container.addView(
-            prim,
+            top,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         )
 
-        val sec = OutlinedTextView(ctx).apply {
-            setTextColor(Color.rgb(136, 204, 255))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        val bot = KaraokeOutlinedTextView(ctx).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             typeface = Typeface.create("sans-serif", Typeface.NORMAL)
             gravity = Gravity.CENTER
             maxLines = 2
@@ -249,7 +379,7 @@ class FloatingLyricsOverlay(
             setPadding(0, dp(3f), 0, 0)
         }
         container.addView(
-            sec,
+            bot,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -324,8 +454,8 @@ class FloatingLyricsOverlay(
 
         rootView = container
         toolbarView = bar
-        primaryView = prim
-        secondaryView = sec
+        topLineView = top
+        bottomLineView = bot
         layoutParams = lp
     }
 
@@ -364,23 +494,194 @@ class FloatingLyricsOverlay(
         }
     }
 
-    /** TextView with crisp outer stroke pass for high contrast on any app background. */
-    private class OutlinedTextView(context: Context) : TextView(context) {
-        var outlineColor: Int = Color.BLACK
-        var outlineWidthPx: Float = 6f
+    /**
+     * Custom-drawn monochrome vector icons identical to Windows desktop_lyrics_window.cpp
+     * so Windows, Android Phone, and Android Tablet share 100% consistent UI geometry.
+     */
+    private class VectorToolbarIconView(
+        context: Context,
+        private val kind: Int
+    ) : View(context) {
+        companion object {
+            const val KIND_PREV = 0
+            const val KIND_TOGGLE = 1
+            const val KIND_NEXT = 2
+            const val KIND_LOCK = 3
+            const val KIND_CLOSE = 4
+        }
+
+        private var playing = false
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(236, 244, 246, 252)
+        }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.argb(236, 244, 246, 252)
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val triPath = Path()
+        private val rectF = RectF()
+
+        fun setPlaying(isPlaying: Boolean) {
+            if (playing != isPlaying) {
+                playing = isPlaying
+                invalidate()
+            }
+        }
 
         override fun onDraw(canvas: Canvas) {
-            val savedColor = currentTextColor
+            super.onDraw(canvas)
+            val cx = width * 0.5f
+            val cy = height * 0.5f
+            val s = minOf(width, height) * 0.25f
+            strokePaint.strokeWidth = max(2.2f, s * 0.24f)
+
+            when (kind) {
+                KIND_PREV -> {
+                    canvas.drawRect(
+                        cx - s * 0.85f,
+                        cy - s * 0.72f,
+                        cx - s * 0.59f,
+                        cy + s * 0.72f,
+                        fillPaint
+                    )
+                    triPath.reset()
+                    triPath.moveTo(cx - s * 0.48f, cy)
+                    triPath.lineTo(cx + s * 0.78f, cy - s * 0.75f)
+                    triPath.lineTo(cx + s * 0.78f, cy + s * 0.75f)
+                    triPath.close()
+                    canvas.drawPath(triPath, fillPaint)
+                }
+                KIND_TOGGLE -> {
+                    if (playing) {
+                        canvas.drawRect(
+                            cx - s * 0.62f,
+                            cy - s * 0.75f,
+                            cx - s * 0.22f,
+                            cy + s * 0.75f,
+                            fillPaint
+                        )
+                        canvas.drawRect(
+                            cx + s * 0.22f,
+                            cy - s * 0.75f,
+                            cx + s * 0.62f,
+                            cy + s * 0.75f,
+                            fillPaint
+                        )
+                    } else {
+                        triPath.reset()
+                        triPath.moveTo(cx - s * 0.55f, cy - s * 0.82f)
+                        triPath.lineTo(cx + s * 0.85f, cy)
+                        triPath.lineTo(cx - s * 0.55f, cy + s * 0.82f)
+                        triPath.close()
+                        canvas.drawPath(triPath, fillPaint)
+                    }
+                }
+                KIND_NEXT -> {
+                    triPath.reset()
+                    triPath.moveTo(cx + s * 0.48f, cy)
+                    triPath.lineTo(cx - s * 0.78f, cy - s * 0.75f)
+                    triPath.lineTo(cx - s * 0.78f, cy + s * 0.75f)
+                    triPath.close()
+                    canvas.drawPath(triPath, fillPaint)
+                    canvas.drawRect(
+                        cx + s * 0.58f,
+                        cy - s * 0.72f,
+                        cx + s * 0.84f,
+                        cy + s * 0.72f,
+                        fillPaint
+                    )
+                }
+                KIND_LOCK -> {
+                    rectF.set(cx - s * 0.68f, cy - s * 0.12f, cx + s * 0.68f, cy + s * 0.84f)
+                    canvas.drawRoundRect(rectF, s * 0.22f, s * 0.22f, strokePaint)
+                    rectF.set(cx - s * 0.44f, cy - s * 0.86f, cx + s * 0.44f, cy + s * 0.10f)
+                    canvas.drawArc(rectF, 180f, 180f, false, strokePaint)
+                }
+                KIND_CLOSE -> {
+                    val d = s * 0.62f
+                    canvas.drawLine(cx - d, cy - d, cx + d, cy + d, strokePaint)
+                    canvas.drawLine(cx + d, cy - d, cx - d, cy + d, strokePaint)
+                }
+            }
+        }
+    }
+
+    /**
+     * Outlined TextView with pixel-exact left-to-right karaoke fill sweep across
+     * single or wrapped multi-line lyrics (progress bar formed by the glyphs themselves).
+     */
+    private class KaraokeOutlinedTextView(context: Context) : TextView(context) {
+        var outlineColor: Int = Color.BLACK
+        var outlineWidthPx: Float = 6f
+        var baseFillColor: Int = Color.WHITE
+        var highlightFillColor: Int = Color.rgb(74, 188, 255)
+        private var sweepProgress: Float = 0f
+
+        fun setSweepProgress(p: Float) {
+            val clamped = p.coerceIn(0f, 1f)
+            if (abs(clamped - sweepProgress) > 0.002f) {
+                sweepProgress = clamped
+                invalidate()
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
             val p = paint
+
+            // 1. Crisp outer dark stroke for high contrast on any app
             p.style = Paint.Style.STROKE
             p.strokeJoin = Paint.Join.ROUND
             p.strokeWidth = outlineWidthPx
             setTextColor(outlineColor)
             super.onDraw(canvas)
 
+            // 2. Full base fill
             p.style = Paint.Style.FILL
-            setTextColor(savedColor)
+            setTextColor(baseFillColor)
             super.onDraw(canvas)
+
+            // 3. Left-to-right clipped karaoke highlight across exact glyph line bounds
+            if (sweepProgress > 0.002f) {
+                val lay = layout
+                if (lay != null && lay.lineCount > 0) {
+                    var totalW = 0f
+                    for (i in 0 until lay.lineCount) {
+                        totalW += (lay.getLineRight(i) - lay.getLineLeft(i)).coerceAtLeast(0f)
+                    }
+                    if (totalW > 1f) {
+                        var remainingW = totalW * sweepProgress
+                        val padL = totalPaddingLeft.toFloat()
+                        val padT = totalPaddingTop.toFloat()
+
+                        setTextColor(highlightFillColor)
+                        for (i in 0 until lay.lineCount) {
+                            if (remainingW <= 0.5f) break
+                            val lLeft = lay.getLineLeft(i)
+                            val lRight = lay.getLineRight(i)
+                            val lW = (lRight - lLeft).coerceAtLeast(0f)
+                            val clipW = minOf(lW, remainingW)
+                            remainingW -= lW
+
+                            val lTop = lay.getLineTop(i).toFloat()
+                            val lBot = lay.getLineBottom(i).toFloat()
+
+                            canvas.save()
+                            canvas.clipRect(
+                                padL + lLeft - 2f,
+                                padT + lTop - 4f,
+                                padL + lLeft + clipW + 2f,
+                                padT + lBot + 4f
+                            )
+                            super.onDraw(canvas)
+                            canvas.restore()
+                        }
+                        setTextColor(baseFillColor)
+                    }
+                }
+            }
         }
     }
 }
