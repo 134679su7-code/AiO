@@ -11,6 +11,7 @@ import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/features/music/music_controller.dart';
+import 'package:aio/features/music/reader_music_strip.dart';
 import 'package:aio/src/rust/api/models.dart';
 
 /// Soft warm-graphite color-inversion matrix for comfortable night PDF reading:
@@ -688,6 +689,16 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                       ),
                     ),
                   ),
+                  ReaderMusicTopButton(
+                    appState: widget.appState,
+                    music: widget.music,
+                    iconColor: ink,
+                    onAfterSheetClosed: () {
+                      if (Platform.isAndroid) {
+                        WindowChrome.setImmersive(true);
+                      }
+                    },
+                  ),
                   IconButton(
                     tooltip: nightInvert ? '切换原色显示' : '切换夜间护眼反色',
                     onPressed: _toggleNightInvert,
@@ -916,6 +927,10 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
               autofocus: true,
               onKeyEvent: (ev) {
                 if (ev is! KeyDownEvent) return;
+                if (HardwareKeyboard.instance.isControlPressed ||
+                    HardwareKeyboard.instance.isAltPressed) {
+                  return;
+                }
                 if (ev.logicalKey == LogicalKeyboardKey.arrowRight ||
                     ev.logicalKey == LogicalKeyboardKey.arrowDown ||
                     ev.logicalKey == LogicalKeyboardKey.pageDown ||
@@ -1015,6 +1030,23 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                       ],
                     ),
                     _buildTopHudBar(surface, ink, nightInvert),
+                    ReaderMusicStrip(
+                      appState: widget.appState,
+                      music: widget.music,
+                      visible: _showHud,
+                      topOffset: mq.padding.top + 60,
+                      surfaceColor: surface,
+                      textColor: ink,
+                      mutedColor: muted,
+                      borderColor: muted.withValues(alpha: 0.18),
+                      accentColor: accent,
+                      isDark: isDark,
+                      onAfterCloseFullPlayer: () {
+                        if (!mounted) return;
+                        WindowChrome.sync(isDark: isDark, bg: bg, text: ink);
+                        _focusNode.requestFocus();
+                      },
+                    ),
                     _buildBottomHudCard(
                       g,
                       surface,

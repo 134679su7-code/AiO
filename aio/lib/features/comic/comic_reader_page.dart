@@ -13,8 +13,8 @@ import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/features/comic/comic_detail_page.dart';
 import 'package:aio/features/comic/comic_image_header.dart';
-import 'package:aio/features/music/mini_player_bar.dart';
 import 'package:aio/features/music/music_controller.dart';
+import 'package:aio/features/music/reader_music_strip.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
 
@@ -179,6 +179,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
         widget.appState.comicProgress[_series.id]?.updatedAtMs ?? 0;
 
     widget.appState.addListener(_onAppStateChanged);
+    widget.music.isPlayingNotifier.addListener(_applyAndroidVolumeIntercept);
     _applyAndroidVolumeIntercept();
     _applyReaderBrightness();
     WindowChrome.setImmersive(true);
@@ -204,6 +205,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     _batteryTimer?.cancel();
     _saveDebounce?.cancel();
     widget.appState.removeListener(_onAppStateChanged);
+    widget.music.isPlayingNotifier.removeListener(_applyAndroidVolumeIntercept);
 
     if (Platform.isAndroid) {
       _volChannel.setMethodCallHandler(null);
@@ -253,8 +255,10 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   }
 
   void _applyAndroidVolumeIntercept() {
-    if (!Platform.isAndroid) return;
-    final enable = widget.appState.device.novelVolumeKeyTurn;
+    if (!Platform.isAndroid || !mounted) return;
+    final d = widget.appState.device;
+    final yieldToMusic = d.musicYieldsVolumeKeys && widget.music.isPlaying;
+    final enable = d.novelVolumeKeyTurn && !yieldToMusic;
     _volChannel.invokeMethod('setIntercept', enable).catchError((_) {});
     _volChannel.setMethodCallHandler((call) async {
       if (call.method == 'volumeKey' && mounted) {
@@ -1264,6 +1268,10 @@ class _ComicReaderPageState extends State<ComicReaderPage>
 
   void _handleKey(KeyEvent event) {
     if (event is! KeyDownEvent) return;
+    if (HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isAltPressed) {
+      return;
+    }
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.escape) {
       if (_showSettings) {
@@ -2061,6 +2069,16 @@ class _ComicReaderPageState extends State<ComicReaderPage>
                   ),
                 ),
                 const SizedBox(width: 8),
+                ReaderMusicTopButton(
+                  appState: widget.appState,
+                  music: widget.music,
+                  iconColor: Colors.white,
+                  onAfterSheetClosed: () {
+                    if (Platform.isAndroid) {
+                      WindowChrome.setImmersive(true);
+                    }
+                  },
+                ),
                 if (mode != 'webtoon')
                   InkWell(
                     borderRadius: BorderRadius.circular(12),
@@ -2460,16 +2478,6 @@ class _ComicReaderPageState extends State<ComicReaderPage>
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        // Subtle music bar inside HUD when playing
-                        if (widget.music.currentTrack != null)
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 8),
-                            child: MiniPlayerBar(
-                              music: widget.music,
-                              appState: widget.appState,
-                            ),
-                          ),
-
                         // Chapter navigation + in-chapter page slider
                         Row(
                           children: [
@@ -2615,7 +2623,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
           }
         },
         child: ListenableBuilder(
-          listenable: Listenable.merge([widget.appState, widget.music]),
+          listenable: widget.appState,
           builder: (context, _) {
             WindowChrome.sync(
               isDark: true,
@@ -2819,6 +2827,36 @@ class _ComicReaderPageState extends State<ComicReaderPage>
 
                       // Top & bottom unified floating HUD
                       _buildTopHudBar(safePad),
+                      ReaderMusicStrip(
+                        appState: widget.appState,
+                        music: widget.music,
+                        visible: _showHud,
+                        topOffset: safePad.top + 72,
+                        surfaceColor: _kComicHudBg,
+                        textColor: Colors.white,
+                        mutedColor: Colors.white60,
+                        borderColor: _kComicHudBorder,
+                        accentColor: Theme.of(context).colorScheme.primary,
+                        isDark: true,
+                        onBeforeOpenFullPlayer: () {
+                          if (Platform.isAndroid) {
+                            _volChannel
+                                .invokeMethod('setIntercept', false)
+                                .catchError((_) {});
+                          }
+                        },
+                        onAfterCloseFullPlayer: () {
+                          if (!mounted) return;
+                          WindowChrome.sync(
+                            isDark: true,
+                            bg: _kComicCanvasBg,
+                            text: Colors.white,
+                            border: const Color(0xFF1E2028),
+                          );
+                          _applyAndroidVolumeIntercept();
+                          _focus.requestFocus();
+                        },
+                      ),
                       _buildBottomHudCard(safePad, size.width),
                     ],
                   ),

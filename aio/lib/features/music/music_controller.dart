@@ -61,6 +61,18 @@ class MusicController extends ChangeNotifier {
 
   List<LrcLine> _lyrics = [];
   int _activeLyricIndex = -1;
+  /// Increments ONLY when track lyrics, active lyric line, or lyric offset changes,
+  /// allowing the lyrics scroll view to stay decoupled from 5-10Hz position ticks.
+  final ValueNotifier<int> lyricRevision = ValueNotifier<int>(0);
+
+  /// Fires ONLY on play/pause transitions (zero rebuilds on 5-10Hz position ticks).
+  /// Used by Android readers to yield physical volume keys while music is playing.
+  final ValueNotifier<bool> isPlayingNotifier = ValueNotifier<bool>(false);
+
+  /// Increments ONLY on track switch, play/pause, playMode, lyric line, or sleep timer
+  /// changes — completely decoupled from 5-10Hz position ticks so reader HUD strips
+  /// and FullPlayerPage headers stay ultra-lightweight.
+  final ValueNotifier<int> metaRevision = ValueNotifier<int>(0);
 
   Timer? _sleepTimer;
   Timer? _sleepTickTimer;
@@ -158,7 +170,14 @@ class MusicController extends ChangeNotifier {
 
     _subs.add(
       player.playingStream.listen((playing) {
+        final changed = _isPlaying != playing;
         _isPlaying = playing;
+        if (isPlayingNotifier.value != playing) {
+          isPlayingNotifier.value = playing;
+        }
+        if (changed) {
+          _bumpMetaRevision();
+        }
         if (!playing) {
           _schedulePersistSession(immediate: true);
         }
@@ -245,6 +264,7 @@ class MusicController extends ChangeNotifier {
     _position = Duration(milliseconds: safePosMs);
     _duration = Duration(milliseconds: maxMs);
     _pendingLazyLoad = true;
+    _bumpLyricRevision();
     _loadLyricsAsync(track);
     notifyListeners();
   }
@@ -274,6 +294,7 @@ class MusicController extends ChangeNotifier {
       final newIdx = _queue.indexWhere((t) => t.id == activeId);
       _currentIndex = newIdx >= 0 ? newIdx : _currentIndex.clamp(0, _queue.length - 1);
     }
+    _bumpMetaRevision();
     notifyListeners();
   }
 
@@ -354,6 +375,7 @@ class MusicController extends ChangeNotifier {
         final t = _queue[_currentIndex];
         _position = Duration.zero;
         _duration = Duration(milliseconds: t.durationMs.toInt());
+        _bumpLyricRevision();
         _loadLyricsAsync(t);
         _schedulePersistSession(immediate: true);
         notifyListeners();
@@ -389,8 +411,18 @@ class MusicController extends ChangeNotifier {
     return lyricOffsetProvider?.call(t.id) ?? 0;
   }
 
+  void _bumpMetaRevision() {
+    metaRevision.value = metaRevision.value + 1;
+  }
+
+  void _bumpLyricRevision() {
+    lyricRevision.value = lyricRevision.value + 1;
+    _bumpMetaRevision();
+  }
+
   void refreshLyricOffset() {
     _updateActiveLyric(_position.inMilliseconds);
+    _bumpLyricRevision();
     notifyListeners();
   }
 
@@ -402,6 +434,7 @@ class MusicController extends ChangeNotifier {
     _pendingLazyLoad = false;
     _lyrics = [];
     _activeLyricIndex = -1;
+    _bumpLyricRevision();
     _position = startAt ?? Duration.zero;
     _duration = Duration(milliseconds: track.durationMs.toInt());
     notifyListeners();
@@ -444,14 +477,17 @@ class MusicController extends ChangeNotifier {
       if (currentTrack?.id == track.id) {
         _lyrics = loaded;
         _updateActiveLyric(_position.inMilliseconds);
+        _bumpLyricRevision();
         notifyListeners();
       }
     } catch (_) {}
   }
 
   void _updateActiveLyric(int posMs) {
+    final prev = _activeLyricIndex;
     if (_lyrics.isEmpty) {
       _activeLyricIndex = -1;
+      if (prev != _activeLyricIndex) _bumpLyricRevision();
       return;
     }
     final effectiveMs = posMs + currentLyricOffsetMs;
@@ -464,6 +500,9 @@ class MusicController extends ChangeNotifier {
       }
     }
     _activeLyricIndex = idx;
+    if (prev != _activeLyricIndex) {
+      _bumpLyricRevision();
+    }
   }
 
   Future<void> _onTrackCompleted() async {
@@ -563,6 +602,7 @@ class MusicController extends ChangeNotifier {
         _playMode = AioPlayMode.sequence;
     }
     _schedulePersistSession(immediate: true);
+    _bumpMetaRevision();
     notifyListeners();
   }
 
@@ -580,6 +620,7 @@ class MusicController extends ChangeNotifier {
         _sleepEndsAt = null;
         _sleepTickTimer?.cancel();
         _sleepTickTimer = null;
+        _bumpMetaRevision();
         notifyListeners();
       });
       _sleepTickTimer = Timer.periodic(const Duration(seconds: 15), (_) {
@@ -587,9 +628,11 @@ class MusicController extends ChangeNotifier {
           _sleepTickTimer?.cancel();
           return;
         }
+        _bumpMetaRevision();
         notifyListeners();
       });
     }
+    _bumpMetaRevision();
     notifyListeners();
   }
 
@@ -600,15 +643,21 @@ class MusicController extends ChangeNotifier {
     _sleepTickTimer = null;
     _sleepEndsAt = null;
     _stopAfterCurrentTrack = enable;
+    _bumpMetaRevision();
     notifyListeners();
   }
 
   Future<void> stopAndClear() async {
     await _player?.stop();
+    _isPlaying = false;
+    if (isPlayingNotifier.value) {
+      isPlayingNotifier.value = false;
+    }
     _queue = [];
     _currentIndex = -1;
     _lyrics = [];
     _activeLyricIndex = -1;
+    _bumpLyricRevision();
     _position = Duration.zero;
     _duration = Duration.zero;
     _pendingLazyLoad = false;
@@ -626,6 +675,9 @@ class MusicController extends ChangeNotifier {
       s.cancel();
     }
     _player?.dispose();
+    lyricRevision.dispose();
+    isPlayingNotifier.dispose();
+    metaRevision.dispose();
     super.dispose();
   }
 }

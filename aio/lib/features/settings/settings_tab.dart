@@ -814,6 +814,17 @@ class _SettingsTabState extends State<SettingsTab> {
                             d.copyWith(novelVolumeKeyTurn: v),
                           ),
                         ),
+                        if (d.novelVolumeKeyTurn) ...[
+                          const Divider(),
+                          SwitchListTile(
+                            secondary: const Icon(Icons.headphones_outlined),
+                            title: const Text('听歌时音量键优先调音量'),
+                            value: d.musicYieldsVolumeKeys,
+                            onChanged: (v) => state.updateDevice(
+                              d.copyWith(musicYieldsVolumeKeys: v),
+                            ),
+                          ),
+                        ],
                       ],
                     ],
                   ),

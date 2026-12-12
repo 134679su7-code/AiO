@@ -97,31 +97,45 @@ class _AsyncCoverState extends State<AsyncCover> {
                     colors: [bgTop, bgBot],
                   ),
                 ),
-                padding: const EdgeInsets.all(10),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(
-                      widget.fallbackIcon,
-                      size: 26,
-                      color: scheme.onSurface.withValues(alpha: 0.45),
-                    ),
-                    if (widget.fallbackLabel.isNotEmpty) ...[
-                      const SizedBox(height: 6),
-                      Text(
-                        widget.fallbackLabel,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w500,
-                          color: scheme.onSurface.withValues(alpha: 0.65),
-                          height: 1.25,
-                        ),
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final shortest = constraints.biggest.shortestSide;
+                    final isTiny = shortest < 52;
+                    final pad = isTiny ? 4.0 : 10.0;
+                    final iconSize = isTiny
+                        ? (shortest * 0.56).clamp(14.0, 22.0)
+                        : 26.0;
+                    final showLabel =
+                        widget.fallbackLabel.isNotEmpty && shortest >= 64;
+                    return Padding(
+                      padding: EdgeInsets.all(pad),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(
+                            widget.fallbackIcon,
+                            size: iconSize,
+                            color: scheme.onSurface.withValues(alpha: 0.45),
+                          ),
+                          if (showLabel) ...[
+                            const SizedBox(height: 6),
+                            Text(
+                              widget.fallbackLabel,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w500,
+                                color: scheme.onSurface.withValues(alpha: 0.65),
+                                height: 1.25,
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
-                    ],
-                  ],
+                    );
+                  },
                 ),
               ),
       ),

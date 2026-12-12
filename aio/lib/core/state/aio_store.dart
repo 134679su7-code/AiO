@@ -225,6 +225,7 @@ class DeviceSettings {
   // Android-only local settings (never synced)
   final bool wifiOnlyLargeSync;
   final bool novelVolumeKeyTurn;
+  final bool musicYieldsVolumeKeys;
   // Local UX preferences (never synced):
   // startupTab: 'last' | 'novel' | 'comic' | 'music'
   final String startupTab;
@@ -262,6 +263,7 @@ class DeviceSettings {
     this.syncMusic = true,
     this.wifiOnlyLargeSync = true,
     this.novelVolumeKeyTurn = true,
+    this.musicYieldsVolumeKeys = true,
     this.startupTab = 'last',
     this.lastTabIndex = 0,
     this.keepScreenAwakeInReader = true,
@@ -331,6 +333,7 @@ class DeviceSettings {
     bool? syncMusic,
     bool? wifiOnlyLargeSync,
     bool? novelVolumeKeyTurn,
+    bool? musicYieldsVolumeKeys,
     String? startupTab,
     int? lastTabIndex,
     bool? keepScreenAwakeInReader,
@@ -361,6 +364,8 @@ class DeviceSettings {
       syncMusic: syncMusic ?? this.syncMusic,
       wifiOnlyLargeSync: wifiOnlyLargeSync ?? this.wifiOnlyLargeSync,
       novelVolumeKeyTurn: novelVolumeKeyTurn ?? this.novelVolumeKeyTurn,
+      musicYieldsVolumeKeys:
+          musicYieldsVolumeKeys ?? this.musicYieldsVolumeKeys,
       startupTab: startupTab ?? this.startupTab,
       lastTabIndex: lastTabIndex ?? this.lastTabIndex,
       keepScreenAwakeInReader:
@@ -396,6 +401,7 @@ class DeviceSettings {
         'syncMusic': syncMusic,
         'wifiOnlyLargeSync': wifiOnlyLargeSync,
         'novelVolumeKeyTurn': novelVolumeKeyTurn,
+        'musicYieldsVolumeKeys': musicYieldsVolumeKeys,
         'startupTab': startupTab,
         'lastTabIndex': lastTabIndex,
         'keepScreenAwakeInReader': keepScreenAwakeInReader,
@@ -454,6 +460,7 @@ class DeviceSettings {
       syncMusic: (json['syncMusic'] as bool?) ?? true,
       wifiOnlyLargeSync: (json['wifiOnlyLargeSync'] as bool?) ?? true,
       novelVolumeKeyTurn: (json['novelVolumeKeyTurn'] as bool?) ?? true,
+      musicYieldsVolumeKeys: (json['musicYieldsVolumeKeys'] as bool?) ?? true,
       startupTab: (json['startupTab'] as String?) ?? 'last',
       lastTabIndex: ((json['lastTabIndex'] as num?)?.toInt() ?? 0).clamp(0, 2),
       keepScreenAwakeInReader:

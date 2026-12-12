@@ -12,6 +12,7 @@ import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/features/music/music_controller.dart';
+import 'package:aio/features/music/reader_music_strip.dart';
 import 'package:aio/features/novel/novel_detail_page.dart';
 import 'package:aio/features/novel/novel_session_cache.dart';
 import 'package:aio/features/novel/novel_toc_sheet.dart';
@@ -224,6 +225,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
 
     _scrollCtrl.addListener(_onScroll);
     widget.appState.addListener(_onAppStateChanged);
+    widget.music.isPlayingNotifier.addListener(_applyAndroidVolumeIntercept);
     _lastSeenRemoteUpdatedMs =
         widget.appState.novelProgress[widget.novel.id]?.updatedAtMs ?? 0;
 
@@ -308,6 +310,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     _autoScrollTicker.dispose();
     _coverAnimCtrl.dispose();
     widget.appState.removeListener(_onAppStateChanged);
+    widget.music.isPlayingNotifier.removeListener(_applyAndroidVolumeIntercept);
     final hasAnyProgress =
         widget.appState.novelProgress.containsKey(widget.novel.id);
     if (!_inSearchPreview && (_localDirty || !hasAnyProgress)) {
@@ -379,8 +382,10 @@ class _NovelReaderPageState extends State<NovelReaderPage>
   }
 
   void _applyAndroidVolumeIntercept() {
-    if (!Platform.isAndroid) return;
-    final enable = widget.appState.device.novelVolumeKeyTurn;
+    if (!Platform.isAndroid || !mounted) return;
+    final d = widget.appState.device;
+    final yieldToMusic = d.musicYieldsVolumeKeys && widget.music.isPlaying;
+    final enable = d.novelVolumeKeyTurn && !yieldToMusic;
     _volChannel.invokeMethod('setIntercept', enable).catchError((_) {});
     _volChannel.setMethodCallHandler((call) async {
       if (call.method == 'volumeKey' && mounted) {
@@ -2859,6 +2864,16 @@ class _NovelReaderPageState extends State<NovelReaderPage>
                     ),
                   ),
                   const Spacer(),
+                  ReaderMusicTopButton(
+                    appState: widget.appState,
+                    music: widget.music,
+                    iconColor: pal.text,
+                    onAfterSheetClosed: () {
+                      if (Platform.isAndroid) {
+                        WindowChrome.setImmersive(true);
+                      }
+                    },
+                  ),
                   IconButton(
                     tooltip: pal.isDark ? '切换日间背景' : '切换夜间背景',
                     onPressed: _toggleDayNight,
@@ -3955,6 +3970,10 @@ class _NovelReaderPageState extends State<NovelReaderPage>
             autofocus: true,
             onKeyEvent: (ev) {
               if (ev is! KeyDownEvent) return;
+              if (HardwareKeyboard.instance.isControlPressed ||
+                  HardwareKeyboard.instance.isAltPressed) {
+                return;
+              }
               if (ev.logicalKey == LogicalKeyboardKey.arrowRight ||
                   ev.logicalKey == LogicalKeyboardKey.arrowDown ||
                   ev.logicalKey == LogicalKeyboardKey.pageDown ||
@@ -4102,8 +4121,43 @@ class _NovelReaderPageState extends State<NovelReaderPage>
                       ),
                     ),
 
-                  // 5. Top slide-down bar (`< 返回` + `日/夜`)
+                  // 5. Top slide-down bar (`< 返回` + `背景音乐` + `日/夜`)
                   _buildTopSlideBar(pal),
+
+                  // 5b. Minimalist palette-adaptive music control capsule
+                  ReaderMusicStrip(
+                    appState: widget.appState,
+                    music: widget.music,
+                    visible: _showHud,
+                    topOffset: mq.padding.top + 60,
+                    surfaceColor: pal.surface,
+                    textColor: pal.text,
+                    mutedColor: pal.muted,
+                    borderColor: pal.muted.withValues(alpha: 0.16),
+                    accentColor: Theme.of(context).colorScheme.primary,
+                    isDark: pal.isDark,
+                    onBeforeOpenFullPlayer: () {
+                      if (Platform.isAndroid) {
+                        _volChannel
+                            .invokeMethod('setIntercept', false)
+                            .catchError((_) {});
+                      }
+                    },
+                    onAfterCloseFullPlayer: () {
+                      if (!mounted) return;
+                      final latestPal = NovelReaderPalette.byId(
+                        widget.appState.global.novelThemeId,
+                      );
+                      WindowChrome.sync(
+                        isDark: latestPal.isDark,
+                        bg: latestPal.bg,
+                        text: latestPal.text,
+                        border: latestPal.surface,
+                      );
+                      _applyAndroidVolumeIntercept();
+                      _focusNode.requestFocus();
+                    },
+                  ),
 
                   // 6. Bottom floating rounded card (`详情` / `目录` / `设置` + In-chapter slider)
                   _buildFloatingCardOverlay(pal, g),

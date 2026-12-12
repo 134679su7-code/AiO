@@ -12,6 +12,7 @@ import 'package:aio/features/comic/comic_image_header.dart';
 import 'package:aio/features/music/cover_ambient_color.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/music/music_playlist_dialogs.dart';
+import 'package:aio/features/music/reader_music_strip.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/sync/sync_ring_button.dart';
 import 'package:aio/src/rust/api/models.dart';
@@ -672,6 +673,79 @@ void main() {
     expect(ctrl.currentIndex, 0);
     ctrl.setStopAfterCurrentTrack(true);
     expect(ctrl.sleepRemainingLabel, '本曲后停');
+    ctrl.dispose();
+  });
+
+  testWidgets('v29 Reading × Music linkage: DeviceSettings yield flag, metaRevision & ReaderMusicStrip',
+      (tester) async {
+    // 1. Android volume-key yield flag defaults to true and serializes cleanly
+    final defDev = DeviceSettings.fromJson(const {});
+    expect(defDev.musicYieldsVolumeKeys, true);
+    final toggled = defDev.copyWith(musicYieldsVolumeKeys: false);
+    expect(DeviceSettings.fromJson(toggled.toJson()).musicYieldsVolumeKeys, false);
+
+    // 2. MusicController metaRevision & lyricRevision bump on restore/mode/sleep without position churn
+    final appState = AioAppState();
+    final ctrl = MusicController();
+    final initialMeta = ctrl.metaRevision.value;
+    final sampleTrack = MusicTrack(
+      id: 'trk_bgm_1',
+      relPath: 'Music/NightRain.flac',
+      absPath: '/tmp/NightRain.flac',
+      folder: '',
+      title: 'Night Rain',
+      artist: 'Lo-Fi Studio',
+      album: '默认专辑',
+      durationMs: BigInt.from(210000),
+      sizeBytes: BigInt.from(32 * 1024 * 1024),
+      modifiedMs: 1000,
+      hasEmbeddedCover: false,
+      format: 'flac',
+      sampleRate: 48000,
+      bitDepth: 24,
+    );
+    ctrl.restoreSession(
+      libraryTracks: [sampleTrack],
+      playModeKey: 'sequence',
+      volume: 0.8,
+      lastTrackId: 'trk_bgm_1',
+      queueIds: ['trk_bgm_1'],
+      positionMs: 0,
+    );
+    expect(ctrl.metaRevision.value, greaterThan(initialMeta));
+    expect(ctrl.isPlayingNotifier.value, false);
+
+    // 3. ReaderMusicStrip renders track title + compact controls cleanly inside a reader Stack
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(),
+        home: Scaffold(
+          body: Stack(
+            children: [
+              ReaderMusicStrip(
+                appState: appState,
+                music: ctrl,
+                visible: true,
+                topOffset: 60,
+                surfaceColor: const Color(0xFF1A1D24),
+                textColor: Colors.white,
+                mutedColor: Colors.white60,
+                borderColor: Colors.white24,
+                accentColor: Colors.blueAccent,
+                isDark: true,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Night Rain'), findsOneWidget);
+    expect(find.byIcon(Icons.play_arrow_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.skip_previous_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.skip_next_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.queue_music_rounded), findsOneWidget);
+
     ctrl.dispose();
   });
 }

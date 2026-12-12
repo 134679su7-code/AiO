@@ -10,6 +10,7 @@ import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/desktop_drop_overlay.dart';
 import 'package:aio/core/widgets/stable_safe_area.dart';
 import 'package:aio/features/comic/comic_tab.dart';
+import 'package:aio/features/music/full_player_page.dart';
 import 'package:aio/features/music/mini_player_bar.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/music/music_tab.dart';
@@ -116,31 +117,79 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
   bool _handleDesktopMediaKeys(KeyEvent event) {
     if (event is! KeyDownEvent) return false;
     if (_isTextInputFocused()) return false;
-    if (widget.music.currentTrack == null) return false;
+    final activeTrack = widget.music.currentTrack;
+    if (activeTrack == null) return false;
 
     final key = event.logicalKey;
     final ctrl = HardwareKeyboard.instance.isControlPressed;
     final isTopRoute = ModalRoute.of(context)?.isCurrent == true;
+    final showOverlayHint = !isTopRoute && !FullPlayerPage.isOpen;
 
-    if (key == LogicalKeyboardKey.mediaPlayPause) {
+    void flashHint(String msg, {IconData? icon}) {
+      if (!showOverlayHint || !mounted) return;
+      AioToast.show(
+        context,
+        msg,
+        icon: icon,
+        duration: const Duration(milliseconds: 1400),
+      );
+    }
+
+    if (key == LogicalKeyboardKey.mediaPlayPause ||
+        (ctrl && key == LogicalKeyboardKey.space)) {
+      final willPlay = !widget.music.isPlaying;
       widget.music.togglePlayPause();
+      flashHint(
+        '${willPlay ? '继续播放' : '已暂停'} · ${activeTrack.title}',
+        icon: willPlay ? Icons.play_arrow_rounded : Icons.pause_rounded,
+      );
       return true;
     } else if (key == LogicalKeyboardKey.mediaTrackNext ||
-        (ctrl && key == LogicalKeyboardKey.arrowRight && isTopRoute)) {
-      widget.music.next();
+        (ctrl && key == LogicalKeyboardKey.arrowRight)) {
+      widget.music.next().then((_) {
+        final nextTrack = widget.music.currentTrack;
+        if (nextTrack != null) {
+          flashHint(
+            '下一首 · ${nextTrack.title}',
+            icon: Icons.skip_next_rounded,
+          );
+        }
+      });
       return true;
     } else if (key == LogicalKeyboardKey.mediaTrackPrevious ||
-        (ctrl && key == LogicalKeyboardKey.arrowLeft && isTopRoute)) {
-      widget.music.previous();
+        (ctrl && key == LogicalKeyboardKey.arrowLeft)) {
+      final prevId = activeTrack.id;
+      widget.music.previous().then((_) {
+        final nextTrack = widget.music.currentTrack;
+        if (nextTrack != null) {
+          final prefix = nextTrack.id == prevId ? '重新播放' : '上一首';
+          flashHint(
+            '$prefix · ${nextTrack.title}',
+            icon: Icons.skip_previous_rounded,
+          );
+        }
+      });
       return true;
     } else if (key == LogicalKeyboardKey.space && isTopRoute) {
       widget.music.togglePlayPause();
       return true;
-    } else if (ctrl && key == LogicalKeyboardKey.arrowUp && isTopRoute) {
-      widget.music.setVolume(widget.music.volume + 0.05);
+    } else if (ctrl && key == LogicalKeyboardKey.arrowUp) {
+      final nextVol = (widget.music.volume + 0.05).clamp(0.0, 1.0);
+      widget.music.setVolume(nextVol);
+      flashHint(
+        '音乐音量 ${(nextVol * 100).round()}%',
+        icon: Icons.volume_up_rounded,
+      );
       return true;
-    } else if (ctrl && key == LogicalKeyboardKey.arrowDown && isTopRoute) {
-      widget.music.setVolume(widget.music.volume - 0.05);
+    } else if (ctrl && key == LogicalKeyboardKey.arrowDown) {
+      final nextVol = (widget.music.volume - 0.05).clamp(0.0, 1.0);
+      widget.music.setVolume(nextVol);
+      flashHint(
+        '音乐音量 ${(nextVol * 100).round()}%',
+        icon: nextVol <= 0.001
+            ? Icons.volume_off_rounded
+            : Icons.volume_down_rounded,
+      );
       return true;
     }
     return false;
