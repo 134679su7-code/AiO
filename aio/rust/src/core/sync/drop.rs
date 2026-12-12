@@ -71,6 +71,16 @@ pub fn remove_outbox_blob(library_root: &Path, drop_id: &str) {
 /// Removes orphan `.blob` files in `.aio-transfer/outbox/` that no longer belong to
 /// any active/waiting outgoing drop in local history.
 pub fn cleanup_orphan_outbox_blobs(library_root: &Path, history: &[DropTransferItem]) {
+    cleanup_orphan_outbox_blobs_with_grace(library_root, history, std::time::Duration::ZERO);
+}
+
+/// Same as `cleanup_orphan_outbox_blobs`, but skips freshly created blobs younger than `grace`
+/// to avoid colliding with a concurrent send staging during a sync engine restart.
+pub fn cleanup_orphan_outbox_blobs_with_grace(
+    library_root: &Path,
+    history: &[DropTransferItem],
+    grace: std::time::Duration,
+) {
     let outbox_dir = library_root.join(".aio-transfer").join("outbox");
     let Ok(entries) = fs::read_dir(&outbox_dir) else {
         return;
@@ -95,7 +105,17 @@ pub fn cleanup_orphan_outbox_blobs(library_root: &Path, history: &[DropTransferI
             .map(|id| active_ids.contains(id))
             .unwrap_or(false);
         if !keep {
-            let _ = fs::remove_file(&p);
+            let recently_created = !grace.is_zero()
+                && entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|age| age < grace)
+                    .unwrap_or(false);
+            if !recently_created {
+                let _ = fs::remove_file(&p);
+            }
         }
     }
 }

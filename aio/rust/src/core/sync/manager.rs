@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
@@ -293,6 +293,51 @@ struct GlobalDropHistory {
 static ACTIVE_SESSION: OnceLock<Mutex<Option<Arc<ActiveSession>>>> = OnceLock::new();
 static LATEST_STATUS: OnceLock<Mutex<SyncStatusSnapshot>> = OnceLock::new();
 static GLOBAL_DROP_HISTORY: OnceLock<Mutex<GlobalDropHistory>> = OnceLock::new();
+static DROP_SEND_GEN: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_DROP_SENDS: AtomicU64 = AtomicU64::new(0);
+
+/// RAII fence around `drop_send_text` / `drop_send_files` so an in-flight `GET /api/v1/drop/list`
+/// that started BEFORE `POST /api/v1/drop/create` can NEVER mistake the brand-new drop for a
+/// server-purged/completed drop and prematurely delete its local outbox blob.
+struct DropSendFence;
+
+impl DropSendFence {
+    fn enter() -> Self {
+        ACTIVE_DROP_SENDS.fetch_add(1, Ordering::SeqCst);
+        DROP_SEND_GEN.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for DropSendFence {
+    fn drop(&mut self) {
+        DROP_SEND_GEN.fetch_add(1, Ordering::SeqCst);
+        ACTIVE_DROP_SENDS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn is_permanent_missing_blob_error(err_msg: &str) -> bool {
+    err_msg.contains("发送端拒绝或未找到暂存文件")
+        || err_msg.contains("文件不存在")
+        || err_msg.contains("暂存文件已失效")
+}
+
+/// Decides whether an outgoing drop absent from `/api/v1/drop/list` can be safely treated as
+/// confirmed & purged by the server (never true when a concurrent send overlapped the list call
+/// or when the list snapshot is older than the drop's server creation timestamp).
+fn can_treat_outgoing_drop_as_purged(
+    list_snapshot_fresh: bool,
+    server_time_ms: i64,
+    item_created_at_ms: i64,
+) -> bool {
+    if !list_snapshot_fresh {
+        return false;
+    }
+    if server_time_ms > 0 && item_created_at_ms > 0 && server_time_ms < item_created_at_ms {
+        return false;
+    }
+    true
+}
 
 fn session_slot() -> &'static Mutex<Option<Arc<ActiveSession>>> {
     ACTIVE_SESSION.get_or_init(|| Mutex::new(None))
@@ -902,9 +947,10 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
         let manifest = load_local_manifest(&config_for_rt.config_dir);
         let manifest_lock = Arc::new(Mutex::new(manifest));
         let drop_history = sync_global_drop_history_from_disk(&config_for_rt.config_dir);
-        quick_drop::cleanup_orphan_outbox_blobs(
+        quick_drop::cleanup_orphan_outbox_blobs_with_grace(
             Path::new(&config_for_rt.library_root),
             &drop_history,
+            Duration::from_secs(60),
         );
 
         update_status(|s| {
@@ -1326,7 +1372,9 @@ pub fn drop_send_text(target_device_ids: Vec<String>, text: String) -> Result<Dr
     }
     .ok_or_else(|| anyhow!("请先在设置中连接私有云后再使用 AiO 互传"))?;
 
+    let _send_fence = DropSendFence::enter();
     let drop_id = quick_drop::generate_drop_id();
+    let _send_fence = DropSendFence::enter();
     let lib_root = PathBuf::from(&session.config.library_root);
     let now = util::now_ms();
     let bytes = text.as_bytes();
@@ -1428,7 +1476,7 @@ pub fn drop_send_text(target_device_ids: Vec<String>, text: String) -> Result<Dr
         speed_bps: 0,
         route_kind: String::new(),
         error: None,
-        created_at_ms: rec.created_at_ms.max(now),
+        created_at_ms: if rec.created_at_ms > 0 { rec.created_at_ms } else { now },
         updated_at_ms: now,
     };
 
@@ -1462,6 +1510,7 @@ pub fn drop_send_files(
         return Err(anyhow!("未找到可发送的有效文件（暂不支持直接发送文件夹）"));
     }
 
+    let _send_fence = DropSendFence::enter();
     let lib_root = PathBuf::from(&session.config.library_root);
     let self_name = current_device_name(&session);
     let url = format!("{}/api/v1/drop/create", session.config.server_url);
@@ -1470,7 +1519,8 @@ pub fn drop_send_files(
     let mut created_items = Vec::with_capacity(valid_files.len());
 
     for src_path in valid_files {
-        let drop_id = quick_drop::generate_drop_id();
+        let _send_fence = DropSendFence::enter();
+    let drop_id = quick_drop::generate_drop_id();
         let raw_name = src_path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -1558,7 +1608,7 @@ pub fn drop_send_files(
             speed_bps: 0,
             route_kind: String::new(),
             error: None,
-            created_at_ms: rec.created_at_ms.max(now),
+            created_at_ms: if rec.created_at_ms > 0 { rec.created_at_ms } else { now },
             updated_at_ms: now,
         };
 
@@ -1950,6 +2000,22 @@ async fn ack_drop_on_server(session: &ActiveSession, drop_id: &str) {
         .await;
 }
 
+async fn cancel_drop_for_self_on_server(session: &ActiveSession, drop_id: &str) {
+    let url = format!("{}/api/v1/drop/cancel", session.config.server_url);
+    let bearer = format!("Bearer {}", session.auth_token);
+    let body = CancelDropReqWire {
+        drop_id: drop_id.to_string(),
+        device_id: session.config.device_id.clone(),
+    };
+    let _ = session
+        .http_client()
+        .post(&url)
+        .header("Authorization", bearer)
+        .json(&body)
+        .send()
+        .await;
+}
+
 async fn perform_drop_cycle(
     session: &Arc<ActiveSession>,
     trusted_peers: &Arc<RwLock<HashSet<String>>>,
@@ -1959,6 +2025,9 @@ async fn perform_drop_cycle(
     }
     let cfg = &session.config;
     let lib_root = PathBuf::from(&cfg.library_root);
+
+    let send_gen_before = DROP_SEND_GEN.load(Ordering::SeqCst);
+    let active_sends_before = ACTIVE_DROP_SENDS.load(Ordering::SeqCst);
 
     let resp = session
         .http_client()
@@ -1980,8 +2049,13 @@ async fn perform_drop_cycle(
     }
     let payload: DropListResponseWire = resp.json().await?;
 
+    let list_snapshot_fresh = active_sends_before == 0
+        && ACTIVE_DROP_SENDS.load(Ordering::SeqCst) == 0
+        && DROP_SEND_GEN.load(Ordering::SeqCst) == send_gen_before;
+
     let mut device_name_map: HashMap<String, String> = HashMap::new();
     let mut online_peer_addrs: HashMap<String, String> = HashMap::new();
+    let mut fresh_devices: Vec<SyncDeviceInfo> = Vec::with_capacity(payload.devices.len());
     {
         let mut peer_set = trusted_peers.write().await;
         for dev in &payload.devices {
@@ -1993,6 +2067,23 @@ async fn perform_drop_cycle(
     for dev in &payload.devices {
         let name = crypto::decrypt_str(&cfg.family_key, &dev.enc_name)
             .unwrap_or_else(|_| "未知设备".to_string());
+        let dev_type = if !dev.device_type.trim().is_empty() {
+            dev.device_type.trim().to_string()
+        } else if dev.device_id.starts_with("win_") {
+            "pc".to_string()
+        } else {
+            "phone".to_string()
+        };
+        fresh_devices.push(SyncDeviceInfo {
+            device_id: dev.device_id.clone(),
+            name: name.clone(),
+            device_type: dev_type,
+            online: dev.online,
+            last_seen_ms: dev.last_seen_ms,
+            registered_at_ms: dev.registered_at_ms,
+            subscribed_categories: dev.subscribed_categories.clone(),
+            is_self: dev.device_id == cfg.device_id,
+        });
         device_name_map.insert(dev.device_id.clone(), name);
         if dev.online && dev.device_id != cfg.device_id {
             if let Ok(plain_addr) = crypto::decrypt_str(&cfg.family_key, &dev.iroh_addr_json) {
@@ -2002,6 +2093,11 @@ async fn perform_drop_cycle(
             }
         }
     }
+    if !fresh_devices.is_empty() {
+        update_status(|s| {
+            s.devices = fresh_devices;
+        });
+    }
 
     let server_map: HashMap<String, &DropRecordWire> = payload
         .drops
@@ -2009,8 +2105,10 @@ async fn perform_drop_cycle(
         .map(|d| (d.drop_id.clone(), d))
         .collect();
 
-    // 1. Reconcile outgoing drops: sync ACKs & auto-purge outbox blobs once server purges completed drops!
+    // 1. Reconcile outgoing drops: sync ACKs & auto-purge outbox blobs ONLY when the snapshot
+    // strictly post-dates all local sends (eliminating premature completion/blob-deletion race!).
     let mut missing_blob_cancels: Vec<String> = Vec::new();
+    let mut need_followup_cycle = !list_snapshot_fresh;
     mutate_global_drop_history(&cfg.config_dir, |hist| {
         let mut dirty = false;
         let now = util::now_ms();
@@ -2050,8 +2148,12 @@ async fn perform_drop_cycle(
                     missing_blob_cancels.push(item.drop_id.clone());
                     dirty = true;
                 }
-            } else {
-                // Server purged this drop -> every target device confirmed receipt!
+            } else if can_treat_outgoing_drop_as_purged(
+                list_snapshot_fresh,
+                payload.server_time_ms,
+                item.created_at_ms,
+            ) {
+                // Server genuinely purged this drop -> every target device confirmed receipt!
                 // Immediately delete our local outbox copy so zero duplicate disk space remains.
                 quick_drop::remove_outbox_blob(&lib_root, &item.drop_id);
                 item.state = "completed".to_string();
@@ -2061,10 +2163,16 @@ async fn perform_drop_cycle(
                 item.error = None;
                 item.updated_at_ms = now;
                 dirty = true;
+            } else {
+                need_followup_cycle = true;
             }
         }
         dirty
     });
+
+    if need_followup_cycle {
+        session.drop_notify.notify_one();
+    }
 
     for cancel_id in missing_blob_cancels {
         let _ = session
@@ -2333,14 +2441,46 @@ async fn perform_drop_cycle(
             }
             Err(e) => {
                 let err_msg = e.to_string();
-                update_status(|s| {
-                    if let Some(d) = s.drop_items.iter_mut().find(|d| d.drop_id == rec.drop_id) {
-                        d.state = "waiting".to_string();
-                        d.speed_bps = 0;
-                        d.error = Some(err_msg);
-                        d.updated_at_ms = util::now_ms();
-                    }
-                });
+                if is_permanent_missing_blob_error(&err_msg) {
+                    // Sender's staged outbox blob no longer exists: fail cleanly and opt out on server
+                    // so we never loop `0% -> waiting` forever on a dead drop.
+                    let failed_item = DropTransferItem {
+                        drop_id: rec.drop_id.clone(),
+                        direction: "incoming".to_string(),
+                        kind: meta.kind.clone(),
+                        title: final_filename,
+                        text_content: None,
+                        local_path: None,
+                        from_device_id: rec.from_device_id.clone(),
+                        from_device_name: from_name,
+                        target_device_ids: vec![cfg.device_id.clone()],
+                        target_device_names: vec![self_name],
+                        acked_device_ids: vec![],
+                        state: "failed".to_string(),
+                        transferred_bytes: 0,
+                        total_bytes: expected_size,
+                        speed_bps: 0,
+                        route_kind: String::new(),
+                        error: Some("发送端暂存文件已失效，请让对方重新发送".to_string()),
+                        created_at_ms: rec.created_at_ms,
+                        updated_at_ms: util::now_ms(),
+                    };
+                    mutate_global_drop_history(&cfg.config_dir, |hist| {
+                        hist.retain(|x| x.drop_id != failed_item.drop_id);
+                        hist.insert(0, failed_item);
+                        true
+                    });
+                    cancel_drop_for_self_on_server(session, &rec.drop_id).await;
+                } else {
+                    update_status(|s| {
+                        if let Some(d) = s.drop_items.iter_mut().find(|d| d.drop_id == rec.drop_id) {
+                            d.state = "waiting".to_string();
+                            d.speed_bps = 0;
+                            d.error = Some(err_msg);
+                            d.updated_at_ms = util::now_ms();
+                        }
+                    });
+                }
             }
         }
     }
@@ -3900,6 +4040,27 @@ mod tests {
         assert_eq!(task.category, "music");
         assert_eq!(task.title, "DemoSong");
         clear_completed_transfers();
+    }
+
+    #[test]
+    fn drop_purge_fence_blocks_stale_snapshots_and_detects_permanent_blob_loss() {
+        // Stale list snapshot taken before or concurrently with a send must NEVER purge/complete the drop
+        assert!(!can_treat_outgoing_drop_as_purged(false, 2000, 1000));
+        assert!(!can_treat_outgoing_drop_as_purged(true, 1000, 1005));
+        assert!(can_treat_outgoing_drop_as_purged(true, 1005, 1005));
+        assert!(can_treat_outgoing_drop_as_purged(true, 2000, 1005));
+
+        let gen_before = DROP_SEND_GEN.load(Ordering::SeqCst);
+        {
+            let _fence = DropSendFence::enter();
+            assert!(ACTIVE_DROP_SENDS.load(Ordering::SeqCst) >= 1);
+            assert_ne!(DROP_SEND_GEN.load(Ordering::SeqCst), gen_before);
+        }
+        assert_ne!(DROP_SEND_GEN.load(Ordering::SeqCst), gen_before);
+
+        assert!(is_permanent_missing_blob_error("发送端拒绝或未找到暂存文件: 文件不存在"));
+        assert!(!is_permanent_missing_blob_error("连接对端超时"));
+        assert!(!is_permanent_missing_blob_error("P2P/中继连接失败: reset"));
     }
 
     #[test]

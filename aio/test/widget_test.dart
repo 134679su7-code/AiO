@@ -1371,4 +1371,121 @@ void main() {
       }
     }
   });
+
+  testWidgets('v42 SyncQueueSheet never falsely displays 等待上线 when peer is online or errored', (tester) async {
+    final appState = AioAppState();
+    final sync = SyncController(appState);
+    sync.status = SyncStatusSnapshot(
+      running: true,
+      phase: 'idle',
+      wsConnected: true,
+      nodeId: 'node_phone',
+      irohSecretKeyHex: '',
+      activeTransfer: null,
+      lastError: null,
+      warning: null,
+      lastSyncMs: 0,
+      devices: [
+        SyncDeviceInfo(
+          deviceId: 'dev_phone',
+          name: '手机 1',
+          deviceType: 'phone',
+          online: true,
+          lastSeenMs: 1700000000000,
+          registeredAtMs: 1,
+          subscribedCategories: const [],
+          isSelf: true,
+        ),
+        SyncDeviceInfo(
+          deviceId: 'dev_tablet',
+          name: '平板 1',
+          deviceType: 'tablet',
+          online: true,
+          lastSeenMs: 1700000000000,
+          registeredAtMs: 2,
+          subscribedCategories: const [],
+          isSelf: false,
+        ),
+      ],
+      pendingOfflineItems: const [],
+      transferTasks: const [],
+      dropItems: [
+        DropTransferItem(
+          dropId: 'drp_retry_1',
+          direction: 'incoming',
+          kind: 'image',
+          title: 'retry_photo.jpg',
+          textContent: null,
+          localPath: null,
+          fromDeviceId: 'dev_tablet',
+          fromDeviceName: '平板 1',
+          targetDeviceIds: const ['dev_phone'],
+          targetDeviceNames: const ['手机 1'],
+          ackedDeviceIds: const [],
+          state: 'waiting',
+          transferredBytes: BigInt.zero,
+          totalBytes: BigInt.from(2200000),
+          speedBps: BigInt.zero,
+          routeKind: '',
+          error: '连接对端超时',
+          createdAtMs: 1700000000000,
+          updatedAtMs: 1700000001000,
+        ),
+        DropTransferItem(
+          dropId: 'drp_online_wait',
+          direction: 'incoming',
+          kind: 'image',
+          title: 'ready_photo.jpg',
+          textContent: null,
+          localPath: null,
+          fromDeviceId: 'dev_tablet',
+          fromDeviceName: '平板 1',
+          targetDeviceIds: const ['dev_phone'],
+          targetDeviceNames: const ['手机 1'],
+          ackedDeviceIds: const [],
+          state: 'waiting',
+          transferredBytes: BigInt.zero,
+          totalBytes: BigInt.from(1200000),
+          speedBps: BigInt.zero,
+          routeKind: '',
+          error: null,
+          createdAtMs: 1700000000000,
+          updatedAtMs: 1700000000500,
+        ),
+      ],
+      latestIncomingDropSeq: BigInt.zero,
+      libraryChangedSeq: BigInt.zero,
+      remoteStateRevision: BigInt.zero,
+      remoteStateJson: null,
+      activeDownloadCount: 0,
+      activeUploadCount: 0,
+      downloadDoneBytes: BigInt.zero,
+      downloadTotalBytes: BigInt.zero,
+      downloadRouteKind: '',
+      uploadDoneBytes: BigInt.zero,
+      uploadTotalBytes: BigInt.zero,
+      uploadRouteKind: '',
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AioTheme.dark(),
+        home: Scaffold(
+          body: SyncQueueSheet(
+            appState: appState,
+            sync: sync,
+            onOpenSettings: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('等待上线'), findsNothing);
+    expect(find.text('重试中'), findsOneWidget);
+    expect(find.text('连接对端超时 · 将自动重试'), findsOneWidget);
+    expect(find.text('准备接收'), findsOneWidget);
+
+    sync.dispose();
+  });
 }

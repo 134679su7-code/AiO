@@ -1016,16 +1016,57 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
     final pct = (ratio * 100).round();
     final speed = _fmtSpeed(item.speedBps);
 
+    final onlineIds = <String>{
+      for (final d in widget.sync.status.devices)
+        if (d.online) d.deviceId,
+    };
+    final waitErr = (item.error ?? '').trim();
+    final hasWaitError = isWaiting && waitErr.isNotEmpty;
+    final senderOnline = onlineIds.contains(item.fromDeviceId);
+    final unackedOnlineNames = <String>[];
+    final unackedOfflineNames = <String>[];
+    if (isOutgoing && isWaiting) {
+      for (var i = 0; i < item.targetDeviceIds.length; i++) {
+        final tid = item.targetDeviceIds[i];
+        if (!item.ackedDeviceIds.contains(tid)) {
+          final name = i < item.targetDeviceNames.length
+              ? item.targetDeviceNames[i]
+              : '目标设备';
+          if (onlineIds.contains(tid)) {
+            unackedOnlineNames.add(name);
+          } else {
+            unackedOfflineNames.add(name);
+          }
+        }
+      }
+    }
+
     final Color accent;
     final String statusText;
     if (isActive) {
       accent = _routeAccent(item.routeKind);
-      statusText = '${isOutgoing ? '↑' : '↓'} $pct%';
+      statusText = (done == 0 && speed.isEmpty)
+          ? '连接中'
+          : '${isOutgoing ? '↑' : '↓'} $pct%';
     } else if (isWaiting) {
-      accent = const Color(0xFFFF9F0A);
-      if (isOutgoing && item.targetDeviceIds.length > 1 && item.ackedDeviceIds.isNotEmpty) {
+      if (hasWaitError) {
+        accent = const Color(0xFFFF9F0A);
+        statusText = '重试中';
+      } else if (isOutgoing &&
+          item.targetDeviceIds.length > 1 &&
+          item.ackedDeviceIds.isNotEmpty) {
+        accent = const Color(0xFF0A84FF);
         statusText = '已达 ${item.ackedDeviceIds.length}/${item.targetDeviceIds.length}';
+      } else if (isOutgoing &&
+          unackedOfflineNames.isEmpty &&
+          unackedOnlineNames.isNotEmpty) {
+        accent = const Color(0xFF0A84FF);
+        statusText = '待接收';
+      } else if (!isOutgoing && senderOnline) {
+        accent = const Color(0xFF0A84FF);
+        statusText = '准备接收';
       } else {
+        accent = const Color(0xFFFF9F0A);
         statusText = '等待上线';
       }
     } else if (isLocalDeleted) {
@@ -1046,23 +1087,31 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
 
     String detailLine;
     if (isActive) {
-      final spd = speed.isNotEmpty ? ' · $speed' : '';
-      detailLine = '${_fmtBytes(item.transferredBytes)} / ${_fmtBytes(item.totalBytes)}$spd';
+      if (done == 0 && speed.isEmpty) {
+        detailLine = '正在建立加密通道… · ${_fmtBytes(item.totalBytes)}';
+      } else {
+        final spd = speed.isNotEmpty ? ' · $speed' : '';
+        detailLine = '${_fmtBytes(item.transferredBytes)} / ${_fmtBytes(item.totalBytes)}$spd';
+      }
     } else if (isWaiting) {
-      if (isOutgoing) {
-        final unackedNames = <String>[];
-        for (var i = 0; i < item.targetDeviceIds.length; i++) {
-          if (!item.ackedDeviceIds.contains(item.targetDeviceIds[i])) {
-            final name = i < item.targetDeviceNames.length
-                ? item.targetDeviceNames[i]
-                : '目标设备';
-            unackedNames.add(name);
-          }
+      if (hasWaitError) {
+        detailLine = '$waitErr · 将自动重试';
+      } else if (isOutgoing) {
+        if (unackedOfflineNames.isEmpty && unackedOnlineNames.isNotEmpty) {
+          final who = unackedOnlineNames.join('、');
+          detailLine = item.kind == 'text'
+              ? '已推送给 $who，等待确认'
+              : '已通知 $who，等待建立传输 · ${_fmtBytes(item.totalBytes)}';
+        } else {
+          final waitWho = unackedOfflineNames.isEmpty
+              ? '目标设备'
+              : unackedOfflineNames.join('、');
+          detailLine = item.kind == 'text'
+              ? '等待 $waitWho 上线接收'
+              : '等待 $waitWho 上线后自动传输 · ${_fmtBytes(item.totalBytes)}';
         }
-        final waitWho = unackedNames.isEmpty ? '目标设备' : unackedNames.join('、');
-        detailLine = item.kind == 'text'
-            ? '等待 $waitWho 上线接收'
-            : '等待 $waitWho 上线后自动传输 · ${_fmtBytes(item.totalBytes)}';
+      } else if (senderOnline) {
+        detailLine = '正在连接 ${item.fromDeviceName}… · ${_fmtBytes(item.totalBytes)}';
       } else {
         detailLine = '等待 ${item.fromDeviceName} 上线后自动接收 · ${_fmtBytes(item.totalBytes)}';
       }
@@ -1191,9 +1240,9 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
                   ),
                   if (isWaiting || isActive) ...[
                     const SizedBox(height: 2),
-                    if (isOutgoing)
+                    if (isOutgoing || isWaiting)
                       IconButton(
-                        tooltip: '取消传输',
+                        tooltip: isOutgoing ? '取消传输' : '取消接收',
                         visualDensity: VisualDensity.compact,
                         constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
                         padding: EdgeInsets.zero,
