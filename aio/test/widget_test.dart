@@ -950,8 +950,8 @@ void main() {
             child: AudioSpectrumVisualizer(
               music: ctrl,
               barColor: Colors.blueAccent,
-              height: 64,
-              barCount: 32,
+              height: 76,
+              barPitch: 8.5,
             ),
           ),
         ),

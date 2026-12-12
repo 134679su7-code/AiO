@@ -1306,14 +1306,6 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
 
         final isDark = theme.brightness == Brightness.dark;
         final spectrumEnabled = widget.appState.global.musicSpectrumEnabled;
-        Color spectrumColor = scheme.primary;
-        if (_ambientSeedColor != null) {
-          final hsl = HSLColor.fromColor(_ambientSeedColor!);
-          spectrumColor = hsl
-              .withSaturation((hsl.saturation * 0.85).clamp(0.32, 0.82))
-              .withLightness(isDark ? 0.68 : 0.44)
-              .toColor();
-        }
 
         // Seamlessly adapt Windows 11 DWM title bar & border (and Android status bar)
         // via route-scoped ownership so background shell rebuilds can NEVER revert it!
@@ -1353,16 +1345,18 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
                       bottom: 0,
                       child: AudioSpectrumVisualizer(
                         music: widget.music,
-                        barColor: spectrumColor,
+                        rainbow: true,
                         height: mode == _PlayerLayoutMode.phonePortrait
-                            ? 58
-                            : 82,
-                        barCount: mode == _PlayerLayoutMode.phonePortrait
-                            ? 28
-                            : 48,
-                        maxOpacity: isDark ? 0.28 : 0.22,
-                        minBarHeight: 2.5,
-                        horizontalPadding: 14,
+                            ? 78
+                            : 110,
+                        barPitch: mode == _PlayerLayoutMode.phonePortrait
+                            ? 7.2
+                            : 8.4,
+                        barFillRatio: 0.60,
+                        maxOpacity: isDark ? 0.80 : 0.65,
+                        minBarHeight: 3.0,
+                        horizontalPadding: 10,
+                        isDark: isDark,
                       ),
                     ),
                   Scaffold(
