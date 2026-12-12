@@ -263,26 +263,136 @@ pub fn history_file_path(config_dir: &str) -> PathBuf {
     Path::new(config_dir).join("drop_history.json")
 }
 
-pub fn load_drop_history(config_dir: &str) -> Vec<DropTransferItem> {
-    if config_dir.trim().is_empty() {
-        return Vec::new();
-    }
-    let p = history_file_path(config_dir);
-    if !p.is_file() {
-        return Vec::new();
-    }
-    let mut items = fs::read_to_string(&p)
-        .ok()
-        .and_then(|s| serde_json::from_str::<DropHistoryFile>(&s).ok())
-        .map(|f| f.items)
-        .unwrap_or_default();
-    sort_and_trim_history(&mut items);
-    items
+pub fn drop_thumbs_dir(config_dir: &str) -> PathBuf {
+    Path::new(config_dir).join("drop_thumbs")
 }
 
-pub fn save_drop_history(config_dir: &str, items: &[DropTransferItem]) {
+fn sanitize_thumb_stem(drop_id: &str) -> String {
+    drop_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Removes any cached preview thumbnail for a single `drop_id` inside `config/drop_thumbs/`.
+/// Never touches original user files in `Library/Inbox/`.
+pub fn remove_drop_thumb(config_dir: &str, drop_id: &str) {
+    if config_dir.trim().is_empty() || drop_id.trim().is_empty() {
+        return;
+    }
+    let dir = drop_thumbs_dir(config_dir);
+    let stem = sanitize_thumb_stem(drop_id);
+    for ext in ["png", "jpg", "jpeg", "webp"] {
+        let p = dir.join(format!("{}.{}", stem, ext));
+        if p.is_file() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+/// Removes orphan preview thumbnails in `config/drop_thumbs/` whose `drop_id` is no longer in history.
+pub fn cleanup_orphan_drop_thumbs(config_dir: &str, history: &[DropTransferItem]) {
     if config_dir.trim().is_empty() {
         return;
+    }
+    let dir = drop_thumbs_dir(config_dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let keep_stems: HashSet<String> = history
+        .iter()
+        .map(|item| sanitize_thumb_stem(&item.drop_id))
+        .collect();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let stem = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !keep_stems.contains(&stem) {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+/// Strictly loads `drop_history.json`, distinguishing "file does not exist yet" (`Ok(None)`)
+/// from transient Windows sharing/AV lock errors (`Err(...)`) so callers never wipe in-memory
+/// history on a transient read hiccup.
+pub fn load_drop_history_strict(config_dir: &str) -> Result<Option<Vec<DropTransferItem>>> {
+    if config_dir.trim().is_empty() {
+        return Ok(None);
+    }
+    let p = history_file_path(config_dir);
+    if !p.exists() {
+        return Ok(None);
+    }
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 0..3 {
+        match fs::read_to_string(&p) {
+            Ok(raw) => {
+                let parsed: DropHistoryFile = serde_json::from_str(&raw)
+                    .map_err(|e| anyhow!("解析互传历史失败: {}", e))?;
+                let mut items = parsed.items;
+                sort_and_trim_history(&mut items);
+                return Ok(Some(items));
+            }
+            Err(e) => {
+                last_err = Some(e.into());
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("读取互传历史失败")))
+}
+
+/// Merges two history lists by `drop_id`, always preferring terminal (`completed`/`failed`)
+/// or newer `updated_at_ms` entries so records are never lost across session restarts.
+pub fn merge_drop_histories(
+    primary: &[DropTransferItem],
+    secondary: &[DropTransferItem],
+) -> Vec<DropTransferItem> {
+    let mut by_id: std::collections::HashMap<String, DropTransferItem> =
+        std::collections::HashMap::with_capacity(primary.len() + secondary.len());
+    let state_priority = |s: &str| -> u8 {
+        match s {
+            "completed" => 3,
+            "failed" => 2,
+            "transferring" => 1,
+            _ => 0,
+        }
+    };
+    for item in secondary.iter().chain(primary.iter()) {
+        by_id
+            .entry(item.drop_id.clone())
+            .and_modify(|cur| {
+                let replace = state_priority(&item.state) > state_priority(&cur.state)
+                    || (state_priority(&item.state) == state_priority(&cur.state)
+                        && item.updated_at_ms >= cur.updated_at_ms);
+                if replace {
+                    *cur = item.clone();
+                }
+            })
+            .or_insert_with(|| item.clone());
+    }
+    let mut merged: Vec<DropTransferItem> = by_id.into_values().collect();
+    sort_and_trim_history(&mut merged);
+    merged
+}
+
+pub fn save_drop_history(config_dir: &str, items: &[DropTransferItem]) -> bool {
+    if config_dir.trim().is_empty() {
+        return false;
     }
     let p = history_file_path(config_dir);
     if let Some(parent) = p.parent() {
@@ -290,13 +400,48 @@ pub fn save_drop_history(config_dir: &str, items: &[DropTransferItem]) {
     }
     let mut trimmed = items.to_vec();
     sort_and_trim_history(&mut trimmed);
-    let file = DropHistoryFile { items: trimmed };
-    let tmp = p.with_extension("json.tmp");
-    if let Ok(json) = serde_json::to_string(&file) {
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::rename(&tmp, &p);
+    let file = DropHistoryFile {
+        items: trimmed.clone(),
+    };
+    let Ok(json) = serde_json::to_string(&file) else {
+        return false;
+    };
+
+    let tmp = p.with_file_name(format!(
+        "drop_history.{}.{}.tmp",
+        std::process::id(),
+        util::now_ms()
+    ));
+
+    let mut saved = false;
+    if fs::write(&tmp, json.as_bytes()).is_ok() {
+        for attempt in 0..6 {
+            if fs::rename(&tmp, &p).is_ok() {
+                saved = true;
+                break;
+            }
+            if attempt < 5 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+        if !saved {
+            // Fallback for Windows antivirus / indexer sharing locks on rename target
+            if fs::write(&p, json.as_bytes()).is_ok() {
+                saved = true;
+            }
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+        if fs::write(&p, json.as_bytes()).is_ok() {
+            saved = true;
         }
     }
+
+    if saved {
+        cleanup_orphan_drop_thumbs(config_dir, &trimmed);
+    }
+    saved
 }
 
 pub fn sort_and_trim_history(items: &mut Vec<DropTransferItem>) {
@@ -410,6 +555,74 @@ mod tests {
         assert!(res.novels.is_empty(), "Inbox txt must NEVER pollute Novels shelf");
         assert!(res.comics.is_empty(), "Inbox images must NEVER pollute Comics shelf");
         assert!(res.tracks.is_empty(), "Inbox files must NEVER pollute Music shelf");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn history_save_load_merge_and_thumb_cleanup_are_lossless() {
+        let tmp = std::env::temp_dir().join(format!("aio_drop_hist_{}", util::now_ms()));
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = tmp.to_string_lossy().to_string();
+
+        let mk = |id: &str, state: &str, updated: i64| DropTransferItem {
+            drop_id: id.into(),
+            direction: "incoming".into(),
+            kind: "image".into(),
+            title: format!("{}.jpg", id),
+            text_content: None,
+            local_path: Some(format!("D:\\Inbox\\{}.jpg", id)),
+            from_device_id: "tab_1".into(),
+            from_device_name: "平板 1".into(),
+            target_device_ids: vec!["pc_1".into()],
+            target_device_names: vec!["电脑 1".into()],
+            acked_device_ids: vec!["pc_1".into()],
+            state: state.into(),
+            transferred_bytes: 1024,
+            total_bytes: 1024,
+            speed_bps: 0,
+            route_kind: "direct".into(),
+            error: None,
+            created_at_ms: 1000,
+            updated_at_ms: updated,
+        };
+
+        let a = mk("drp_a", "completed", 2000);
+        let b_waiting = mk("drp_b", "waiting", 2100);
+        let b_done = mk("drp_b", "completed", 2200);
+
+        // Create thumbs for drp_a and an orphan drp_old
+        let thumbs = drop_thumbs_dir(&cfg);
+        fs::create_dir_all(&thumbs).unwrap();
+        fs::write(thumbs.join("drp_a.png"), b"thumb_a").unwrap();
+        fs::write(thumbs.join("drp_old.png"), b"thumb_old").unwrap();
+
+        assert!(save_drop_history(&cfg, &[a.clone(), b_waiting.clone()]));
+        assert!(thumbs.join("drp_a.png").is_file(), "Active thumb must remain");
+        assert!(!thumbs.join("drp_old.png").exists(), "Orphan thumb must be cleaned");
+
+        let loaded = load_drop_history_strict(&cfg).unwrap().unwrap();
+        assert_eq!(loaded.len(), 2);
+
+        // Merge must never lose drp_a and must prefer completed drp_b over waiting drp_b
+        let merged = merge_drop_histories(&[b_done.clone()], &loaded);
+        assert_eq!(merged.len(), 2);
+        let got_a = merged.iter().find(|x| x.drop_id == "drp_a").unwrap();
+        let got_b = merged.iter().find(|x| x.drop_id == "drp_b").unwrap();
+        assert_eq!(got_a.state, "completed");
+        assert_eq!(got_b.state, "completed");
+        assert_eq!(got_b.updated_at_ms, 2200);
+
+        // Repeated overwrite save on Windows must succeed cleanly without leaving .tmp files
+        assert!(save_drop_history(&cfg, &merged));
+        let has_tmp = fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!has_tmp, "No stale .tmp files should remain");
+
+        remove_drop_thumb(&cfg, "drp_a");
+        assert!(!thumbs.join("drp_a.png").exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -39,7 +39,7 @@ String _fmtShortTime(int ms) {
 
 /// Dual-tab Interconnect Center (`互联中心`):
 /// - Tab 0 (`互传`): Zero-cloud-storage E2EE cross-device Quick Drop (text, clipboard, images, arbitrary files)
-/// - Tab 1 (`书库同步`): Real-time Books / Comics / Music P2P & Relay sync queue + paired device overview
+/// - Tab 1 (`同步`): Real-time Books / Comics / Music P2P & Relay sync queue + paired device overview
 class SyncQueueSheet extends StatefulWidget {
   final AioAppState appState;
   final SyncController sync;
@@ -64,6 +64,7 @@ class SyncQueueSheet extends StatefulWidget {
     required VoidCallback onOpenSettings,
     int initialTab = 0,
   }) {
+    sync.refreshDropHistoryNow();
     return showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -93,6 +94,11 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
   void initState() {
     super.initState();
     _tabIndex = widget.initialTab.clamp(0, 1);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        widget.sync.refreshDropHistoryNow();
+      }
+    });
   }
 
   @override
@@ -246,15 +252,16 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
     }
   }
 
-  Future<void> _openLocalFile(String path) async {
-    if (!File(path).existsSync()) {
+  Future<void> _openLocalFile(DropTransferItem item) async {
+    final exists = widget.sync.verifyDropFileExistsOrMarkDeleted(item);
+    if (!exists) {
       if (mounted) {
-        AioToast.show(context, '本地文件已移动或被删除', tone: AioToastTone.warning);
+        AioToast.show(context, '原文件已删除，已更新记录状态', tone: AioToastTone.warning);
       }
       return;
     }
     try {
-      await QuickDropPlatform.openFile(path);
+      await QuickDropPlatform.openFile(item.localPath!);
     } catch (e) {
       if (mounted) {
         AioToast.show(context, '无法打开文件：$e', tone: AioToastTone.error);
@@ -262,15 +269,33 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
     }
   }
 
-  Future<void> _saveImageToGallery(String path) async {
-    if (!File(path).existsSync()) {
+  Future<void> _revealLocalFile(DropTransferItem item) async {
+    final exists = widget.sync.verifyDropFileExistsOrMarkDeleted(item);
+    if (!exists) {
       if (mounted) {
-        AioToast.show(context, '图片文件不存在', tone: AioToastTone.warning);
+        AioToast.show(context, '原文件已删除，已更新记录状态', tone: AioToastTone.warning);
       }
       return;
     }
     try {
-      await QuickDropPlatform.saveImageToGallery(path);
+      await QuickDropPlatform.revealInFolder(item.localPath!);
+    } catch (e) {
+      if (mounted) {
+        AioToast.show(context, '无法定位文件：$e', tone: AioToastTone.error);
+      }
+    }
+  }
+
+  Future<void> _saveImageToGallery(DropTransferItem item) async {
+    final exists = widget.sync.verifyDropFileExistsOrMarkDeleted(item);
+    if (!exists) {
+      if (mounted) {
+        AioToast.show(context, '原图已删除，已更新记录状态', tone: AioToastTone.warning);
+      }
+      return;
+    }
+    try {
+      await QuickDropPlatform.saveImageToGallery(item.localPath!);
       if (mounted) {
         AioToast.show(
           context,
@@ -285,15 +310,16 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
     }
   }
 
-  Future<void> _shareFileAndroid(String path) async {
-    if (!File(path).existsSync()) {
+  Future<void> _shareFileAndroid(DropTransferItem item) async {
+    final exists = widget.sync.verifyDropFileExistsOrMarkDeleted(item);
+    if (!exists) {
       if (mounted) {
-        AioToast.show(context, '本地文件不存在', tone: AioToastTone.warning);
+        AioToast.show(context, '原文件已删除，已更新记录状态', tone: AioToastTone.warning);
       }
       return;
     }
     try {
-      await QuickDropPlatform.shareFile(path);
+      await QuickDropPlatform.shareFile(item.localPath!);
     } catch (e) {
       if (mounted) {
         AioToast.show(context, '分享失败：$e', tone: AioToastTone.error);
@@ -302,26 +328,42 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
   }
 
   void _openImageViewer(DropTransferItem item) {
-    final path = item.localPath;
-    if (path == null || !File(path).existsSync()) {
-      AioToast.show(context, '本地图片不存在', tone: AioToastTone.warning);
+    final exists = widget.sync.verifyDropFileExistsOrMarkDeleted(item);
+    if (!mounted) return;
+    if (exists) {
+      final path = item.localPath!;
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => _QuickDropImageViewerPage(
+            title: item.title,
+            filePath: path,
+            isPreviewOnly: false,
+            onSaveGallery: Platform.isAndroid
+                ? () => _saveImageToGallery(item)
+                : null,
+            onOpenSystem: () => _openLocalFile(item),
+            onRevealFolder: Platform.isWindows
+                ? () => _revealLocalFile(item)
+                : null,
+          ),
+        ),
+      );
       return;
     }
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => _QuickDropImageViewerPage(
-          title: item.title,
-          filePath: path,
-          onSaveGallery: Platform.isAndroid
-              ? () => _saveImageToGallery(path)
-              : null,
-          onOpenSystem: () => _openLocalFile(path),
-          onRevealFolder: Platform.isWindows
-              ? () => QuickDropPlatform.revealInFolder(path)
-              : null,
+    final thumb = widget.sync.dropThumbFile(item.dropId);
+    if (thumb != null) {
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => _QuickDropImageViewerPage(
+            title: item.title,
+            filePath: thumb.path,
+            isPreviewOnly: true,
+          ),
         ),
-      ),
-    );
+      );
+      return;
+    }
+    AioToast.show(context, '原图已删除，已更新记录状态', tone: AioToastTone.warning);
   }
 
   void _showFullTextDialog(DropTransferItem item) {
@@ -516,7 +558,7 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
                 ),
               ),
 
-              // Dual-Tab Segmented Switcher: [ 互传 | 书库同步 ]
+              // Dual-Tab Segmented Switcher: [ 互传 | 同步 ]
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
                 child: _buildSegmentedTabs(
@@ -579,7 +621,10 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
               label: '互传',
               badgeCount: dropBadge,
               badgeColor: const Color(0xFF0A84FF),
-              onTap: () => setState(() => _tabIndex = 0),
+              onTap: () {
+                setState(() => _tabIndex = 0);
+                widget.sync.refreshDropHistoryNow();
+              },
             ),
           ),
           const SizedBox(width: 4),
@@ -587,7 +632,7 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
             child: _buildSegmentPill(
               selected: _tabIndex == 1,
               icon: Icons.cloud_sync_outlined,
-              label: '书库同步',
+              label: '同步',
               badgeCount: syncBadge,
               badgeColor: syncBadgeActive
                   ? const Color(0xFF34C759)
@@ -962,6 +1007,9 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
     final isWaiting = item.state == 'waiting';
     final isCompleted = item.state == 'completed';
     final isFailed = item.state == 'failed';
+    final isLocalDeleted = isCompleted &&
+        item.kind != 'text' &&
+        widget.sync.isDropFileDeleted(item.dropId);
     final total = item.totalBytes.toInt();
     final done = item.transferredBytes.toInt();
     final ratio = total > 0 ? (done / total).clamp(0.0, 1.0) : 0.0;
@@ -980,6 +1028,9 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
       } else {
         statusText = '等待上线';
       }
+    } else if (isLocalDeleted) {
+      accent = scheme.onSurfaceVariant;
+      statusText = '已删除';
     } else if (isCompleted) {
       accent = const Color(0xFF34C759);
       statusText = isOutgoing ? '已送达' : '已接收';
@@ -1024,10 +1075,14 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
     }
 
     final localPath = item.localPath;
-    final hasLocalFile = localPath != null &&
-        localPath.isNotEmpty &&
-        File(localPath).existsSync();
-    final showImageThumb = item.kind == 'image' && hasLocalFile;
+    final hasLocalPath = localPath != null && localPath.isNotEmpty;
+    final thumbFile = item.kind == 'image'
+        ? widget.sync.dropThumbFile(item.dropId)
+        : null;
+    final File? previewFile = thumbFile ??
+        ((item.kind == 'image' && hasLocalPath && !isLocalDeleted)
+            ? File(localPath)
+            : null);
 
     return Container(
       padding: const EdgeInsets.all(12),
@@ -1046,14 +1101,14 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // Leading thumbnail or crisp icon
-              if (showImageThumb)
+              // Leading persistent thumbnail (works even after original file is deleted) or crisp icon
+              if (previewFile != null)
                 GestureDetector(
                   onTap: () => _openImageViewer(item),
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(10),
                     child: Image.file(
-                      File(localPath),
+                      previewFile,
                       width: 48,
                       height: 48,
                       cacheWidth: 256,
@@ -1206,7 +1261,27 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
                       label: '查看全文',
                       onTap: () => _showFullTextDialog(item),
                     ),
-                ] else if (hasLocalFile) ...[
+                ] else if (isLocalDeleted) ...[
+                  if (item.kind == 'image' && thumbFile != null)
+                    _dropActionChip(
+                      scheme,
+                      icon: Icons.visibility_outlined,
+                      label: '查看预览',
+                      onTap: () => _openImageViewer(item),
+                    ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 2),
+                    child: Text(
+                      item.kind == 'image' && thumbFile != null
+                          ? '原图已删除（保留预览）'
+                          : '原文件已删除（保留记录）',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: scheme.onSurfaceVariant.withValues(alpha: 0.8),
+                      ),
+                    ),
+                  ),
+                ] else if (hasLocalPath) ...[
                   if (item.kind == 'image')
                     _dropActionChip(
                       scheme,
@@ -1219,7 +1294,7 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
                       scheme,
                       icon: Icons.open_in_new_rounded,
                       label: '打开',
-                      onTap: () => _openLocalFile(localPath),
+                      onTap: () => _openLocalFile(item),
                     ),
                   if (Platform.isWindows) ...[
                     if (item.kind == 'image')
@@ -1227,13 +1302,13 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
                         scheme,
                         icon: Icons.open_in_new_rounded,
                         label: '系统打开',
-                        onTap: () => _openLocalFile(localPath),
+                        onTap: () => _openLocalFile(item),
                       ),
                     _dropActionChip(
                       scheme,
                       icon: Icons.folder_open_rounded,
                       label: '所在目录',
-                      onTap: () => QuickDropPlatform.revealInFolder(localPath),
+                      onTap: () => _revealLocalFile(item),
                     ),
                   ],
                   if (Platform.isAndroid) ...[
@@ -1242,13 +1317,13 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
                         scheme,
                         icon: Icons.photo_library_outlined,
                         label: '存相册',
-                        onTap: () => _saveImageToGallery(localPath),
+                        onTap: () => _saveImageToGallery(item),
                       ),
                     _dropActionChip(
                       scheme,
                       icon: Icons.share_outlined,
                       label: '分享',
-                      onTap: () => _shareFileAndroid(localPath),
+                      onTap: () => _shareFileAndroid(item),
                     ),
                   ],
                 ],
@@ -1334,7 +1409,7 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
   }
 
   // ───────────────────────────────────────────────────────────────────────────
-  // Tab 1: 书库同步 (Existing Library Sync Queue & Devices)
+  // Tab 1: 同步 (Existing Library Sync Queue & Devices)
   // ───────────────────────────────────────────────────────────────────────────
 
   Widget _buildLibrarySyncTab(
@@ -1691,15 +1766,17 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
 class _QuickDropImageViewerPage extends StatelessWidget {
   final String title;
   final String filePath;
+  final bool isPreviewOnly;
   final VoidCallback? onSaveGallery;
-  final VoidCallback onOpenSystem;
+  final VoidCallback? onOpenSystem;
   final VoidCallback? onRevealFolder;
 
   const _QuickDropImageViewerPage({
     required this.title,
     required this.filePath,
+    this.isPreviewOnly = false,
     this.onSaveGallery,
-    required this.onOpenSystem,
+    this.onOpenSystem,
     this.onRevealFolder,
   });
 
@@ -1717,38 +1794,66 @@ class _QuickDropImageViewerPage extends StatelessWidget {
           style: const TextStyle(fontSize: 15),
         ),
         actions: [
-          if (onSaveGallery != null)
+          if (!isPreviewOnly && onSaveGallery != null)
             IconButton(
               tooltip: '保存到相册',
               icon: const Icon(Icons.save_alt_rounded),
               onPressed: onSaveGallery,
             ),
-          if (onRevealFolder != null)
+          if (!isPreviewOnly && onRevealFolder != null)
             IconButton(
               tooltip: '打开所在目录',
               icon: const Icon(Icons.folder_open_rounded),
               onPressed: onRevealFolder,
             ),
-          IconButton(
-            tooltip: '系统打开',
-            icon: const Icon(Icons.open_in_new_rounded),
-            onPressed: onOpenSystem,
-          ),
+          if (!isPreviewOnly && onOpenSystem != null)
+            IconButton(
+              tooltip: '系统打开',
+              icon: const Icon(Icons.open_in_new_rounded),
+              onPressed: onOpenSystem,
+            ),
         ],
       ),
-      body: Center(
-        child: InteractiveViewer(
-          minScale: 0.5,
-          maxScale: 5.0,
-          child: Image.file(
-            File(filePath),
-            fit: BoxFit.contain,
-            errorBuilder: (_, _, _) => const Text(
-              '无法加载图片',
-              style: TextStyle(color: Colors.white70),
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          Center(
+            child: InteractiveViewer(
+              minScale: 0.5,
+              maxScale: 5.0,
+              child: Image.file(
+                File(filePath),
+                fit: BoxFit.contain,
+                errorBuilder: (_, _, _) => const Text(
+                  '无法加载图片',
+                  style: TextStyle(color: Colors.white70),
+                ),
+              ),
             ),
           ),
-        ),
+          if (isPreviewOnly)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: MediaQuery.paddingOf(context).bottom + 24,
+              child: Center(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.68),
+                    borderRadius: BorderRadius.circular(99),
+                    border: Border.all(
+                      color: Colors.white.withValues(alpha: 0.18),
+                    ),
+                  ),
+                  child: const Text(
+                    '原图已删除 · 当前为历史预览图',
+                    style: TextStyle(color: Colors.white70, fontSize: 12),
+                  ),
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }

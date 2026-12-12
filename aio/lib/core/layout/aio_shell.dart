@@ -52,6 +52,7 @@ class _AioShellState extends State<AioShell>
   late final CurvedAnimation _tabFadeAnim;
   DateTime? _lastForegroundScanAt;
   DateTime? _lastBackPressedAt;
+  bool _sharePickerOpen = false;
 
   @override
   void initState() {
@@ -297,6 +298,10 @@ class _AioShellState extends State<AioShell>
 
   void _handleExternalShare(QuickDropIncomingShare share) {
     if (!mounted || share.isEmpty) return;
+    if (_sharePickerOpen && Navigator.of(context).canPop()) {
+      Navigator.of(context).pop();
+    }
+    _sharePickerOpen = true;
     QuickDropPickerSheet.show(
       context,
       sync: widget.sync,
@@ -306,7 +311,9 @@ class _AioShellState extends State<AioShell>
       },
       text: share.text,
       filePaths: share.files,
-    );
+    ).whenComplete(() {
+      _sharePickerOpen = false;
+    });
   }
 
   Widget _buildSyncStatusBadge(BuildContext context, {required bool compact}) {

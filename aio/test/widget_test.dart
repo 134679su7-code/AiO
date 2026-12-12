@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -17,6 +18,7 @@ import 'package:aio/features/music/mini_player_bar.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/music/music_playlist_dialogs.dart';
 import 'package:aio/features/music/reader_music_strip.dart';
+import 'package:aio/features/sync/drop_thumb_cache.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/sync/sync_queue_sheet.dart';
 import 'package:aio/features/sync/sync_ring_button.dart';
@@ -1248,7 +1250,7 @@ void main() {
     // 1. Default tab is 互传 with target device chips & both drop cards rendered cleanly
     expect(find.text('互联中心'), findsOneWidget);
     expect(find.text('互传'), findsOneWidget);
-    expect(find.text('书库同步'), findsOneWidget);
+    expect(find.text('同步'), findsOneWidget);
     expect(find.text('全部设备'), findsOneWidget);
     expect(find.text('手机 1'), findsOneWidget);
     expect(find.text('平板 1'), findsOneWidget);
@@ -1257,8 +1259,8 @@ void main() {
     expect(find.text('P2P'), findsOneWidget);
     expect(find.text('复制'), findsOneWidget);
 
-    // 2. Switch to 书库同步 tab cleanly
-    await tester.tap(find.text('书库同步'));
+    // 2. Switch to 同步 tab cleanly
+    await tester.tap(find.text('同步'));
     await tester.pumpAndSettle();
     expect(find.text('所有内容均已同步完成'), findsOneWidget);
 
@@ -1272,5 +1274,101 @@ void main() {
     expect(find.text('收到来自 手机 1 的图片'), findsNothing);
 
     sync.dispose();
+  });
+
+  testWidgets('v41 Quick Drop lazy file check marks missing file as 已删除 and DropDeletedStore persists', (tester) async {
+    final tmpDir = Directory.systemTemp.createTempSync('aio_drop_del_test_');
+    try {
+      DropDeletedStore.save(tmpDir.path, {'drp_old'});
+      expect(DropDeletedStore.load(tmpDir.path), contains('drp_old'));
+
+      final appState = AioAppState();
+      final sync = SyncController(appState);
+      final missingPath = '${tmpDir.path}${Platform.pathSeparator}gone_report.pdf';
+      sync.status = SyncStatusSnapshot(
+        running: true,
+        phase: 'idle',
+        wsConnected: true,
+        nodeId: 'node_pc',
+        irohSecretKeyHex: '',
+        activeTransfer: null,
+        lastError: null,
+        warning: null,
+        lastSyncMs: 0,
+        devices: const [],
+        pendingOfflineItems: const [],
+        transferTasks: const [],
+        dropItems: [
+          DropTransferItem(
+            dropId: 'drp_missing_1',
+            direction: 'incoming',
+            kind: 'file',
+            title: 'gone_report.pdf',
+            textContent: null,
+            localPath: missingPath,
+            fromDeviceId: 'dev_phone',
+            fromDeviceName: '手机 1',
+            targetDeviceIds: const ['dev_pc'],
+            targetDeviceNames: const ['电脑 1'],
+            ackedDeviceIds: const ['dev_pc'],
+            state: 'completed',
+            transferredBytes: BigInt.from(4096),
+            totalBytes: BigInt.from(4096),
+            speedBps: BigInt.zero,
+            routeKind: 'direct',
+            error: null,
+            createdAtMs: 1700000000000,
+            updatedAtMs: 1700000001000,
+          ),
+        ],
+        latestIncomingDropSeq: BigInt.one,
+        libraryChangedSeq: BigInt.zero,
+        remoteStateRevision: BigInt.zero,
+        remoteStateJson: null,
+        activeDownloadCount: 0,
+        activeUploadCount: 0,
+        downloadDoneBytes: BigInt.zero,
+        downloadTotalBytes: BigInt.zero,
+        downloadRouteKind: '',
+        uploadDoneBytes: BigInt.zero,
+        uploadTotalBytes: BigInt.zero,
+        uploadRouteKind: '',
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AioTheme.dark(),
+          home: Scaffold(
+            body: SyncQueueSheet(
+              appState: appState,
+              sync: sync,
+              onOpenSettings: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Initially renders as normal completed item with 打开 button (no eager stat blocking build)
+      expect(find.text('gone_report.pdf'), findsOneWidget);
+      expect(find.text('已接收'), findsOneWidget);
+      expect(find.text('打开'), findsOneWidget);
+
+      // Tapping 打开 lazily checks disk -> missing -> refreshes badge to 已删除
+      await tester.tap(find.text('打开'));
+      await tester.pumpAndSettle();
+      expect(sync.isDropFileDeleted('drp_missing_1'), isTrue);
+      expect(find.text('已删除'), findsOneWidget);
+      expect(find.text('原文件已删除（保留记录）'), findsOneWidget);
+
+      // Drain toast auto-dismiss timer cleanly before ending widget test
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pumpAndSettle();
+      sync.dispose();
+    } finally {
+      if (tmpDir.existsSync()) {
+        tmpDir.deleteSync(recursive: true);
+      }
+    }
   });
 }

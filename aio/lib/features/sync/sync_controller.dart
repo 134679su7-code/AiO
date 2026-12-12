@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/window_chrome.dart';
+import 'package:aio/features/sync/drop_thumb_cache.dart';
 import 'package:aio/src/rust/api/sync.dart' as rust_sync;
 
 class SyncController extends ChangeNotifier with WidgetsBindingObserver {
@@ -55,6 +56,8 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
   bool _reconcilingAutoName = false;
   DateTime? _lastNetEventAt;
   String? revokedNotice;
+  final Set<String> _deletedDropIds = <String>{};
+  bool _disposed = false;
 
   /// Fired whenever a brand-new incoming Quick Drop (text, image, or file) completes.
   void Function(rust_sync.DropTransferItem item)? onIncomingDropReceived;
@@ -88,6 +91,83 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
 
   List<rust_sync.SyncTransferItem> get transferTasks => status.transferTasks;
   List<rust_sync.DropTransferItem> get dropItems => status.dropItems;
+  bool isDropFileDeleted(String dropId) => _deletedDropIds.contains(dropId);
+  File? dropThumbFile(String dropId) =>
+      DropThumbCache.existingThumbFile(appState.configDirPath, dropId);
+
+  void markDropFileDeleted(String dropId) {
+    if (dropId.isEmpty) return;
+    if (_deletedDropIds.add(dropId)) {
+      DropDeletedStore.save(appState.configDirPath, _deletedDropIds);
+      notifyListeners();
+    }
+  }
+
+  void unmarkDropFileDeleted(String dropId) {
+    if (dropId.isEmpty) return;
+    if (_deletedDropIds.remove(dropId)) {
+      DropDeletedStore.save(appState.configDirPath, _deletedDropIds);
+      notifyListeners();
+    }
+  }
+
+  /// Lazily verifies whether the local file referenced by [item] still exists on disk.
+  /// If missing, immediately updates its persisted state to "已删除" and returns `false`.
+  bool verifyDropFileExistsOrMarkDeleted(
+    rust_sync.DropTransferItem item,
+  ) {
+    final path = item.localPath;
+    if (path == null || path.isEmpty) {
+      markDropFileDeleted(item.dropId);
+      return false;
+    }
+    final exists = File(path).existsSync();
+    if (exists) {
+      unmarkDropFileDeleted(item.dropId);
+      return true;
+    }
+    markDropFileDeleted(item.dropId);
+    return false;
+  }
+
+  void _scheduleDropThumbnails(List<rust_sync.DropTransferItem> items) {
+    final configDir = appState.configDirPath;
+    if (configDir.isEmpty || items.isEmpty) return;
+    for (final item in items) {
+      if (item.kind != 'image') continue;
+      final path = item.localPath;
+      if (path == null || path.isEmpty) continue;
+      if (DropThumbCache.existingThumbFile(configDir, item.dropId) != null) {
+        continue;
+      }
+      unawaited(
+        DropThumbCache.ensureThumbnail(
+          configDir: configDir,
+          dropId: item.dropId,
+          sourcePath: path,
+        ).then((created) {
+          if (created && !_disposed) {
+            notifyListeners();
+          }
+        }),
+      );
+    }
+  }
+
+  /// Immediately reconciles disk + Rust global Quick Drop history into [status]
+  /// so opening `互联中心` never renders stale or missing records.
+  void refreshDropHistoryNow() {
+    final configDir = appState.configDirPath;
+    try {
+      if (configDir.isNotEmpty) {
+        rust_sync.syncLoadDropHistory(configDir: configDir);
+      }
+      final next = rust_sync.syncGetStatus();
+      _applyStatus(next);
+      _scheduleDropThumbnails(next.dropItems);
+      notifyListeners();
+    } catch (_) {}
+  }
   int get activeDropCount => status.dropItems
       .where((d) => d.state == 'waiting' || d.state == 'transferring')
       .length;
@@ -183,16 +263,17 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       });
     }
     _lastAppliedRemoteRev = appState.device.lastAppliedStateRevision;
-    // Preload persisted Quick Drop history so received items remain accessible even offline
+    // Preload persisted Quick Drop history & lazy deleted-file markers so records work offline too
     if (appState.configDirPath.isNotEmpty) {
+      _deletedDropIds
+        ..clear()
+        ..addAll(DropDeletedStore.load(appState.configDirPath));
       try {
-        final loaded = rust_sync.syncLoadDropHistory(
-          configDir: appState.configDirPath,
-        );
-        if (loaded.isNotEmpty && status.dropItems.isEmpty) {
-          status = rust_sync.syncGetStatus();
-          notifyListeners();
-        }
+        rust_sync.syncLoadDropHistory(configDir: appState.configDirPath);
+        final snap = rust_sync.syncGetStatus();
+        _applyStatus(snap);
+        _scheduleDropThumbnails(snap.dropItems);
+        notifyListeners();
       } catch (_) {}
     }
     if (appState.device.syncEnabled && appState.device.hasCloudConfig) {
@@ -488,8 +569,12 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void triggerNow() {
-    if (!status.running) return;
+    if (!status.running) {
+      refreshDropHistoryNow();
+      return;
+    }
     rust_sync.syncTriggerNow();
+    refreshDropHistoryNow();
     _pollOnce();
   }
 
@@ -520,6 +605,27 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       targetDeviceIds: targetDeviceIds,
       absPaths: absPaths,
     );
+    // Persist sender-side lightweight image preview thumbnails right away while source/cache files exist
+    final configDir = appState.configDirPath;
+    if (configDir.isNotEmpty) {
+      final thumbJobs = <Future<bool>>[];
+      for (final item in items) {
+        if (item.kind == 'image' &&
+            item.localPath != null &&
+            item.localPath!.isNotEmpty) {
+          thumbJobs.add(
+            DropThumbCache.ensureThumbnail(
+              configDir: configDir,
+              dropId: item.dropId,
+              sourcePath: item.localPath!,
+            ),
+          );
+        }
+      }
+      if (thumbJobs.isNotEmpty) {
+        await Future.wait(thumbJobs);
+      }
+    }
     _applyStatus(rust_sync.syncGetStatus());
     notifyListeners();
     return items;
@@ -527,6 +633,10 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> cancelDrop(String dropId) async {
     await rust_sync.syncDropCancel(dropId: dropId);
+    DropThumbCache.forgetThumb(appState.configDirPath, dropId: dropId);
+    if (_deletedDropIds.remove(dropId)) {
+      DropDeletedStore.save(appState.configDirPath, _deletedDropIds);
+    }
     _applyStatus(rust_sync.syncGetStatus());
     notifyListeners();
   }
@@ -536,7 +646,21 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       configDir: appState.configDirPath,
       dropId: dropId,
     );
-    _applyStatus(rust_sync.syncGetStatus());
+    final next = rust_sync.syncGetStatus();
+    DropThumbCache.forgetThumb(appState.configDirPath, dropId: dropId);
+    if (dropId != null && dropId.isNotEmpty) {
+      if (_deletedDropIds.remove(dropId)) {
+        DropDeletedStore.save(appState.configDirPath, _deletedDropIds);
+      }
+    } else {
+      final remainingIds = next.dropItems.map((e) => e.dropId).toSet();
+      final before = _deletedDropIds.length;
+      _deletedDropIds.retainAll(remainingIds);
+      if (_deletedDropIds.length != before) {
+        DropDeletedStore.save(appState.configDirPath, _deletedDropIds);
+      }
+    }
+    _applyStatus(next);
     notifyListeners();
   }
 
@@ -573,6 +697,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     _applyStatus(snap);
     _lastLibrarySeq = snap.libraryChangedSeq;
     _lastIncomingDropSeq = snap.latestIncomingDropSeq;
+    _scheduleDropThumbnails(snap.dropItems);
 
     // Persist newly generated stable Ed25519 iroh identity key locally
     if (snap.irohSecretKeyHex.isNotEmpty &&
@@ -594,7 +719,14 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _pollOnce() async {
-    final next = rust_sync.syncGetStatus();
+    if (_disposed) return;
+    late final rust_sync.SyncStatusSnapshot next;
+    try {
+      next = rust_sync.syncGetStatus();
+    } catch (_) {
+      return;
+    }
+    final dropsChanged = _dropsChanged(status.dropItems, next.dropItems);
     final changed = next.running != status.running ||
         next.phase != status.phase ||
         next.wsConnected != status.wsConnected ||
@@ -617,9 +749,17 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
         next.uploadRouteKind != status.uploadRouteKind ||
         _devicesStateChanged(status.devices, next.devices) ||
         _transfersChanged(status.transferTasks, next.transferTasks) ||
-        _dropsChanged(status.dropItems, next.dropItems);
+        dropsChanged;
 
     _applyStatus(next);
+
+    // Notify listeners IMMEDIATELY before any async scan/merge/callback so UI never stalls or drops updates!
+    if (changed) {
+      notifyListeners();
+    }
+    if (dropsChanged || next.latestIncomingDropSeq > _lastIncomingDropSeq) {
+      _scheduleDropThumbnails(next.dropItems);
+    }
 
     // If this device was revoked/deregistered by another device, shut down cleanly without zombie reconnect
     if (next.phase == 'revoked' && appState.device.syncEnabled) {
@@ -631,7 +771,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       await appState.updateDevice(
         appState.device.copyWith(syncEnabled: false),
       );
-      notifyListeners();
+      if (!_disposed) notifyListeners();
       return;
     }
 
@@ -664,7 +804,9 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
         }
       }
       if (newestIncoming != null) {
-        onIncomingDropReceived?.call(newestIncoming);
+        try {
+          onIncomingDropReceived?.call(newestIncoming);
+        } catch (_) {}
       }
     }
 
@@ -674,6 +816,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       _suppressScanTrigger = true;
       try {
         await appState.scanLibrary();
+      } catch (_) {
       } finally {
         _suppressScanTrigger = false;
       }
@@ -683,19 +826,17 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     final remoteRev = next.remoteStateRevision.toInt();
     if (remoteRev > _lastAppliedRemoteRev && next.remoteStateJson != null) {
       _lastAppliedRemoteRev = remoteRev;
-      await appState.mergeRemoteGlobalSyncBundleJson(
-        next.remoteStateJson!,
-        remoteRev,
-      );
+      try {
+        await appState.mergeRemoteGlobalSyncBundleJson(
+          next.remoteStateJson!,
+          remoteRev,
+        );
+      } catch (_) {}
     }
 
     // 3. Auto-number device name by type & registration order (电脑 1 / 手机 1 / 平板 1 / 平板 2) unless user customized it
     if (next.devices.isNotEmpty && !appState.device.deviceNameCustomized) {
       unawaited(_reconcileAutoDeviceName(next.devices));
-    }
-
-    if (changed) {
-      notifyListeners();
     }
   }
 
@@ -706,12 +847,16 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     if (a.length != b.length) return true;
     for (var i = 0; i < a.length; i++) {
       if (a[i].dropId != b[i].dropId ||
+          a[i].direction != b[i].direction ||
+          a[i].title != b[i].title ||
+          a[i].localPath != b[i].localPath ||
           a[i].state != b[i].state ||
           a[i].transferredBytes != b[i].transferredBytes ||
           a[i].totalBytes != b[i].totalBytes ||
           a[i].speedBps != b[i].speedBps ||
           a[i].routeKind != b[i].routeKind ||
           a[i].ackedDeviceIds.length != b[i].ackedDeviceIds.length ||
+          a[i].targetDeviceNames.length != b[i].targetDeviceNames.length ||
           a[i].error != b[i].error ||
           a[i].updatedAtMs != b[i].updatedAtMs) {
         return true;
@@ -821,6 +966,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _disposed = true;
     if (Platform.isAndroid) {
       _netChannel.setMethodCallHandler(null);
     } else if (Platform.isWindows) {

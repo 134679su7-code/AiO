@@ -260,7 +260,6 @@ struct ActiveSession {
     reconnect_notify: Arc<Notify>,
     device_name_lock: Arc<Mutex<String>>,
     manifest_lock: Arc<Mutex<LocalManifestFile>>,
-    drop_history_lock: Arc<Mutex<Vec<DropTransferItem>>>,
     download_tracker: Arc<Mutex<DownloadTracker>>,
     endpoint: Endpoint,
     conn_pool: p2p::PeerConnPool,
@@ -284,8 +283,16 @@ impl ActiveSession {
     }
 }
 
+#[derive(Default)]
+struct GlobalDropHistory {
+    config_dir: String,
+    items: Vec<DropTransferItem>,
+    loaded: bool,
+}
+
 static ACTIVE_SESSION: OnceLock<Mutex<Option<Arc<ActiveSession>>>> = OnceLock::new();
 static LATEST_STATUS: OnceLock<Mutex<SyncStatusSnapshot>> = OnceLock::new();
+static GLOBAL_DROP_HISTORY: OnceLock<Mutex<GlobalDropHistory>> = OnceLock::new();
 
 fn session_slot() -> &'static Mutex<Option<Arc<ActiveSession>>> {
     ACTIVE_SESSION.get_or_init(|| Mutex::new(None))
@@ -295,6 +302,18 @@ fn status_slot() -> &'static Mutex<SyncStatusSnapshot> {
     LATEST_STATUS.get_or_init(|| Mutex::new(SyncStatusSnapshot::default()))
 }
 
+fn drop_history_slot() -> &'static Mutex<GlobalDropHistory> {
+    GLOBAL_DROP_HISTORY.get_or_init(|| Mutex::new(GlobalDropHistory::default()))
+}
+
+fn is_current_session(session: &Arc<ActiveSession>) -> bool {
+    session_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|cur| Arc::ptr_eq(cur, session)))
+        .unwrap_or(false)
+}
+
 fn update_status<F: FnOnce(&mut SyncStatusSnapshot)>(f: F) {
     if let Ok(mut guard) = status_slot().lock() {
         f(&mut guard);
@@ -302,10 +321,24 @@ fn update_status<F: FnOnce(&mut SyncStatusSnapshot)>(f: F) {
 }
 
 pub fn get_status() -> SyncStatusSnapshot {
-    status_slot()
+    let mut snap = status_slot()
         .lock()
         .map(|g| g.clone())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if snap.drop_items.is_empty() {
+        if let Ok(hist) = drop_history_slot().lock() {
+            if !hist.items.is_empty() {
+                let recovered = hist.items.clone();
+                drop(hist);
+                publish_drop_items_to_status(&recovered);
+                snap = status_slot()
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or(snap);
+            }
+        }
+    }
+    snap
 }
 
 #[derive(Debug, Clone)]
@@ -868,12 +901,11 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
         p2p::cleanup_stale_tmp(Path::new(&config_for_rt.library_root));
         let manifest = load_local_manifest(&config_for_rt.config_dir);
         let manifest_lock = Arc::new(Mutex::new(manifest));
-        let drop_history = quick_drop::load_drop_history(&config_for_rt.config_dir);
+        let drop_history = sync_global_drop_history_from_disk(&config_for_rt.config_dir);
         quick_drop::cleanup_orphan_outbox_blobs(
             Path::new(&config_for_rt.library_root),
             &drop_history,
         );
-        let drop_history_lock = Arc::new(Mutex::new(drop_history.clone()));
 
         update_status(|s| {
             s.running = true;
@@ -908,7 +940,6 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
             reconnect_notify,
             device_name_lock,
             manifest_lock,
-            drop_history_lock,
             download_tracker,
             endpoint: endpoint.clone(),
             conn_pool: p2p::new_conn_pool(),
@@ -1131,14 +1162,25 @@ fn publish_drop_items_to_status(items: &[DropTransferItem]) {
     let mut sorted = items.to_vec();
     quick_drop::sort_and_trim_history(&mut sorted);
     update_status(|s| {
-        // Preserve any transient incoming waiting/transferring items not yet persisted in history
         let mut merged = sorted;
+        // Preserve transient incoming waiting/transferring items AND live outgoing upload progress
         for existing in &s.drop_items {
             if existing.direction == "incoming"
                 && (existing.state == "waiting" || existing.state == "transferring")
                 && !merged.iter().any(|m| m.drop_id == existing.drop_id)
             {
                 merged.push(existing.clone());
+            } else if existing.direction == "outgoing" && existing.state == "transferring" {
+                if let Some(m) = merged.iter_mut().find(|m| m.drop_id == existing.drop_id) {
+                    if m.state == "waiting" {
+                        m.state = "transferring".to_string();
+                        m.transferred_bytes = existing.transferred_bytes.max(m.transferred_bytes);
+                        m.speed_bps = existing.speed_bps;
+                        if !existing.route_kind.is_empty() {
+                            m.route_kind = existing.route_kind.clone();
+                        }
+                    }
+                }
             }
         }
         quick_drop::sort_and_trim_history(&mut merged);
@@ -1146,18 +1188,108 @@ fn publish_drop_items_to_status(items: &[DropTransferItem]) {
     });
 }
 
-pub fn load_drop_history_snapshot(config_dir: &str) -> Vec<DropTransferItem> {
-    let running_items = get_status().drop_items;
-    if !running_items.is_empty() {
-        return running_items;
-    }
-    let loaded = quick_drop::load_drop_history(config_dir);
-    update_status(|s| {
-        if s.drop_items.is_empty() && !loaded.is_empty() {
-            s.drop_items = loaded.clone();
+/// Loads `drop_history.json` into the process-wide store, merging with any in-memory entries
+/// (never wiping memory on transient Windows file read locks) and publishing to `LATEST_STATUS`.
+fn sync_global_drop_history_from_disk(config_dir: &str) -> Vec<DropTransferItem> {
+    let trimmed = config_dir.trim();
+    let Ok(mut store) = drop_history_slot().lock() else {
+        return Vec::new();
+    };
+    if !trimmed.is_empty() {
+        let switching_dir = !store.config_dir.is_empty() && store.config_dir != trimmed;
+        match quick_drop::load_drop_history_strict(trimmed) {
+            Ok(Some(disk_items)) => {
+                if switching_dir || !store.loaded {
+                    store.items = if switching_dir {
+                        disk_items
+                    } else {
+                        quick_drop::merge_drop_histories(&store.items, &disk_items)
+                    };
+                } else if !disk_items.is_empty() {
+                    store.items = quick_drop::merge_drop_histories(&store.items, &disk_items);
+                }
+                store.config_dir = trimmed.to_string();
+                store.loaded = true;
+            }
+            Ok(None) => {
+                if switching_dir {
+                    store.items.clear();
+                }
+                store.config_dir = trimmed.to_string();
+                store.loaded = true;
+            }
+            Err(_) => {
+                // Transient read lock on Windows: keep existing in-memory history intact!
+                if store.config_dir.is_empty() {
+                    store.config_dir = trimmed.to_string();
+                }
+            }
         }
-    });
-    loaded
+    }
+    let snapshot = store.items.clone();
+    drop(store);
+    publish_drop_items_to_status(&snapshot);
+    snapshot
+}
+
+/// Atomically mutates the process-wide Quick Drop history under one mutex, persists it to disk,
+/// and publishes it to `LATEST_STATUS`.
+fn mutate_global_drop_history<F>(config_dir: &str, mutator: F) -> Vec<DropTransferItem>
+where
+    F: FnOnce(&mut Vec<DropTransferItem>) -> bool,
+{
+    let trimmed = config_dir.trim();
+    let Ok(mut store) = drop_history_slot().lock() else {
+        return Vec::new();
+    };
+    if !trimmed.is_empty() && (!store.loaded || store.config_dir != trimmed) {
+        let switching_dir = !store.config_dir.is_empty() && store.config_dir != trimmed;
+        if let Ok(Some(disk_items)) = quick_drop::load_drop_history_strict(trimmed) {
+            store.items = if switching_dir {
+                disk_items
+            } else {
+                quick_drop::merge_drop_histories(&store.items, &disk_items)
+            };
+        } else if switching_dir {
+            store.items.clear();
+        }
+        store.config_dir = trimmed.to_string();
+        store.loaded = true;
+    }
+    let effective_dir = if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else {
+        store.config_dir.clone()
+    };
+    let dirty = mutator(&mut store.items);
+    quick_drop::sort_and_trim_history(&mut store.items);
+    let snapshot = store.items.clone();
+    if dirty && !effective_dir.is_empty() {
+        quick_drop::save_drop_history(&effective_dir, &snapshot);
+    }
+    drop(store);
+    if dirty {
+        publish_drop_items_to_status(&snapshot);
+    }
+    snapshot
+}
+
+fn has_completed_drop_in_history(drop_id: &str) -> bool {
+    drop_history_slot()
+        .lock()
+        .ok()
+        .map(|store| {
+            store
+                .items
+                .iter()
+                .any(|x| x.drop_id == drop_id && x.state == "completed")
+        })
+        .unwrap_or(false)
+}
+
+pub fn load_drop_history_snapshot(config_dir: &str) -> Vec<DropTransferItem> {
+    sync_global_drop_history_from_disk(config_dir);
+    get_status().drop_items
 }
 
 fn current_device_name(session: &ActiveSession) -> String {
@@ -1300,12 +1432,11 @@ pub fn drop_send_text(target_device_ids: Vec<String>, text: String) -> Result<Dr
         updated_at_ms: now,
     };
 
-    if let Ok(mut hist) = session.drop_history_lock.lock() {
+    mutate_global_drop_history(&session.config.config_dir, |hist| {
         hist.retain(|x| x.drop_id != item.drop_id);
         hist.insert(0, item.clone());
-        quick_drop::save_drop_history(&session.config.config_dir, &hist);
-        publish_drop_items_to_status(&hist);
-    }
+        true
+    });
     session.drop_notify.notify_one();
     Ok(item)
 }
@@ -1431,12 +1562,11 @@ pub fn drop_send_files(
             updated_at_ms: now,
         };
 
-        if let Ok(mut hist) = session.drop_history_lock.lock() {
+        mutate_global_drop_history(&session.config.config_dir, |hist| {
             hist.retain(|x| x.drop_id != item.drop_id);
             hist.insert(0, item.clone());
-            quick_drop::save_drop_history(&session.config.config_dir, &hist);
-            publish_drop_items_to_status(&hist);
-        }
+            true
+        });
         created_items.push(item);
     }
 
@@ -1474,11 +1604,12 @@ pub fn drop_cancel(drop_id: String) -> Result<bool> {
         });
 
         quick_drop::remove_outbox_blob(Path::new(&session.config.library_root), &clean_id);
-        if let Ok(mut hist) = session.drop_history_lock.lock() {
+        quick_drop::remove_drop_thumb(&session.config.config_dir, &clean_id);
+        mutate_global_drop_history(&session.config.config_dir, |hist| {
+            let before = hist.len();
             hist.retain(|x| x.drop_id != clean_id);
-            quick_drop::save_drop_history(&session.config.config_dir, &hist);
-            publish_drop_items_to_status(&hist);
-        }
+            hist.len() != before
+        });
         update_status(|s| {
             s.drop_items.retain(|x| x.drop_id != clean_id);
         });
@@ -1497,30 +1628,30 @@ pub fn drop_clear_history(config_dir: &str, drop_id: Option<String>) -> bool {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let session = session_slot().lock().ok().and_then(|s| s.clone());
-    if let Some(sess) = session {
-        if let Ok(mut hist) = sess.drop_history_lock.lock() {
-            if let Some(ref tid) = target {
-                hist.retain(|x| {
-                    x.drop_id != *tid || x.state == "waiting" || x.state == "transferring"
-                });
-            } else {
-                hist.retain(|x| x.state == "waiting" || x.state == "transferring");
-            }
-            quick_drop::save_drop_history(&sess.config.config_dir, &hist);
-            publish_drop_items_to_status(&hist);
-            return true;
-        }
+    let effective_dir = if !config_dir.trim().is_empty() {
+        config_dir.trim().to_string()
+    } else {
+        session_slot()
+            .lock()
+            .ok()
+            .and_then(|s| s.as_ref().map(|sess| sess.config.config_dir.clone()))
+            .unwrap_or_default()
+    };
+
+    if let Some(ref tid) = target {
+        quick_drop::remove_drop_thumb(&effective_dir, tid);
     }
 
-    let mut disk_hist = quick_drop::load_drop_history(config_dir);
-    if let Some(ref tid) = target {
-        disk_hist.retain(|x| x.drop_id != *tid);
-    } else {
-        disk_hist.retain(|x| x.state == "waiting" || x.state == "transferring");
-    }
-    quick_drop::save_drop_history(config_dir, &disk_hist);
-    publish_drop_items_to_status(&disk_hist);
+    mutate_global_drop_history(&effective_dir, |hist| {
+        if let Some(ref tid) = target {
+            hist.retain(|x| {
+                x.drop_id != *tid || x.state == "waiting" || x.state == "transferring"
+            });
+        } else {
+            hist.retain(|x| x.state == "waiting" || x.state == "transferring");
+        }
+        true
+    });
     true
 }
 
@@ -1823,6 +1954,9 @@ async fn perform_drop_cycle(
     session: &Arc<ActiveSession>,
     trusted_peers: &Arc<RwLock<HashSet<String>>>,
 ) -> Result<()> {
+    if !is_current_session(session) {
+        return Ok(());
+    }
     let cfg = &session.config;
     let lib_root = PathBuf::from(&cfg.library_root);
 
@@ -1832,6 +1966,10 @@ async fn perform_drop_cycle(
         .header("Authorization", format!("Bearer {}", session.auth_token))
         .send()
         .await?;
+
+    if !is_current_session(session) {
+        return Ok(());
+    }
 
     // Gracefully skip if connected to an older coordinator (< v0.4.0) without drop endpoints.
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
@@ -1873,65 +2011,60 @@ async fn perform_drop_cycle(
 
     // 1. Reconcile outgoing drops: sync ACKs & auto-purge outbox blobs once server purges completed drops!
     let mut missing_blob_cancels: Vec<String> = Vec::new();
-    {
-        if let Ok(mut hist) = session.drop_history_lock.lock() {
-            let mut dirty = false;
-            let now = util::now_ms();
-            for item in hist.iter_mut() {
-                if item.direction != "outgoing"
-                    || (item.state != "waiting" && item.state != "transferring")
+    mutate_global_drop_history(&cfg.config_dir, |hist| {
+        let mut dirty = false;
+        let now = util::now_ms();
+        for item in hist.iter_mut() {
+            if item.direction != "outgoing"
+                || (item.state != "waiting" && item.state != "transferring")
+            {
+                continue;
+            }
+            if let Some(srv) = server_map.get(&item.drop_id) {
+                let next_names: Vec<String> = srv
+                    .target_device_ids
+                    .iter()
+                    .map(|id| {
+                        device_name_map
+                            .get(id)
+                            .cloned()
+                            .unwrap_or_else(|| "其他设备".to_string())
+                    })
+                    .collect();
+                if item.acked_device_ids != srv.acked_device_ids
+                    || item.target_device_ids != srv.target_device_ids
                 {
-                    continue;
-                }
-                if let Some(srv) = server_map.get(&item.drop_id) {
-                    let next_names: Vec<String> = srv
-                        .target_device_ids
-                        .iter()
-                        .map(|id| {
-                            device_name_map
-                                .get(id)
-                                .cloned()
-                                .unwrap_or_else(|| "其他设备".to_string())
-                        })
-                        .collect();
-                    if item.acked_device_ids != srv.acked_device_ids
-                        || item.target_device_ids != srv.target_device_ids
-                    {
-                        item.acked_device_ids = srv.acked_device_ids.clone();
-                        item.target_device_ids = srv.target_device_ids.clone();
-                        item.target_device_names = next_names;
-                        item.updated_at_ms = now;
-                        dirty = true;
-                    }
-                    // Guard against manually deleted outbox blob on disk
-                    if item.kind != "text"
-                        && !quick_drop::outbox_abs_path(&lib_root, &item.drop_id).is_file()
-                    {
-                        item.state = "failed".to_string();
-                        item.error = Some("本地暂存文件已被清理，请重新发送".to_string());
-                        item.updated_at_ms = now;
-                        missing_blob_cancels.push(item.drop_id.clone());
-                        dirty = true;
-                    }
-                } else {
-                    // Server purged this drop -> every target device confirmed receipt!
-                    // Immediately delete our local outbox copy so zero duplicate disk space remains.
-                    quick_drop::remove_outbox_blob(&lib_root, &item.drop_id);
-                    item.state = "completed".to_string();
-                    item.transferred_bytes = item.total_bytes;
-                    item.acked_device_ids = item.target_device_ids.clone();
-                    item.speed_bps = 0;
-                    item.error = None;
+                    item.acked_device_ids = srv.acked_device_ids.clone();
+                    item.target_device_ids = srv.target_device_ids.clone();
+                    item.target_device_names = next_names;
                     item.updated_at_ms = now;
                     dirty = true;
                 }
-            }
-            if dirty {
-                quick_drop::save_drop_history(&cfg.config_dir, &hist);
-                publish_drop_items_to_status(&hist);
+                // Guard against manually deleted outbox blob on disk
+                if item.kind != "text"
+                    && !quick_drop::outbox_abs_path(&lib_root, &item.drop_id).is_file()
+                {
+                    item.state = "failed".to_string();
+                    item.error = Some("本地暂存文件已被清理，请重新发送".to_string());
+                    item.updated_at_ms = now;
+                    missing_blob_cancels.push(item.drop_id.clone());
+                    dirty = true;
+                }
+            } else {
+                // Server purged this drop -> every target device confirmed receipt!
+                // Immediately delete our local outbox copy so zero duplicate disk space remains.
+                quick_drop::remove_outbox_blob(&lib_root, &item.drop_id);
+                item.state = "completed".to_string();
+                item.transferred_bytes = item.total_bytes;
+                item.acked_device_ids = item.target_device_ids.clone();
+                item.speed_bps = 0;
+                item.error = None;
+                item.updated_at_ms = now;
+                dirty = true;
             }
         }
-    }
+        dirty
+    });
 
     for cancel_id in missing_blob_cancels {
         let _ = session
@@ -1973,15 +2106,10 @@ async fn perform_drop_cycle(
 
     // 3. Process each incoming drop (inline text immediately, files/images via pooled P2P/Relay)
     for rec in incoming_records {
-        let already_completed = session
-            .drop_history_lock
-            .lock()
-            .ok()
-            .map(|h| {
-                h.iter()
-                    .any(|x| x.drop_id == rec.drop_id && x.state == "completed")
-            })
-            .unwrap_or(false);
+        if !is_current_session(session) {
+            return Ok(());
+        }
+        let already_completed = has_completed_drop_in_history(&rec.drop_id);
         if already_completed {
             ack_drop_on_server(session, &rec.drop_id).await;
             continue;
@@ -2025,12 +2153,11 @@ async fn perform_drop_cycle(
                 updated_at_ms: now,
             };
 
-            if let Ok(mut hist) = session.drop_history_lock.lock() {
+            mutate_global_drop_history(&cfg.config_dir, |hist| {
                 hist.retain(|x| x.drop_id != completed_item.drop_id);
                 hist.insert(0, completed_item);
-                quick_drop::save_drop_history(&cfg.config_dir, &hist);
-                publish_drop_items_to_status(&hist);
-            }
+                true
+            });
             update_status(|s| {
                 s.latest_incoming_drop_seq += 1;
             });
@@ -2194,12 +2321,11 @@ async fn perform_drop_cycle(
                     created_at_ms: rec.created_at_ms,
                     updated_at_ms: util::now_ms(),
                 };
-                if let Ok(mut hist) = session.drop_history_lock.lock() {
+                mutate_global_drop_history(&cfg.config_dir, |hist| {
                     hist.retain(|x| x.drop_id != completed_item.drop_id);
                     hist.insert(0, completed_item);
-                    quick_drop::save_drop_history(&cfg.config_dir, &hist);
-                    publish_drop_items_to_status(&hist);
-                }
+                    true
+                });
                 update_status(|s| {
                     s.latest_incoming_drop_seq += 1;
                 });
