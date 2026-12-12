@@ -1809,8 +1809,10 @@ async fn register_self_on_server(
         .unwrap_or_else(|_| session.config.device_name.clone());
     let enc_name = crypto::encrypt_str(&session.config.family_key, &current_name)
         .map_err(RegisterError::Other)?;
+    let published_addr =
+        p2p::ensure_relay_url(session.endpoint.addr(), Some(&session.config.relay_url));
     let raw_addr_json =
-        serde_json::to_string(&session.endpoint.addr()).map_err(|e| RegisterError::Other(e.into()))?;
+        serde_json::to_string(&published_addr).map_err(|e| RegisterError::Other(e.into()))?;
     let enc_addr_json = crypto::encrypt_str(&session.config.family_key, &raw_addr_json)
         .map_err(RegisterError::Other)?;
     let force_rejoin = session.allow_rejoin_once.swap(false, Ordering::AcqRel);
@@ -1866,10 +1868,20 @@ fn build_ws_url(server_url: &str, token: &str, device_id: &str) -> String {
 
 async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Receiver<bool>) {
     let mut backoff_secs = 2u64;
+    let mut has_connected_once = false;
 
     loop {
         if *shutdown_rx.borrow() {
             break;
+        }
+
+        // On reconnect (e.g. after Android Doze, VPN toggle, or VPS relay restart),
+        // flush stale QUIC pool entries and kick iroh to re-establish its relay/NAT socket
+        // BEFORE publishing our EndpointAddr so peers can immediately reach us.
+        if has_connected_once {
+            p2p::clear_conn_pool(&session.conn_pool).await;
+            session.endpoint.network_change().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), session.endpoint.online()).await;
         }
 
         // Always register before opening WS so server immediately flips `online = true`
@@ -1907,6 +1919,7 @@ async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Recei
         match tokio_tungstenite::connect_async(&ws_url).await {
             Ok((ws_stream, _)) => {
                 backoff_secs = 2;
+                has_connected_once = true;
                 update_status(|s| {
                     s.ws_connected = true;
                     s.last_error = None;
@@ -2419,6 +2432,7 @@ async fn perform_drop_cycle(
             &session.endpoint,
             &session.conn_pool,
             sender_addr,
+            Some(cfg.relay_url.as_str()),
             &lib_root,
             &remote_rel,
             &final_dest,
@@ -2791,8 +2805,9 @@ async fn perform_sync_cycle(
         let ep = session.endpoint.clone();
         let pool = session.conn_pool.clone();
         let addr_clone = addr_json.clone();
+        let relay_clone = Some(cfg.relay_url.clone());
         tokio::spawn(async move {
-            p2p::prewarm_peer(ep, pool, addr_clone).await;
+            p2p::prewarm_peer(ep, pool, addr_clone, relay_clone).await;
         });
     }
 
@@ -3189,6 +3204,7 @@ async fn perform_sync_cycle(
                 &session.endpoint,
                 &session.conn_pool,
                 peer_addr_json,
+                Some(cfg.relay_url.as_str()),
                 &lib_root,
                 &meta.rel_path,
                 &item.content_hash,
@@ -3327,7 +3343,7 @@ async fn perform_sync_cycle(
                 .online_holders
                 .iter()
                 .all(|(h_id, _, _)| dead_peers.contains(h_id));
-            let err_text = last_err_msg.unwrap_or_else(|| "对端响应超时，点击重试".to_string());
+            let err_text = last_err_msg.unwrap_or_else(|| "对端响应超时".to_string());
             if let Ok(mut tr) = session.download_tracker.lock() {
                 tr.lib_active_count = remaining_downloads;
                 tr.lib_total_bytes = batch_download_total.max(batch_download_completed);
@@ -3335,13 +3351,12 @@ async fn perform_sync_cycle(
             apply_download_tracker_to_status(&session.download_tracker);
             update_status(|s| {
                 if let Some(t) = s.transfer_tasks.iter_mut().find(|t| t.item_id == item.item_id) {
-                    if all_dead {
-                        t.state = "offline".to_string();
-                        t.error = Some("发送端已离线，上线后自动续传".to_string());
+                    t.state = "failed".to_string();
+                    t.error = Some(if all_dead {
+                        format!("{}（将自动重试）", err_text)
                     } else {
-                        t.state = "failed".to_string();
-                        t.error = Some(err_text.clone());
-                    }
+                        err_text.clone()
+                    });
                     t.speed_bps = 0;
                     t.updated_at_ms = util::now_ms();
                 }
@@ -3355,6 +3370,18 @@ async fn perform_sync_cycle(
                 holder_names: job.holder_names,
             });
         }
+    }
+
+    // If any online peer failed to respond (stale NAT/relay socket), quietly refresh our own
+    // iroh endpoint sockets once in the background so the next sync cycle recovers immediately.
+    if !dead_peers.is_empty() && is_current_session(session) {
+        let sess_heal = session.clone();
+        tokio::spawn(async move {
+            p2p::clear_conn_pool(&sess_heal.conn_pool).await;
+            sess_heal.endpoint.network_change().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), sess_heal.endpoint.online()).await;
+            let _ = register_self_on_server(&sess_heal).await;
+        });
     }
 
     if let Ok(mut tr) = session.download_tracker.lock() {
@@ -4412,6 +4439,7 @@ mod tests {
                 &ep_b,
                 &pool,
                 &addr_a_json,
+                Some(relay_url.as_str()),
                 &dir_b,
                 "Novels/test_book.txt",
                 &expected_hash,

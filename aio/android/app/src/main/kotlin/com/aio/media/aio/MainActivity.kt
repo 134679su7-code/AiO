@@ -141,23 +141,37 @@ class MainActivity : AudioServiceActivity() {
                         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                         val active = cm?.activeNetwork
                         val caps = if (active != null) cm.getNetworkCapabilities(active) else null
-                        val isWifiOrUnmetered = caps != null && (
-                            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
-                                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-                            )
-                        // Android VPN over home Wi-Fi often flags activeNetwork as metered; check underlying Wi-Fi too
-                        val anyUnmeteredWifi = if (cm != null && caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        if (cm != null && caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                            // Android VPN tun0 interfaces often report NET_CAPABILITY_NOT_METERED even over 5G!
+                            // Inspect real physical underlying networks (excluding VPN) to classify Wi-Fi vs 5G accurately.
                             @Suppress("DEPRECATION")
-                            cm.allNetworks.any { net ->
+                            val physicalCaps = cm.allNetworks.mapNotNull { net ->
                                 val c = cm.getNetworkCapabilities(net)
-                                c != null && c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                                if (c != null && !c.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) c else null
+                            }
+                            val hasUnmeteredPhysical = physicalCaps.any { c ->
+                                (c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                                    c.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) &&
                                     c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                             }
+                            val hasCellularPhysical = physicalCaps.any { c ->
+                                c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                                    c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                            }
+                            val metered = when {
+                                hasUnmeteredPhysical -> false
+                                hasCellularPhysical -> true
+                                else -> cm.isActiveNetworkMetered
+                            }
+                            result.success(metered)
                         } else {
-                            false
+                            val isWifiOrUnmetered = caps != null && (
+                                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                                )
+                            result.success(!isWifiOrUnmetered && cm?.isActiveNetworkMetered == true)
                         }
-                        result.success(!isWifiOrUnmetered && !anyUnmeteredWifi && cm?.isActiveNetworkMetered == true)
                     }
                     "getDeviceType" -> {
                         val sw = resources.configuration.smallestScreenWidthDp
@@ -845,6 +859,27 @@ class MainActivity : AudioServiceActivity() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N || networkCallback != null) return
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
+            private fun computeNetworkSignature(caps: NetworkCapabilities?): String {
+                val activeWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                val activeCell = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
+                val activeVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+                @Suppress("DEPRECATION")
+                val physWifi = cm.allNetworks.any { net ->
+                    val c = cm.getNetworkCapabilities(net)
+                    c != null && !c.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                        c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                        c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                }
+                @Suppress("DEPRECATION")
+                val physCell = cm.allNetworks.any { net ->
+                    val c = cm.getNetworkCapabilities(net)
+                    c != null && !c.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                        c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                        c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                }
+                return "$activeWifi:$activeCell:$activeVpn:$physWifi:$physCell"
+            }
+
             private fun notifyFlutter(force: Boolean = false, signature: String? = null) {
                 if (!force && signature != null && signature == lastNetSignature) return
                 if (signature != null) lastNetSignature = signature
@@ -860,10 +895,7 @@ class MainActivity : AudioServiceActivity() {
 
             override fun onAvailable(network: Network) {
                 val caps = cm.getNetworkCapabilities(network)
-                val sig = caps?.let {
-                    "${it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)}:${it.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)}:${it.hasTransport(NetworkCapabilities.TRANSPORT_VPN)}"
-                }
-                notifyFlutter(force = true, signature = sig)
+                notifyFlutter(force = true, signature = computeNetworkSignature(caps))
             }
 
             override fun onLost(network: Network) {
@@ -872,8 +904,7 @@ class MainActivity : AudioServiceActivity() {
             }
 
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                val sig =
-                    "${caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)}:${caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)}:${caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)}"
+                val sig = computeNetworkSignature(caps)
                 if (sig != lastNetSignature) {
                     notifyFlutter(force = false, signature = sig)
                 }

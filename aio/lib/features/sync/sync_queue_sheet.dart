@@ -472,7 +472,15 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
                 ? 'P2P'
                 : (st.downloadRouteKind == 'relay' ? '中继' : '');
             final tag = [if (spd.isNotEmpty) spd, if (rt.isNotEmpty) rt].join(' ');
-            parts.add(tag.isNotEmpty ? '↓ $tag' : '↓ 下载中');
+            final connecting = downloading != null &&
+                downloading.transferredBytes == BigInt.zero &&
+                spd.isEmpty &&
+                rt.isEmpty;
+            parts.add(
+              tag.isNotEmpty
+                  ? '↓ $tag'
+                  : (connecting ? '↓ 连接对端中…' : '↓ 下载中'),
+            );
           }
           headerSubtitle = parts.join(' · ');
         } else if (sync.isOnline) {
@@ -1653,12 +1661,15 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
             '${_fmtBytes(task.transferredBytes)} / ${_fmtBytes(task.totalBytes)}$spd$dst';
       case 'downloading':
         accent = _routeAccent(task.routeKind);
-        statusBadge = '↓ $pct%';
+        final connecting =
+            done == 0 && speed.isEmpty && task.routeKind.isEmpty;
+        statusBadge = connecting ? '连接中' : '↓ $pct%';
         final src =
             task.sourceDevice.isNotEmpty ? ' · 来自 ${task.sourceDevice}' : '';
         final spd = speed.isNotEmpty ? ' · $speed' : '';
-        detailLine =
-            '${_fmtBytes(task.transferredBytes)} / ${_fmtBytes(task.totalBytes)}$spd$src';
+        detailLine = connecting
+            ? '正在连接 ${task.sourceDevice.isNotEmpty ? task.sourceDevice : '对端'} · ${_fmtBytes(task.totalBytes)}'
+            : '${_fmtBytes(task.transferredBytes)} / ${_fmtBytes(task.totalBytes)}$spd$src';
       case 'queued':
         accent = scheme.onSurfaceVariant;
         statusBadge = '排队中';

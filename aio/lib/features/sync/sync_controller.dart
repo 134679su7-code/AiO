@@ -55,6 +55,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
   int _lastMaxAutoPullBytes = 0;
   bool _reconcilingAutoName = false;
   DateTime? _lastNetEventAt;
+  DateTime? _pausedAt;
   String? revokedNotice;
   final Set<String> _deletedDropIds = <String>{};
   bool _disposed = false;
@@ -408,7 +409,9 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed &&
+    if (state == AppLifecycleState.paused) {
+      _pausedAt = DateTime.now();
+    } else if (state == AppLifecycleState.resumed &&
         appState.device.syncEnabled &&
         appState.device.hasCloudConfig) {
       _handleAppResumed();
@@ -418,11 +421,22 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _handleAppResumed() async {
+    final bgDuration =
+        _pausedAt != null ? DateTime.now().difference(_pausedAt!) : Duration.zero;
+    _pausedAt = null;
     final desiredLimit = await _computeMaxAutoPullBytes();
     if (status.running && desiredLimit != _lastMaxAutoPullBytes) {
       await _startEngine();
     } else if (status.running) {
-      triggerNow();
+      if (Platform.isAndroid && bgDuration >= const Duration(seconds: 10)) {
+        // Android Doze/background sleep frequently drops NAT & relay sockets silently;
+        // reset HTTP/QUIC pools & refresh iroh relay immediately on resume.
+        rust_sync.syncNetworkChanged();
+        refreshDropHistoryNow();
+        _pollOnce();
+      } else {
+        triggerNow();
+      }
     } else {
       await _startEngine();
     }

@@ -19,6 +19,7 @@ use walkdir::WalkDir;
 
 pub const AIO_SYNC_ALPN: &[u8] = b"aio/sync/1";
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(12);
+const POOLED_HEADER_TIMEOUT: Duration = Duration::from_secs(6);
 const DIRECT_UPGRADE_WAIT_MS: u64 = 750;
 static NEXT_UPLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -35,6 +36,27 @@ pub async fn clear_conn_pool(pool: &PeerConnPool) {
     for (_, conn) in guard.drain() {
         conn.close(0u32.into(), b"net_change");
     }
+}
+
+pub async fn evict_peer_conn(pool: &PeerConnPool, peer_id: &EndpointId) {
+    let mut guard = pool.lock().await;
+    if let Some(conn) = guard.remove(peer_id) {
+        conn.close(0u32.into(), b"stale_evict");
+    }
+}
+
+/// Ensures `EndpointAddr` always carries a relay URL fallback if the peer's published
+/// address omitted one (e.g. registered before initial relay handshake finished or after Doze).
+pub fn ensure_relay_url(addr: EndpointAddr, fallback_relay_url: Option<&str>) -> EndpointAddr {
+    if addr.relay_urls().next().is_some() {
+        return addr;
+    }
+    if let Some(raw) = fallback_relay_url {
+        if let Ok(relay_url) = RelayUrl::from_str(raw.trim()) {
+            return addr.with_relay_url(relay_url);
+        }
+    }
+    addr
 }
 
 #[derive(Debug, Clone)]
@@ -198,25 +220,30 @@ async fn wait_for_direct_upgrade(conn: &iroh::endpoint::Connection, max_wait: Du
     }
 }
 
-async fn get_or_connect_peer(
+async fn get_or_connect_peer_ex(
     endpoint: &Endpoint,
     pool: &PeerConnPool,
     peer_addr: EndpointAddr,
     wait_direct: bool,
-) -> Result<iroh::endpoint::Connection> {
+    force_fresh: bool,
+) -> Result<(iroh::endpoint::Connection, bool)> {
     let peer_id = peer_addr.id;
     {
         let mut guard = pool.lock().await;
-        if let Some(existing) = guard.get(&peer_id) {
+        if force_fresh {
+            if let Some(old) = guard.remove(&peer_id) {
+                old.close(0u32.into(), b"force_fresh");
+            }
+        } else if let Some(existing) = guard.get(&peer_id) {
             if existing.close_reason().is_none() {
-                return Ok(existing.clone());
+                return Ok((existing.clone(), true));
             }
             guard.remove(&peer_id);
         }
     }
 
     let conn = tokio::time::timeout(
-        Duration::from_secs(14),
+        Duration::from_secs(12),
         endpoint.connect(peer_addr, AIO_SYNC_ALPN),
     )
     .await
@@ -231,15 +258,81 @@ async fn get_or_connect_peer(
         let mut guard = pool.lock().await;
         guard.insert(peer_id, conn.clone());
     }
-    Ok(conn)
+    Ok((conn, false))
+}
+
+async fn open_pull_stream_once(
+    conn: &iroh::endpoint::Connection,
+    req: &PullRequest,
+    header_timeout: Duration,
+) -> Result<(iroh::endpoint::RecvStream, PullResponseHeader)> {
+    let (mut send, mut recv) = tokio::time::timeout(header_timeout, conn.open_bi())
+        .await
+        .map_err(|_| anyhow!("建立传输通道超时"))??;
+
+    tokio::time::timeout(header_timeout, write_frame_json(&mut send, req))
+        .await
+        .map_err(|_| anyhow!("发送同步请求超时"))??;
+    send.finish()?;
+
+    let resp: PullResponseHeader = tokio::time::timeout(header_timeout, read_frame_json(&mut recv))
+        .await
+        .map_err(|_| anyhow!("等待对端响应超时"))??;
+
+    Ok((recv, resp))
+}
+
+/// Opens a pull bi-stream and reads the response header, transparently evicting and replacing
+/// half-open zombie QUIC connections from `conn_pool` (where `open_bi` + `write` succeed locally
+/// in 0ms but `read_frame_json` hangs because the remote NAT/relay socket died).
+async fn open_pull_stream_with_retry(
+    endpoint: &Endpoint,
+    conn_pool: &PeerConnPool,
+    peer_addr: EndpointAddr,
+    req: &PullRequest,
+) -> Result<(iroh::endpoint::Connection, iroh::endpoint::RecvStream, PullResponseHeader)> {
+    let peer_id = peer_addr.id;
+    let (conn, was_pooled) =
+        get_or_connect_peer_ex(endpoint, conn_pool, peer_addr.clone(), true, false).await?;
+    let first_timeout = if was_pooled {
+        POOLED_HEADER_TIMEOUT
+    } else {
+        STREAM_IDLE_TIMEOUT
+    };
+
+    match open_pull_stream_once(&conn, req, first_timeout).await {
+        Ok((recv, resp)) => Ok((conn, recv, resp)),
+        Err(first_err) => {
+            evict_peer_conn(conn_pool, &peer_id).await;
+            if !was_pooled {
+                return Err(first_err);
+            }
+            // Pooled connection was half-open/stale: transparently redial once on a fresh QUIC conn!
+            let (fresh_conn, _) =
+                get_or_connect_peer_ex(endpoint, conn_pool, peer_addr, true, true).await?;
+            match open_pull_stream_once(&fresh_conn, req, STREAM_IDLE_TIMEOUT).await {
+                Ok((recv, resp)) => Ok((fresh_conn, recv, resp)),
+                Err(e) => {
+                    evict_peer_conn(conn_pool, &peer_id).await;
+                    Err(e)
+                }
+            }
+        }
+    }
 }
 
 /// Quietly establishes and holds a QUIC connection to an online peer in the background
 /// so UDP hole-punching upgrades to Direct P2P before actual file transfers start.
-pub async fn prewarm_peer(endpoint: Endpoint, pool: PeerConnPool, peer_addr_json: String) {
-    let Ok(peer_addr) = serde_json::from_str::<EndpointAddr>(&peer_addr_json) else {
+pub async fn prewarm_peer(
+    endpoint: Endpoint,
+    pool: PeerConnPool,
+    peer_addr_json: String,
+    fallback_relay_url: Option<String>,
+) {
+    let Ok(parsed_addr) = serde_json::from_str::<EndpointAddr>(&peer_addr_json) else {
         return;
     };
+    let peer_addr = ensure_relay_url(parsed_addr, fallback_relay_url.as_deref());
     let peer_id = peer_addr.id;
     {
         let guard = pool.lock().await;
@@ -249,7 +342,7 @@ pub async fn prewarm_peer(endpoint: Endpoint, pool: PeerConnPool, peer_addr_json
             }
         }
     }
-    if let Ok(conn) = get_or_connect_peer(&endpoint, &pool, peer_addr, false).await {
+    if let Ok((conn, _)) = get_or_connect_peer_ex(&endpoint, &pool, peer_addr, false, false).await {
         wait_for_direct_upgrade(&conn, Duration::from_secs(3)).await;
     }
 }
@@ -593,6 +686,7 @@ pub async fn pull_item_from_peer<F>(
     endpoint: &Endpoint,
     conn_pool: &PeerConnPool,
     peer_addr_json: &str,
+    fallback_relay_url: Option<&str>,
     library_root: &Path,
     rel_path: &str,
     expected_blake3: &str,
@@ -603,8 +697,9 @@ pub async fn pull_item_from_peer<F>(
 where
     F: FnMut(u64, u64, u64, &str),
 {
-    let peer_addr: EndpointAddr = serde_json::from_str(peer_addr_json)
+    let parsed_addr: EndpointAddr = serde_json::from_str(peer_addr_json)
         .map_err(|e| anyhow!("解析对端 iroh 地址失败: {}", e))?;
+    let peer_addr = ensure_relay_url(parsed_addr, fallback_relay_url);
     let peer_id = peer_addr.id;
 
     let tmp_root = library_root.join(".aio_tmp");
@@ -622,42 +717,16 @@ where
         0
     };
 
-    // Reuse pooled live P2P connection, automatically recovering once if stale
-    let mut conn = get_or_connect_peer(endpoint, conn_pool, peer_addr.clone(), true).await?;
-    let (mut send, mut recv) = match tokio::time::timeout(STREAM_IDLE_TIMEOUT, conn.open_bi()).await {
-        Ok(Ok(pair)) => pair,
-        _ => {
-            {
-                let mut guard = conn_pool.lock().await;
-                guard.remove(&peer_id);
-            }
-            conn = get_or_connect_peer(endpoint, conn_pool, peer_addr, true).await?;
-            tokio::time::timeout(STREAM_IDLE_TIMEOUT, conn.open_bi())
-                .await
-                .map_err(|_| anyhow!("建立传输通道超时"))??
-        }
+    let pull_req = PullRequest {
+        rel_path: rel_path.to_string(),
+        is_dir,
+        sidecars,
+        start_offset: existing_part_len,
     };
 
-    tokio::time::timeout(
-        STREAM_IDLE_TIMEOUT,
-        write_frame_json(
-            &mut send,
-            &PullRequest {
-                rel_path: rel_path.to_string(),
-                is_dir,
-                sidecars,
-                start_offset: existing_part_len,
-            },
-        ),
-    )
-    .await
-    .map_err(|_| anyhow!("发送同步请求超时"))??;
-    send.finish()?;
-
-    let resp: PullResponseHeader =
-        tokio::time::timeout(STREAM_IDLE_TIMEOUT, read_frame_json(&mut recv))
-            .await
-            .map_err(|_| anyhow!("等待对端响应超时"))??;
+    // Reuse pooled live P2P connection, transparently evicting half-open zombie connections on failure
+    let (conn, mut recv, resp) =
+        open_pull_stream_with_retry(endpoint, conn_pool, peer_addr, &pull_req).await?;
     if !resp.ok || resp.files.is_empty() {
         return Err(anyhow!(
             "对端拒绝或未找到文件: {}",
@@ -749,6 +818,7 @@ where
 
         if let Err(e) = dir_res {
             let _ = fs::remove_dir_all(&stage_dir).await;
+            evict_peer_conn(conn_pool, &peer_id).await;
             return Err(e);
         }
         for (src, dst) in staged_pairs {
@@ -843,13 +913,14 @@ where
 
             if let Err(e) = stream_res {
                 // Keep primary `.part` inside hidden `.aio_tmp/` for seamless byte-range resume!
-                // Remove incomplete sidecar temp files cleanly.
+                // Remove incomplete sidecar temp files cleanly and evict the dead QUIC connection.
                 if idx > 0 {
                     let _ = fs::remove_file(&tmp).await;
                 }
                 for (sc_tmp, _) in staged_sidecars {
                     let _ = fs::remove_file(&sc_tmp).await;
                 }
+                evict_peer_conn(conn_pool, &peer_id).await;
                 return Err(e);
             }
 
@@ -890,6 +961,7 @@ pub async fn pull_file_to_dest<F>(
     endpoint: &Endpoint,
     conn_pool: &PeerConnPool,
     peer_addr_json: &str,
+    fallback_relay_url: Option<&str>,
     library_root: &Path,
     remote_rel_path: &str,
     final_dest: &Path,
@@ -899,8 +971,9 @@ pub async fn pull_file_to_dest<F>(
 where
     F: FnMut(u64, u64, u64, &str),
 {
-    let peer_addr: EndpointAddr = serde_json::from_str(peer_addr_json)
+    let parsed_addr: EndpointAddr = serde_json::from_str(peer_addr_json)
         .map_err(|e| anyhow!("解析对端 iroh 地址失败: {}", e))?;
+    let peer_addr = ensure_relay_url(parsed_addr, fallback_relay_url);
     let peer_id = peer_addr.id;
 
     let tmp_root = library_root.join(".aio_tmp");
@@ -917,41 +990,14 @@ where
         0
     };
 
-    let mut conn = get_or_connect_peer(endpoint, conn_pool, peer_addr.clone(), true).await?;
-    let (mut send, mut recv) = match tokio::time::timeout(STREAM_IDLE_TIMEOUT, conn.open_bi()).await {
-        Ok(Ok(pair)) => pair,
-        _ => {
-            {
-                let mut guard = conn_pool.lock().await;
-                guard.remove(&peer_id);
-            }
-            conn = get_or_connect_peer(endpoint, conn_pool, peer_addr, true).await?;
-            tokio::time::timeout(STREAM_IDLE_TIMEOUT, conn.open_bi())
-                .await
-                .map_err(|_| anyhow!("建立传输通道超时"))??
-        }
+    let pull_req = PullRequest {
+        rel_path: remote_rel_path.to_string(),
+        is_dir: false,
+        sidecars: Vec::new(),
+        start_offset: existing_part_len,
     };
-
-    tokio::time::timeout(
-        STREAM_IDLE_TIMEOUT,
-        write_frame_json(
-            &mut send,
-            &PullRequest {
-                rel_path: remote_rel_path.to_string(),
-                is_dir: false,
-                sidecars: Vec::new(),
-                start_offset: existing_part_len,
-            },
-        ),
-    )
-    .await
-    .map_err(|_| anyhow!("发送互传拉取请求超时"))??;
-    send.finish()?;
-
-    let resp: PullResponseHeader =
-        tokio::time::timeout(STREAM_IDLE_TIMEOUT, read_frame_json(&mut recv))
-            .await
-            .map_err(|_| anyhow!("等待发送端响应超时"))??;
+    let (conn, mut recv, resp) =
+        open_pull_stream_with_retry(endpoint, conn_pool, peer_addr, &pull_req).await?;
     if !resp.ok || resp.files.is_empty() {
         return Err(anyhow!(
             "发送端拒绝或未找到暂存文件: {}",
@@ -1048,6 +1094,7 @@ where
     drop(out_file);
 
     if let Err(e) = stream_res {
+        evict_peer_conn(conn_pool, &peer_id).await;
         return Err(e);
     }
 
@@ -1068,4 +1115,27 @@ where
     on_progress(total_bytes, total_bytes, final_bps, &route_kind);
 
     Ok(route_kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ensure_relay_url_injects_fallback_only_when_missing() {
+        let sk = SecretKey::generate();
+        let bare = EndpointAddr::new(sk.public());
+        assert!(bare.relay_urls().next().is_none());
+
+        let with_fb = ensure_relay_url(bare, Some("http://127.0.0.1:18444"));
+        let relays: Vec<String> = with_fb.relay_urls().map(|u| u.to_string()).collect();
+        assert_eq!(relays.len(), 1);
+        assert!(relays[0].starts_with("http://127.0.0.1:18444"));
+
+        // Preserves existing relay URL without duplicating or overwriting it
+        let preserved = ensure_relay_url(with_fb, Some("http://10.0.0.1:18444"));
+        let relays2: Vec<String> = preserved.relay_urls().map(|u| u.to_string()).collect();
+        assert_eq!(relays2.len(), 1);
+        assert!(relays2[0].starts_with("http://127.0.0.1:18444"));
+    }
 }
