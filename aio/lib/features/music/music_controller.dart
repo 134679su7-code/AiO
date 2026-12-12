@@ -55,6 +55,11 @@ class MusicController extends ChangeNotifier {
   Duration _duration = Duration.zero;
   double _volume = 1.0;
 
+  // High-resolution monotonic position anchor for smooth 60/120fps spectrum playback
+  // between 100-200ms audio engine position ticks.
+  int _posAnchorMs = 0;
+  DateTime _posAnchorAt = DateTime.now();
+
   /// True when a track was silently restored from disk on startup and hasn't been
   /// loaded into the native audio player yet (lazy-loaded on first Play/Seek).
   bool _pendingLazyLoad = false;
@@ -74,6 +79,12 @@ class MusicController extends ChangeNotifier {
   /// and FullPlayerPage headers stay ultra-lightweight.
   final ValueNotifier<int> metaRevision = ValueNotifier<int>(0);
 
+  /// Real FFT audio spectrum envelope for the currently loaded track (~100KB, cached on disk).
+  AudioSpectrumData? _spectrum;
+  String? _spectrumTrackId;
+  bool _loadingSpectrum = false;
+  final ValueNotifier<int> spectrumRevision = ValueNotifier<int>(0);
+
   Timer? _sleepTimer;
   Timer? _sleepTickTimer;
   DateTime? _sleepEndsAt;
@@ -87,6 +98,8 @@ class MusicController extends ChangeNotifier {
 
   Future<Uri?> Function(MusicTrack track)? artUriResolver;
   int Function(String trackId)? lyricOffsetProvider;
+  bool Function()? spectrumEnabledProvider;
+  Future<AudioSpectrumData?> Function(MusicTrack track)? spectrumResolver;
   void Function(MusicTrack track)? onTrackPlayed;
   void Function(String message)? onPlaybackError;
   MusicSessionPersistCallback? onSessionChanged;
@@ -102,7 +115,31 @@ class MusicController extends ChangeNotifier {
   Duration get position => _position;
   Duration get duration => _duration;
   double get volume => _volume;
+  AudioSpectrumData? get spectrum => _spectrum;
   List<LrcLine> get lyrics => List.unmodifiable(_lyrics);
+
+  /// Monotonically interpolated playback position in milliseconds for silky 60/120fps
+  /// audio-reactive spectrum visualization between native audio engine position ticks.
+  int get interpolatedPositionMs {
+    if (!_isPlaying) return _position.inMilliseconds;
+    final elapsed = DateTime.now().difference(_posAnchorAt).inMilliseconds;
+    final est = _posAnchorMs + (elapsed > 0 ? elapsed : 0);
+    final maxMs = _duration.inMilliseconds;
+    if (maxMs > 0 && est > maxMs) return maxMs;
+    return est < 0 ? 0 : est;
+  }
+
+  void _syncPositionAnchor(Duration pos) {
+    _posAnchorMs = pos.inMilliseconds;
+    _posAnchorAt = DateTime.now();
+  }
+
+  @visibleForTesting
+  void setSpectrumForTest(AudioSpectrumData? data) {
+    _spectrum = data;
+    _spectrumTrackId = currentTrack?.id;
+    spectrumRevision.value = spectrumRevision.value + 1;
+  }
   int get activeLyricIndex => _activeLyricIndex;
   DateTime? get sleepEndsAt => _sleepEndsAt;
   bool get stopAfterCurrentTrack => _stopAfterCurrentTrack;
@@ -172,8 +209,12 @@ class MusicController extends ChangeNotifier {
       player.playingStream.listen((playing) {
         final changed = _isPlaying != playing;
         _isPlaying = playing;
+        _syncPositionAnchor(_position);
         if (isPlayingNotifier.value != playing) {
           isPlayingNotifier.value = playing;
+        }
+        if (playing) {
+          ensureSpectrumLoaded();
         }
         if (changed) {
           _bumpMetaRevision();
@@ -189,6 +230,7 @@ class MusicController extends ChangeNotifier {
       player.positionStream.listen((pos) {
         if (_pendingLazyLoad) return;
         _position = pos;
+        _syncPositionAnchor(pos);
         _updateActiveLyric(pos.inMilliseconds);
         final now = DateTime.now();
         if (_isPlaying &&
@@ -262,8 +304,11 @@ class MusicController extends ChangeNotifier {
     final maxMs = track.durationMs.toInt();
     final safePosMs = maxMs > 0 ? positionMs.clamp(0, maxMs) : 0;
     _position = Duration(milliseconds: safePosMs);
+    _syncPositionAnchor(_position);
     _duration = Duration(milliseconds: maxMs);
     _pendingLazyLoad = true;
+    _spectrum = null;
+    _spectrumTrackId = null;
     _bumpLyricRevision();
     _loadLyricsAsync(track);
     notifyListeners();
@@ -374,7 +419,11 @@ class MusicController extends ChangeNotifier {
         _pendingLazyLoad = true;
         final t = _queue[_currentIndex];
         _position = Duration.zero;
+        _syncPositionAnchor(_position);
         _duration = Duration(milliseconds: t.durationMs.toInt());
+        _spectrum = null;
+        _spectrumTrackId = null;
+        spectrumRevision.value = spectrumRevision.value + 1;
         _bumpLyricRevision();
         _loadLyricsAsync(t);
         _schedulePersistSession(immediate: true);
@@ -434,8 +483,13 @@ class MusicController extends ChangeNotifier {
     _pendingLazyLoad = false;
     _lyrics = [];
     _activeLyricIndex = -1;
+    _spectrum = null;
+    _spectrumTrackId = null;
+    _loadingSpectrum = false;
+    spectrumRevision.value = spectrumRevision.value + 1;
     _bumpLyricRevision();
     _position = startAt ?? Duration.zero;
+    _syncPositionAnchor(_position);
     _duration = Duration(milliseconds: track.durationMs.toInt());
     notifyListeners();
 
@@ -448,6 +502,7 @@ class MusicController extends ChangeNotifier {
       onTrackPlayed?.call(track);
       _loadLyricsAsync(track);
       _loadLockscreenArtAsync(track);
+      ensureSpectrumLoaded();
       _schedulePersistSession(immediate: true);
       await player.play();
     } catch (e) {
@@ -466,6 +521,32 @@ class MusicController extends ChangeNotifier {
         _androidHandler?.updateNowPlaying(track, artUri: uri);
       }
     } catch (_) {}
+  }
+
+  /// Lazily extracts or loads the cached real 24-band FFT spectrum for [currentTrack].
+  /// Strictly skipped when the user has disabled dynamic waveform in settings.
+  void ensureSpectrumLoaded() {
+    final track = currentTrack;
+    final resolver = spectrumResolver;
+    if (track == null || resolver == null) return;
+    if (spectrumEnabledProvider != null && !spectrumEnabledProvider!()) return;
+    if (_spectrumTrackId == track.id && (_spectrum != null || _loadingSpectrum)) {
+      return;
+    }
+
+    final reqId = track.id;
+    _spectrumTrackId = reqId;
+    _loadingSpectrum = true;
+    resolver(track).then((data) {
+      if (currentTrack?.id != reqId) return;
+      _loadingSpectrum = false;
+      _spectrum = (data != null && data.frameCount > 0) ? data : null;
+      spectrumRevision.value = spectrumRevision.value + 1;
+    }).catchError((_) {
+      if (currentTrack?.id == reqId) {
+        _loadingSpectrum = false;
+      }
+    });
   }
 
   Future<void> _loadLyricsAsync(MusicTrack track) async {
@@ -568,6 +649,7 @@ class MusicController extends ChangeNotifier {
     );
     if (_pendingLazyLoad) {
       _position = clamped;
+      _syncPositionAnchor(clamped);
       _updateActiveLyric(clamped.inMilliseconds);
       _schedulePersistSession();
       notifyListeners();
@@ -575,6 +657,7 @@ class MusicController extends ChangeNotifier {
     }
     await _player?.seek(clamped);
     _position = clamped;
+    _syncPositionAnchor(clamped);
     _updateActiveLyric(clamped.inMilliseconds);
     _schedulePersistSession();
     notifyListeners();
@@ -657,8 +740,13 @@ class MusicController extends ChangeNotifier {
     _currentIndex = -1;
     _lyrics = [];
     _activeLyricIndex = -1;
+    _spectrum = null;
+    _spectrumTrackId = null;
+    _loadingSpectrum = false;
+    spectrumRevision.value = spectrumRevision.value + 1;
     _bumpLyricRevision();
     _position = Duration.zero;
+    _syncPositionAnchor(Duration.zero);
     _duration = Duration.zero;
     _pendingLazyLoad = false;
     _stopAfterCurrentTrack = false;
@@ -678,6 +766,7 @@ class MusicController extends ChangeNotifier {
     lyricRevision.dispose();
     isPlayingNotifier.dispose();
     metaRevision.dispose();
+    spectrumRevision.dispose();
     super.dispose();
   }
 }

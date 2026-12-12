@@ -44,6 +44,7 @@ class GlobalSettings {
   final double comicPageGap; // px between webtoon pages (0..24)
   final double comicWebtoonMaxWidth; // desktop/tablet max column width (560..1280)
   final double comicAutoScrollSpeed; // px/sec in webtoon auto-scroll (15..180)
+  final bool musicSpectrumEnabled;
   final bool syncDeleteEnabled;
   final bool useLocalTrash;
 
@@ -71,6 +72,7 @@ class GlobalSettings {
     this.comicPageGap = 0.0,
     this.comicWebtoonMaxWidth = 860.0,
     this.comicAutoScrollSpeed = 55.0,
+    this.musicSpectrumEnabled = true,
     this.syncDeleteEnabled = true,
     this.useLocalTrash = true,
   });
@@ -99,6 +101,7 @@ class GlobalSettings {
     double? comicPageGap,
     double? comicWebtoonMaxWidth,
     double? comicAutoScrollSpeed,
+    bool? musicSpectrumEnabled,
     bool? syncDeleteEnabled,
     bool? useLocalTrash,
   }) {
@@ -127,6 +130,7 @@ class GlobalSettings {
       comicPageGap: comicPageGap ?? this.comicPageGap,
       comicWebtoonMaxWidth: comicWebtoonMaxWidth ?? this.comicWebtoonMaxWidth,
       comicAutoScrollSpeed: comicAutoScrollSpeed ?? this.comicAutoScrollSpeed,
+      musicSpectrumEnabled: musicSpectrumEnabled ?? this.musicSpectrumEnabled,
       syncDeleteEnabled: syncDeleteEnabled ?? this.syncDeleteEnabled,
       useLocalTrash: useLocalTrash ?? this.useLocalTrash,
     );
@@ -156,6 +160,7 @@ class GlobalSettings {
         'comicPageGap': comicPageGap,
         'comicWebtoonMaxWidth': comicWebtoonMaxWidth,
         'comicAutoScrollSpeed': comicAutoScrollSpeed,
+        'musicSpectrumEnabled': musicSpectrumEnabled,
         'syncDeleteEnabled': syncDeleteEnabled,
         'useLocalTrash': useLocalTrash,
       };
@@ -202,6 +207,7 @@ class GlobalSettings {
           ((json['comicAutoScrollSpeed'] as num?)?.toDouble() ?? 55.0)
               .clamp(15.0, 180.0)
               .toDouble(),
+      musicSpectrumEnabled: (json['musicSpectrumEnabled'] as bool?) ?? true,
       syncDeleteEnabled: (json['syncDeleteEnabled'] as bool?) ?? true,
       useLocalTrash: (json['useLocalTrash'] as bool?) ?? true,
     );
@@ -781,6 +787,7 @@ class AioAppState extends ChangeNotifier {
 
   String get customFontsDirPath => _fontsDir?.path ?? '';
   String get configDirPath => _configDir?.path ?? '';
+  String get thumbsDirPath => _thumbsDir?.path ?? '';
 
   ThemeMode get themeMode {
     switch (global.themeMode) {

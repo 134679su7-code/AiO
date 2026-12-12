@@ -34,6 +34,16 @@ Future<List<LrcLine>> loadTrackLyrics({
   lrcPath: lrcPath,
 );
 
+Future<AudioSpectrumData> extractTrackSpectrum({
+  required String absPath,
+  required PlatformInt64 modifiedMs,
+  required String cacheDir,
+}) => RustLib.instance.api.crateApiMediaExtractTrackSpectrum(
+  absPath: absPath,
+  modifiedMs: modifiedMs,
+  cacheDir: cacheDir,
+);
+
 Future<NovelTocResult> getNovelToc({
   required String absPath,
   required String format,

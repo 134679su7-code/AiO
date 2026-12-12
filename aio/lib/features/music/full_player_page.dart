@@ -11,6 +11,7 @@ import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/async_cover.dart';
 import 'package:aio/core/widgets/stable_safe_area.dart';
+import 'package:aio/features/music/audio_spectrum_visualizer.dart';
 import 'package:aio/features/music/cover_ambient_color.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/music/music_playlist_dialogs.dart';
@@ -336,9 +337,28 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
                     ],
                   ),
 
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 12),
                   const Divider(height: 1),
-                  const SizedBox(height: 14),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    secondary: const Icon(Icons.equalizer_rounded, size: 20),
+                    title: const Text(
+                      '动态波形',
+                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                    ),
+                    value: widget.appState.global.musicSpectrumEnabled,
+                    onChanged: (v) async {
+                      await widget.appState.updateGlobal(
+                        widget.appState.global.copyWith(musicSpectrumEnabled: v),
+                      );
+                      if (v) {
+                        widget.music.ensureSpectrumLoaded();
+                      }
+                    },
+                  ),
+                  const Divider(height: 1),
+                  const SizedBox(height: 12),
 
                   // 2. Sleep timer quick chips
                   Row(
@@ -1284,11 +1304,22 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
           brightness: theme.brightness,
         );
 
+        final isDark = theme.brightness == Brightness.dark;
+        final spectrumEnabled = widget.appState.global.musicSpectrumEnabled;
+        Color spectrumColor = scheme.primary;
+        if (_ambientSeedColor != null) {
+          final hsl = HSLColor.fromColor(_ambientSeedColor!);
+          spectrumColor = hsl
+              .withSaturation((hsl.saturation * 0.85).clamp(0.32, 0.82))
+              .withLightness(isDark ? 0.68 : 0.44)
+              .toColor();
+        }
+
         // Seamlessly adapt Windows 11 DWM title bar & border (and Android status bar)
         // via route-scoped ownership so background shell rebuilds can NEVER revert it!
         WindowChrome.syncScoped(
           this,
-          isDark: theme.brightness == Brightness.dark,
+          isDark: isDark,
           bg: bgColors.first,
           text: scheme.onSurface,
           border: bgColors.first,
@@ -1312,7 +1343,29 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
                   colors: bgColors,
                 ),
               ),
-              child: Scaffold(
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (spectrumEnabled)
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      child: AudioSpectrumVisualizer(
+                        music: widget.music,
+                        barColor: spectrumColor,
+                        height: mode == _PlayerLayoutMode.phonePortrait
+                            ? 58
+                            : 82,
+                        barCount: mode == _PlayerLayoutMode.phonePortrait
+                            ? 28
+                            : 48,
+                        maxOpacity: isDark ? 0.28 : 0.22,
+                        minBarHeight: 2.5,
+                        horizontalPadding: 14,
+                      ),
+                    ),
+                  Scaffold(
                 backgroundColor: Colors.transparent,
                 appBar: AppBar(
                   backgroundColor: Colors.transparent,
@@ -1404,9 +1457,11 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
                 ),
               ),
             ),
-          ),
-          ),
-        );
+          ],
+        ),
+      ),
+    ),
+  );
       },
     );
   }

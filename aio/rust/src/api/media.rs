@@ -1,8 +1,8 @@
 use crate::api::models::{
-    ComicPageInfo, DropImportSummary, DropInspectResult, LibraryScanResult, LrcLine,
-    NovelChapterContent, NovelSearchMatch, NovelTocResult, TrashItemInfo,
+    AudioSpectrumData, ComicPageInfo, DropImportSummary, DropInspectResult, LibraryScanResult,
+    LrcLine, NovelChapterContent, NovelSearchMatch, NovelTocResult, TrashItemInfo,
 };
-use crate::core::{comic, demo, importer, music, novel, util};
+use crate::core::{comic, demo, importer, music, novel, spectrum, util};
 use anyhow::{anyhow, Result};
 use std::fs::{self, File};
 use std::io::Read;
@@ -91,6 +91,14 @@ pub fn get_track_cover(
 
 pub fn load_track_lyrics(abs_path: String, lrc_path: Option<String>) -> Result<Vec<LrcLine>> {
     music::load_lyrics(&abs_path, lrc_path)
+}
+
+pub fn extract_track_spectrum(
+    abs_path: String,
+    modified_ms: i64,
+    cache_dir: String,
+) -> Result<AudioSpectrumData> {
+    spectrum::extract_or_load_spectrum(&abs_path, modified_ms, &cache_dir)
 }
 
 pub fn get_novel_toc(abs_path: String, format: String) -> Result<NovelTocResult> {

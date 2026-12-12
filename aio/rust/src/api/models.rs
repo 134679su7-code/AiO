@@ -170,3 +170,12 @@ pub struct TrashItemInfo {
     pub is_dir: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioSpectrumData {
+    pub bands: u32,
+    pub frame_ms: u32,
+    pub frame_count: u32,
+    pub frames: Vec<u8>,
+}
+
+

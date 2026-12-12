@@ -712,6 +712,15 @@ class _SettingsTabState extends State<SettingsTab> {
                           ),
                         ),
                       ),
+                      const Divider(),
+                      SwitchListTile(
+                        secondary: const Icon(Icons.equalizer_rounded),
+                        title: const Text('音乐动态波形'),
+                        value: g.musicSpectrumEnabled,
+                        onChanged: (v) => state.updateGlobal(
+                          g.copyWith(musicSpectrumEnabled: v),
+                        ),
+                      ),
                     ],
                   ),
                 ),

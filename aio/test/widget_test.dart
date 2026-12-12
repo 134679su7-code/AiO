@@ -10,6 +10,7 @@ import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/stable_safe_area.dart';
 import 'package:aio/features/comic/comic_detail_page.dart';
 import 'package:aio/features/comic/comic_image_header.dart';
+import 'package:aio/features/music/audio_spectrum_visualizer.dart';
 import 'package:aio/features/music/cover_ambient_color.dart';
 import 'package:aio/features/music/mini_player_bar.dart';
 import 'package:aio/features/music/music_controller.dart';
@@ -892,6 +893,72 @@ void main() {
     await tester.pumpAndSettle();
     expect(textOpacity('LINE_BETA'), closeTo(1.0, 1e-6));
 
+    ctrl.dispose();
+  });
+
+  testWidgets('Real FFT spectrum sampling, GlobalSettings toggle & AudioSpectrumVisualizer render cleanly',
+      (tester) async {
+    // 1. GlobalSettings.musicSpectrumEnabled defaults to true and syncs across devices
+    final gDef = GlobalSettings.fromJson(const {});
+    expect(gDef.musicSpectrumEnabled, true);
+    final gOff = gDef.copyWith(musicSpectrumEnabled: false);
+    expect(GlobalSettings.fromJson(gOff.toJson()).musicSpectrumEnabled, false);
+
+    // 2. Deterministic real-frame resampling across bass / silence / treble frames
+    const bands = 24;
+    final frames = Uint8List(3 * bands);
+    // Frame 0 (0ms): strong bass (bands 0..3 = 255)
+    for (var b = 0; b < 4; b++) {
+      frames[b] = 255;
+    }
+    // Frame 1 (50ms): silence (all 0)
+    // Frame 2 (100ms): strong treble (bands 20..23 = 255)
+    for (var b = 20; b < 24; b++) {
+      frames[2 * bands + b] = 255;
+    }
+    final spec = AudioSpectrumData(
+      bands: bands,
+      frameMs: 50,
+      frameCount: 3,
+      frames: frames,
+    );
+
+    final at0 = AudioSpectrumVisualizer.sampleRealFrame(spec, 0, 32);
+    expect(at0.first, closeTo(1.0, 1e-6));
+    expect(at0.last, closeTo(0.0, 1e-6));
+
+    // Midpoint (25ms) smoothly interpolates halfway between Frame 0 and silent Frame 1
+    final at25 = AudioSpectrumVisualizer.sampleRealFrame(spec, 25, 32);
+    expect(at25.first, closeTo(0.5, 1e-6));
+
+    final at50 = AudioSpectrumVisualizer.sampleRealFrame(spec, 50, 32);
+    expect(at50.every((v) => v == 0.0), true);
+
+    final at100 = AudioSpectrumVisualizer.sampleRealFrame(spec, 100, 32);
+    expect(at100.first, closeTo(0.0, 1e-6));
+    expect(at100.last, closeTo(1.0, 1e-6));
+
+    // 3. AudioSpectrumVisualizer mounts cleanly and stays idle when paused
+    final ctrl = MusicController();
+    ctrl.setSpectrumForTest(spec);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AioTheme.dark(),
+        home: Scaffold(
+          body: Align(
+            alignment: Alignment.bottomCenter,
+            child: AudioSpectrumVisualizer(
+              music: ctrl,
+              barColor: Colors.blueAccent,
+              height: 64,
+              barCount: 32,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(AudioSpectrumVisualizer), findsOneWidget);
     ctrl.dispose();
   });
 }

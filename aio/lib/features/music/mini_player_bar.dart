@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/widgets/async_cover.dart';
+import 'package:aio/features/music/audio_spectrum_visualizer.dart';
 import 'package:aio/features/music/full_player_page.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/music/music_playlist_dialogs.dart';
@@ -68,9 +69,11 @@ class MiniPlayerBar extends StatelessWidget {
           if (track == null) return const SizedBox.shrink();
 
           final scheme = Theme.of(context).colorScheme;
+          final isDark = Theme.of(context).brightness == Brightness.dark;
           final width = MediaQuery.sizeOf(context).width;
           final showPrevBtn = !compact && (Platform.isWindows || width >= 680);
           final isFav = appState.isFavoriteTrack(track.id);
+          final spectrumEnabled = appState.global.musicSpectrumEnabled;
           final subtitle =
               music.currentLyricText ?? MusicDisplayMeta.trackSubtitle(track);
           final cjkFont = Platform.isWindows ? 'Microsoft YaHei UI' : null;
@@ -131,9 +134,28 @@ class MiniPlayerBar extends StatelessWidget {
                   child: Column(
                     children: [
                       Expanded(
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 10),
-                          child: Row(
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            if (spectrumEnabled)
+                              Positioned(
+                                left: 0,
+                                right: 0,
+                                bottom: 0,
+                                child: AudioSpectrumVisualizer(
+                                  music: music,
+                                  barColor: scheme.primary,
+                                  height: compact ? 22 : 28,
+                                  barCount: compact ? 30 : 44,
+                                  maxOpacity: isDark ? 0.22 : 0.16,
+                                  minBarHeight: 1.5,
+                                  horizontalPadding: 12,
+                                ),
+                              ),
+                            Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 10),
+                              child: Row(
                             children: [
                               Hero(
                                 tag: 'aio_music_cover_${track.id}',
@@ -276,6 +298,8 @@ class MiniPlayerBar extends StatelessWidget {
                               ),
                             ],
                           ),
+                        ),
+                          ],
                         ),
                       ),
                       // Isolated 2.5px progress hairline: the ONLY widget updating at 5-10Hz.

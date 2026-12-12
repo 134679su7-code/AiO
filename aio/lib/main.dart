@@ -10,6 +10,7 @@ import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/update/update_controller.dart';
+import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/frb_generated.dart';
 
 Future<void> main() async {
@@ -32,6 +33,14 @@ Future<void> main() async {
   final music = MusicController()
     ..artUriResolver = appState.resolveTrackArtUri
     ..lyricOffsetProvider = appState.lyricOffsetMs
+    ..spectrumEnabledProvider = (() => appState.global.musicSpectrumEnabled)
+    ..spectrumResolver = ((track) async {
+      return rust.extractTrackSpectrum(
+        absPath: track.absPath,
+        modifiedMs: track.modifiedMs,
+        cacheDir: appState.thumbsDirPath,
+      );
+    })
     ..onTrackPlayed = ((track) {
       appState.recordRecentTrack(track.id);
     })
@@ -77,6 +86,9 @@ Future<void> main() async {
       } else {
         music.syncLibraryMetadata(appState.tracks);
       }
+    }
+    if (appState.global.musicSpectrumEnabled && music.isPlaying) {
+      music.ensureSpectrumLoaded();
     }
   });
 
