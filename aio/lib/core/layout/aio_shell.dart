@@ -39,10 +39,14 @@ class AioShell extends StatefulWidget {
   State<AioShell> createState() => _AioShellState();
 }
 
-class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
+class _AioShellState extends State<AioShell>
+    with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   static const _androidNetChannel =
       MethodChannel('com.aio.media.aio/device_network');
   int _tabIndex = 0;
+  final Set<int> _mountedTabs = {};
+  late final AnimationController _tabFadeCtrl;
+  late final CurvedAnimation _tabFadeAnim;
   DateTime? _lastForegroundScanAt;
   DateTime? _lastBackPressedAt;
 
@@ -50,6 +54,16 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     _tabIndex = _resolveInitialTab();
+    _mountedTabs.add(_tabIndex);
+    _tabFadeCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 145),
+      value: 1.0,
+    );
+    _tabFadeAnim = CurvedAnimation(
+      parent: _tabFadeCtrl,
+      curve: Curves.easeOutCubic,
+    );
     WidgetsBinding.instance.addObserver(this);
     widget.music.onPlaybackError = (msg) {
       if (mounted) {
@@ -77,7 +91,11 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
 
   void _selectTab(int i) {
     if (_tabIndex == i) return;
-    setState(() => _tabIndex = i);
+    setState(() {
+      _tabIndex = i;
+      _mountedTabs.add(i);
+    });
+    _tabFadeCtrl.forward(from: 0.0);
     if (i >= 0 && i <= 2 && widget.appState.device.lastTabIndex != i) {
       widget.appState.updateDevice(
         widget.appState.device.copyWith(lastTabIndex: i),
@@ -87,6 +105,8 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _tabFadeAnim.dispose();
+    _tabFadeCtrl.dispose();
     WidgetsBinding.instance.removeObserver(this);
     widget.music.onPlaybackError = null;
     if (Platform.isWindows) {
@@ -197,7 +217,7 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
 
   Future<void> _handleAndroidBackPress() async {
     if (_tabIndex != 0) {
-      setState(() => _tabIndex = 0);
+      _selectTab(0);
       return;
     }
     final now = DateTime.now();
@@ -223,7 +243,7 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
     }
   }
 
-  void _openSettings() => setState(() => _tabIndex = 3);
+  void _openSettings() => _selectTab(3);
 
   void _openSyncQueue() {
     SyncQueueSheet.show(
@@ -244,18 +264,50 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
     );
   }
 
+  Widget _buildTabPage(int idx, Widget? mobileBadge) {
+    switch (idx) {
+      case 0:
+        return NovelTab(
+          appState: widget.appState,
+          music: widget.music,
+          sync: widget.sync,
+          onOpenSettings: _openSettings,
+          mobileStatusBadge: mobileBadge,
+        );
+      case 1:
+        return ComicTab(
+          appState: widget.appState,
+          music: widget.music,
+          sync: widget.sync,
+          onOpenSettings: _openSettings,
+          mobileStatusBadge: mobileBadge,
+        );
+      case 2:
+        return MusicTab(
+          appState: widget.appState,
+          music: widget.music,
+          sync: widget.sync,
+          onOpenSettings: _openSettings,
+          mobileStatusBadge: mobileBadge,
+        );
+      default:
+        return SettingsTab(
+          appState: widget.appState,
+          sync: widget.sync,
+          updater: widget.updater,
+          mobileStatusBadge: mobileBadge,
+        );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    // Strictly decoupled from 5-10Hz music position & 320ms sync ticks!
     return ListenableBuilder(
-      listenable: Listenable.merge([
-        widget.appState,
-        widget.music,
-        widget.sync,
-        widget.updater,
-      ]),
+      listenable: widget.appState,
       builder: (context, _) {
         final theme = Theme.of(context);
-        WindowChrome.syncFromTheme(theme);
+        WindowChrome.setBaseFromTheme(theme);
         WindowChrome.syncMinimizeToTray(
           widget.appState.device.minimizeToTrayOnClose,
         );
@@ -270,82 +322,51 @@ class _AioShellState extends State<AioShell> with WidgetsBindingObserver {
         final mobileBadge =
             isWide ? null : _buildSyncStatusBadge(context, compact: true);
 
-        final pages = [
-          NovelTab(
-            appState: widget.appState,
-            music: widget.music,
-            sync: widget.sync,
-            onOpenSettings: _openSettings,
-            mobileStatusBadge: mobileBadge,
-          ),
-          ComicTab(
-            appState: widget.appState,
-            music: widget.music,
-            sync: widget.sync,
-            onOpenSettings: _openSettings,
-            mobileStatusBadge: mobileBadge,
-          ),
-          MusicTab(
-            appState: widget.appState,
-            music: widget.music,
-            sync: widget.sync,
-            onOpenSettings: _openSettings,
-            mobileStatusBadge: mobileBadge,
-          ),
-          SettingsTab(
-            appState: widget.appState,
-            sync: widget.sync,
-            updater: widget.updater,
-            mobileStatusBadge: mobileBadge,
-          ),
-        ];
-
         final content = Stack(
           children: [
-            AnimatedSwitcher(
-              duration: const Duration(milliseconds: 210),
-              reverseDuration: const Duration(milliseconds: 210),
-              switchInCurve:
-                  const Interval(0.32, 1.0, curve: Curves.easeOutCubic),
-              switchOutCurve:
-                  const Interval(0.68, 1.0, curve: Curves.easeInCubic),
-              transitionBuilder: (child, animation) {
-                final isIncoming = child.key == ValueKey(_tabIndex);
-                if (!isIncoming) {
-                  return FadeTransition(opacity: animation, child: child);
-                }
-                return FadeTransition(
-                  opacity: animation,
-                  child: SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(0, 0.012),
-                      end: Offset.zero,
-                    ).animate(animation),
-                    child: child,
-                  ),
-                );
-              },
-              child: KeyedSubtree(
-                key: ValueKey(_tabIndex),
-                child: pages[_tabIndex],
-              ),
-            ),
-            if (widget.music.currentTrack != null)
-              Positioned(
-                left: isWide ? 24 : 12,
-                right: isWide ? 24 : 12,
-                bottom: 14,
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 680),
-                    child: MiniPlayerBar(
-                      appState: widget.appState,
-                      music: widget.music,
-                      compact: !isWide,
+            // Lazy-mounted keep-alive tabs with crisp zero-overlap fade-in:
+            // preserves scroll positions, eliminates remount jank on tab switch,
+            // and never double-exposes outgoing & incoming tabs.
+            for (var i = 0; i < 4; i++)
+              if (_mountedTabs.contains(i))
+                Offstage(
+                  key: ValueKey('aio_tab_$i'),
+                  offstage: _tabIndex != i,
+                  child: TickerMode(
+                    enabled: _tabIndex == i,
+                    child: RepaintBoundary(
+                      child: FadeTransition(
+                        opacity: _tabIndex == i
+                            ? _tabFadeAnim
+                            : kAlwaysCompleteAnimation,
+                        child: _buildTabPage(i, mobileBadge),
+                      ),
                     ),
                   ),
                 ),
+            Positioned(
+              left: isWide ? 24 : 12,
+              right: isWide ? 24 : 12,
+              bottom: 14,
+              child: ListenableBuilder(
+                listenable: widget.music.metaRevision,
+                builder: (_, _) {
+                  if (widget.music.currentTrack == null) {
+                    return const SizedBox.shrink();
+                  }
+                  return Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 680),
+                      child: MiniPlayerBar(
+                        appState: widget.appState,
+                        music: widget.music,
+                        compact: !isWide,
+                      ),
+                    ),
+                  );
+                },
               ),
+            ),
           ],
         );
 

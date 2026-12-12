@@ -53,6 +53,10 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
   DateTime? _lastNetEventAt;
   String? revokedNotice;
 
+  /// Increments ONLY when [status.running] or [status.pendingOfflineItems] actually
+  /// changes, preventing NovelTab/ComicTab/MusicTab from rebuilding on 320ms transfer ticks.
+  final ValueNotifier<int> pendingRevision = ValueNotifier<int>(0);
+
   SyncController(this.appState) {
     appState.onGlobalStateChanged = _schedulePushGlobalState;
     appState.onItemsDeleted = _handleLocalDelete;
@@ -430,7 +434,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
         } catch (_) {}
       }
       await rust_sync.syncStop();
-      status = rust_sync.syncGetStatus();
+      _applyStatus(rust_sync.syncGetStatus());
       await appState.updateDevice(
         appState.device.copyWith(
           syncEnabled: false,
@@ -493,7 +497,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       ),
     );
 
-    status = snap;
+    _applyStatus(snap);
     _lastLibrarySeq = snap.libraryChangedSeq;
 
     // Persist newly generated stable Ed25519 iroh identity key locally
@@ -539,7 +543,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
         _devicesStateChanged(status.devices, next.devices) ||
         _transfersChanged(status.transferTasks, next.transferTasks);
 
-    status = next;
+    _applyStatus(next);
 
     // If this device was revoked/deregistered by another device, shut down cleanly without zombie reconnect
     if (next.phase == 'revoked' && appState.device.syncEnabled) {
@@ -619,6 +623,30 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     return false;
   }
 
+  void _applyStatus(rust_sync.SyncStatusSnapshot next) {
+    final pendingChanged = next.running != status.running ||
+        _pendingItemsChanged(status.pendingOfflineItems, next.pendingOfflineItems);
+    status = next;
+    if (pendingChanged) {
+      pendingRevision.value = pendingRevision.value + 1;
+    }
+  }
+
+  bool _pendingItemsChanged(
+    List<rust_sync.PendingOfflineItem> a,
+    List<rust_sync.PendingOfflineItem> b,
+  ) {
+    if (a.length != b.length) return true;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].relPath != b[i].relPath ||
+          a[i].category != b[i].category ||
+          a[i].sizeBytes != b[i].sizeBytes) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   bool _devicesStateChanged(
     List<rust_sync.SyncDeviceInfo> a,
     List<rust_sync.SyncDeviceInfo> b,
@@ -688,6 +716,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     }
     _pollTimer?.cancel();
     _pushDebounce?.cancel();
+    pendingRevision.dispose();
     super.dispose();
   }
 }

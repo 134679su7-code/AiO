@@ -120,7 +120,6 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   bool _localDirty = false;
   ComicProgress? _remoteAhead;
 
-  ThemeData? _parentTheme;
   final FocusNode _focus = FocusNode();
 
   ComicSeries get _series {
@@ -191,12 +190,6 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   }
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _parentTheme = Theme.of(context);
-  }
-
-  @override
   void dispose() {
     _stopAutoScroll(notify: false);
     _autoScrollTicker?.dispose();
@@ -217,9 +210,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
       _persistProgressNow();
     }
 
-    if (_parentTheme != null) {
-      WindowChrome.syncFromTheme(_parentTheme!);
-    }
+    WindowChrome.popScope(this);
     WindowChrome.setKeepScreenOn(false);
     WindowChrome.setScreenBrightness(null);
     WindowChrome.setImmersive(false);
@@ -277,6 +268,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
       _frozenMediaPadding = mq.padding;
       _frozenMediaViewPadding = mq.viewPadding;
     }
+    WindowChrome.popScope(this);
     WindowChrome.setImmersive(false);
   }
 
@@ -2625,7 +2617,8 @@ class _ComicReaderPageState extends State<ComicReaderPage>
         child: ListenableBuilder(
           listenable: widget.appState,
           builder: (context, _) {
-            WindowChrome.sync(
+            WindowChrome.syncScoped(
+              this,
               isDark: true,
               bg: _kComicCanvasBg,
               text: Colors.white,
@@ -2847,12 +2840,6 @@ class _ComicReaderPageState extends State<ComicReaderPage>
                         },
                         onAfterCloseFullPlayer: () {
                           if (!mounted) return;
-                          WindowChrome.sync(
-                            isDark: true,
-                            bg: _kComicCanvasBg,
-                            text: Colors.white,
-                            border: const Color(0xFF1E2028),
-                          );
                           _applyAndroidVolumeIntercept();
                           _focus.requestFocus();
                         },

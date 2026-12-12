@@ -5,11 +5,13 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
+import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/stable_safe_area.dart';
 import 'package:aio/features/comic/comic_detail_page.dart';
 import 'package:aio/features/comic/comic_image_header.dart';
 import 'package:aio/features/music/cover_ambient_color.dart';
+import 'package:aio/features/music/mini_player_bar.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/music/music_playlist_dialogs.dart';
 import 'package:aio/features/music/reader_music_strip.dart';
@@ -745,6 +747,150 @@ void main() {
     expect(find.byIcon(Icons.skip_previous_rounded), findsOneWidget);
     expect(find.byIcon(Icons.skip_next_rounded), findsOneWidget);
     expect(find.byIcon(Icons.queue_music_rounded), findsOneWidget);
+
+    ctrl.dispose();
+  });
+
+  test('WindowChrome scoped ownership prevents background shell from reverting FullPlayer title bar', () {
+    WindowChrome.resetScopesForTest();
+
+    final darkBase = AioTheme.dark();
+    const paperBg = Color(0xFFF6F2E9);
+    const greenAmbient = Color(0xFF16382E);
+    final novelToken = Object();
+    final playerToken = Object();
+
+    // 1. Base shell sets dark theme
+    WindowChrome.setBaseFromTheme(darkBase);
+    expect(WindowChrome.activeBgColorForTest, darkBase.scaffoldBackgroundColor);
+
+    // 2. FullPlayer opens -> ambient green owns title bar
+    WindowChrome.syncScoped(
+      playerToken,
+      isDark: true,
+      bg: greenAmbient,
+      text: Colors.white,
+      border: greenAmbient,
+    );
+    expect(WindowChrome.activeBgColorForTest, greenAmbient);
+
+    // 3. Background AioShell rebuild calls setBaseFromTheme -> MUST NOT clobber green!
+    WindowChrome.setBaseFromTheme(darkBase);
+    expect(WindowChrome.activeBgColorForTest, greenAmbient);
+
+    // 4. Popping FullPlayer restores base dark chrome cleanly
+    WindowChrome.popScope(playerToken);
+    expect(WindowChrome.activeBgColorForTest, darkBase.scaffoldBackgroundColor);
+
+    // 5. Nested Reader(paper) -> FullPlayer(green) -> pop FullPlayer restores Reader(paper)
+    WindowChrome.syncScoped(
+      novelToken,
+      isDark: false,
+      bg: paperBg,
+      text: Colors.black,
+    );
+    expect(WindowChrome.activeBgColorForTest, paperBg);
+
+    WindowChrome.syncScoped(
+      playerToken,
+      isDark: true,
+      bg: greenAmbient,
+      text: Colors.white,
+    );
+    expect(WindowChrome.activeBgColorForTest, greenAmbient);
+
+    // Pop player (e.g. PopScope) -> immediately restores paper; duplicate pop (dispose) is a no-op
+    WindowChrome.popScope(playerToken);
+    expect(WindowChrome.activeBgColorForTest, paperBg);
+    WindowChrome.popScope(playerToken);
+    expect(WindowChrome.activeBgColorForTest, paperBg);
+
+    // Pop novel -> back to base dark chrome
+    WindowChrome.popScope(novelToken);
+    expect(WindowChrome.activeBgColorForTest, darkBase.scaffoldBackgroundColor);
+
+    WindowChrome.resetScopesForTest();
+  });
+
+  testWidgets('MiniPlayerBar lyric switcher never overlaps outgoing and incoming lines',
+      (tester) async {
+    final appState = AioAppState();
+    final ctrl = MusicController();
+    final t1 = MusicTrack(
+      id: 'trk_mini_1',
+      relPath: 'Music/A.flac',
+      absPath: '/tmp/A.flac',
+      folder: '',
+      title: 'Track One',
+      artist: 'LINE_ALPHA',
+      album: '默认专辑',
+      durationMs: BigInt.from(180000),
+      sizeBytes: BigInt.from(1000000),
+      modifiedMs: 1000,
+      hasEmbeddedCover: false,
+      format: 'flac',
+    );
+    final t2 = MusicTrack(
+      id: 'trk_mini_2',
+      relPath: 'Music/B.flac',
+      absPath: '/tmp/B.flac',
+      folder: '',
+      title: 'Track Two',
+      artist: 'LINE_BETA',
+      album: '默认专辑',
+      durationMs: BigInt.from(180000),
+      sizeBytes: BigInt.from(1000000),
+      modifiedMs: 1000,
+      hasEmbeddedCover: false,
+      format: 'flac',
+    );
+    ctrl.restoreSession(
+      libraryTracks: [t1, t2],
+      playModeKey: 'sequence',
+      volume: 1.0,
+      lastTrackId: 'trk_mini_1',
+      queueIds: ['trk_mini_1', 'trk_mini_2'],
+      positionMs: 0,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AioTheme.dark(),
+        home: Scaffold(
+          body: Align(
+            alignment: Alignment.bottomCenter,
+            child: MiniPlayerBar(appState: appState, music: ctrl),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('LINE_ALPHA'), findsOneWidget);
+
+    double textOpacity(String label) {
+      final f = find.text(label);
+      if (f.evaluate().isEmpty) return 0.0;
+      var op = 1.0;
+      for (final ft in tester.widgetList<FadeTransition>(
+        find.ancestor(of: f, matching: find.byType(FadeTransition)),
+      )) {
+        op *= ft.opacity.value;
+      }
+      return op;
+    }
+
+    // Remove first track while paused so subtitle switches from LINE_ALPHA -> LINE_BETA
+    await ctrl.removeFromQueueAt(0);
+    await tester.pump();
+    for (var ms = 0; ms <= 260; ms += 15) {
+      final opA = textOpacity('LINE_ALPHA');
+      final opB = textOpacity('LINE_BETA');
+      expect(opA > 0.001 && opB > 0.001, isFalse,
+          reason: 'MiniPlayerBar lyric overlap at ${ms}ms: opA=$opA opB=$opB');
+      await tester.pump(const Duration(milliseconds: 15));
+    }
+    await tester.pumpAndSettle();
+    expect(textOpacity('LINE_BETA'), closeTo(1.0, 1e-6));
 
     ctrl.dispose();
   });

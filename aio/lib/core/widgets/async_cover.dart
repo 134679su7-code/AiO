@@ -73,71 +73,96 @@ class _AsyncCoverState extends State<AsyncCover> {
     final bgTop = HSLColor.fromAHSL(1, hue, isDark ? 0.22 : 0.24, isDark ? 0.20 : 0.88).toColor();
     final bgBot = HSLColor.fromAHSL(1, (hue + 28) % 360, isDark ? 0.25 : 0.28, isDark ? 0.14 : 0.80).toColor();
 
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+
     return ClipRRect(
       borderRadius: widget.borderRadius,
-      child: AnimatedSwitcher(
-        duration: AioMotion.fast,
-        child: _bytes != null
-            ? Image.memory(
-                _bytes!,
-                key: ValueKey('img_${widget.cacheKey}'),
-                fit: widget.fit,
-                width: double.infinity,
-                height: double.infinity,
-                gaplessPlayback: true,
-              )
-            : Container(
-                key: ValueKey('ph_${widget.cacheKey}'),
-                width: double.infinity,
-                height: double.infinity,
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [bgTop, bgBot],
-                  ),
-                ),
-                child: LayoutBuilder(
-                  builder: (context, constraints) {
-                    final shortest = constraints.biggest.shortestSide;
-                    final isTiny = shortest < 52;
-                    final pad = isTiny ? 4.0 : 10.0;
-                    final iconSize = isTiny
-                        ? (shortest * 0.56).clamp(14.0, 22.0)
-                        : 26.0;
-                    final showLabel =
-                        widget.fallbackLabel.isNotEmpty && shortest >= 64;
-                    return Padding(
-                      padding: EdgeInsets.all(pad),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(
-                            widget.fallbackIcon,
-                            size: iconSize,
-                            color: scheme.onSurface.withValues(alpha: 0.45),
-                          ),
-                          if (showLabel) ...[
-                            const SizedBox(height: 6),
-                            Text(
-                              widget.fallbackLabel,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w500,
-                                color: scheme.onSurface.withValues(alpha: 0.65),
-                                height: 1.25,
-                              ),
-                            ),
-                          ],
-                        ],
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final logicalW = constraints.maxWidth.isFinite
+              ? constraints.maxWidth
+              : constraints.biggest.shortestSide;
+          final physW = logicalW.isFinite && logicalW > 0 ? logicalW * dpr : 256.0;
+          // Quantize decode buckets so thumbnails (48dp) never decode 3000x3000 (36MB)
+          // textures while full-player covers (380dp) stay razor-sharp on HiDPI displays.
+          final int decodeWidth;
+          if (physW <= 128) {
+            decodeWidth = 128;
+          } else if (physW <= 256) {
+            decodeWidth = 256;
+          } else if (physW <= 512) {
+            decodeWidth = 512;
+          } else {
+            decodeWidth = 960;
+          }
+
+          return AnimatedSwitcher(
+            duration: AioMotion.fast,
+            child: _bytes != null
+                ? Image.memory(
+                    _bytes!,
+                    key: ValueKey('img_${widget.cacheKey}_$decodeWidth'),
+                    cacheWidth: decodeWidth,
+                    fit: widget.fit,
+                    width: double.infinity,
+                    height: double.infinity,
+                    gaplessPlayback: true,
+                    filterQuality: FilterQuality.medium,
+                  )
+                : Container(
+                    key: ValueKey('ph_${widget.cacheKey}'),
+                    width: double.infinity,
+                    height: double.infinity,
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [bgTop, bgBot],
                       ),
-                    );
-                  },
-                ),
-              ),
+                    ),
+                    child: Builder(
+                      builder: (_) {
+                        final shortest = constraints.biggest.shortestSide;
+                        final isTiny = shortest < 52;
+                        final pad = isTiny ? 4.0 : 10.0;
+                        final iconSize = isTiny
+                            ? (shortest * 0.56).clamp(14.0, 22.0)
+                            : 26.0;
+                        final showLabel =
+                            widget.fallbackLabel.isNotEmpty && shortest >= 64;
+                        return Padding(
+                          padding: EdgeInsets.all(pad),
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(
+                                widget.fallbackIcon,
+                                size: iconSize,
+                                color: scheme.onSurface.withValues(alpha: 0.45),
+                              ),
+                              if (showLabel) ...[
+                                const SizedBox(height: 6),
+                                Text(
+                                  widget.fallbackLabel,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w500,
+                                    color: scheme.onSurface.withValues(alpha: 0.65),
+                                    height: 1.25,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+          );
+        },
       ),
     );
   }

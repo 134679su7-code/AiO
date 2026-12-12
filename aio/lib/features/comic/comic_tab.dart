@@ -673,7 +673,7 @@ class _ComicTabState extends State<ComicTab> {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: Listenable.merge([widget.appState, widget.sync]),
+      listenable: Listenable.merge([widget.appState, widget.sync.pendingRevision]),
       builder: (context, _) {
         final comics = widget.appState.comics;
         final sortedComics = _sortByRecent(comics);

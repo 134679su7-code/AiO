@@ -50,10 +50,9 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
   bool _isScrubbing = false;
   double _scrubMs = 0.0;
 
-  // Cover ambient tint & parent theme restore
+  // Cover ambient tint
   String? _ambientCoverKey;
   Color? _ambientSeedColor;
-  ThemeData? _parentTheme;
 
   @override
   void initState() {
@@ -72,12 +71,6 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
   }
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _parentTheme = Theme.of(context);
-  }
-
-  @override
   void dispose() {
     FullPlayerPage._openCount = math.max(0, FullPlayerPage._openCount - 1);
     if (Platform.isWindows) {
@@ -85,9 +78,7 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
     }
     widget.music.lyricRevision.removeListener(_onLyricRevisionChanged);
     widget.music.removeListener(_onTrackMetaChanged);
-    if (_parentTheme != null) {
-      WindowChrome.syncFromTheme(_parentTheme!);
-    }
+    WindowChrome.popScope(this);
     _lyricScroll.dispose();
     super.dispose();
   }
@@ -684,29 +675,31 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
     bool enableSwipeSkip = false,
   }) {
     final radius = math.max(16.0, size * 0.068);
-    final cover = Hero(
-      tag: 'aio_music_cover_${track.id}',
-      child: Container(
-        width: size,
-        height: size,
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(radius),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.28),
-              blurRadius: 32,
-              offset: const Offset(0, 16),
-            ),
-          ],
-        ),
-        child: AsyncCover(
-          cacheKey: 'trk_${track.id}_${track.modifiedMs}',
-          initialBytes:
-              widget.appState.peekCover('trk_${track.id}_${track.modifiedMs}'),
-          loader: () => widget.appState.loadTrackCover(track),
-          fallbackLabel: track.album,
-          fallbackIcon: Icons.album_rounded,
-          borderRadius: BorderRadius.circular(radius),
+    final cover = RepaintBoundary(
+      child: Hero(
+        tag: 'aio_music_cover_${track.id}',
+        child: Container(
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(radius),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.28),
+                blurRadius: 32,
+                offset: const Offset(0, 16),
+              ),
+            ],
+          ),
+          child: AsyncCover(
+            cacheKey: 'trk_${track.id}_${track.modifiedMs}',
+            initialBytes:
+                widget.appState.peekCover('trk_${track.id}_${track.modifiedMs}'),
+            loader: () => widget.appState.loadTrackCover(track),
+            fallbackLabel: track.album,
+            fallbackIcon: Icons.album_rounded,
+            borderRadius: BorderRadius.circular(radius),
+          ),
         ),
       ),
     );
@@ -990,53 +983,57 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
                 }
                 return false;
               },
-              child: ShaderMask(
-                shaderCallback: (rect) => const LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [
-                    Colors.transparent,
-                    Colors.black,
-                    Colors.black,
-                    Colors.transparent,
-                  ],
-                  stops: [0.0, 0.12, 0.88, 1.0],
-                ).createShader(rect),
-                blendMode: BlendMode.dstIn,
-                child: ScrollConfiguration(
-                  behavior: ScrollConfiguration.of(context).copyWith(
-                    scrollbars: false,
-                  ),
-                  child: SingleChildScrollView(
-                    key: _lyricViewportKey,
-                    controller: _lyricScroll,
-                    physics: const BouncingScrollPhysics(
-                      parent: AlwaysScrollableScrollPhysics(),
+              child: RepaintBoundary(
+                child: ShaderMask(
+                  shaderCallback: (rect) => const LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      Colors.transparent,
+                      Colors.black,
+                      Colors.black,
+                      Colors.transparent,
+                    ],
+                    stops: [0.0, 0.12, 0.88, 1.0],
+                  ).createShader(rect),
+                  blendMode: BlendMode.dstIn,
+                  child: ScrollConfiguration(
+                    behavior: ScrollConfiguration.of(context).copyWith(
+                      scrollbars: false,
                     ),
-                    padding:
-                        EdgeInsets.symmetric(vertical: padY, horizontal: 16),
-                    child: Column(
-                      crossAxisAlignment: alignLeft
-                          ? CrossAxisAlignment.start
-                          : CrossAxisAlignment.stretch,
-                      children: [
-                        for (var i = 0; i < lines.length; i++)
-                          _LyricLineBlock(
-                            key: _lineKeys[i],
-                            line: lines[i],
-                            isActive: i == active,
-                            alignLeft: alignLeft,
-                            onTap: () {
-                              _pauseAutoScrollUntil = null;
-                              widget.music.seek(
-                                Duration(milliseconds: lines[i].timeMs.toInt()),
-                              );
-                              WidgetsBinding.instance.addPostFrameCallback((_) {
-                                if (mounted) _scrollToActiveLine(jump: false);
-                              });
-                            },
-                          ),
-                      ],
+                    child: SingleChildScrollView(
+                      key: _lyricViewportKey,
+                      controller: _lyricScroll,
+                      physics: const BouncingScrollPhysics(
+                        parent: AlwaysScrollableScrollPhysics(),
+                      ),
+                      padding:
+                          EdgeInsets.symmetric(vertical: padY, horizontal: 16),
+                      child: Column(
+                        crossAxisAlignment: alignLeft
+                            ? CrossAxisAlignment.start
+                            : CrossAxisAlignment.stretch,
+                        children: [
+                          for (var i = 0; i < lines.length; i++)
+                            _LyricLineBlock(
+                              key: _lineKeys[i],
+                              line: lines[i],
+                              isActive: i == active,
+                              alignLeft: alignLeft,
+                              onTap: () {
+                                _pauseAutoScrollUntil = null;
+                                widget.music.seek(
+                                  Duration(
+                                      milliseconds: lines[i].timeMs.toInt()),
+                                );
+                                WidgetsBinding.instance
+                                    .addPostFrameCallback((_) {
+                                  if (mounted) _scrollToActiveLine(jump: false);
+                                });
+                              },
+                            ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -1288,36 +1285,47 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
         );
 
         // Seamlessly adapt Windows 11 DWM title bar & border (and Android status bar)
-        // to the exact top ambient backdrop color so there is ZERO harsh dark stripe!
-        WindowChrome.sync(
+        // via route-scoped ownership so background shell rebuilds can NEVER revert it!
+        WindowChrome.syncScoped(
+          this,
           isDark: theme.brightness == Brightness.dark,
           bg: bgColors.first,
           text: scheme.onSurface,
           border: bgColors.first,
         );
 
-        return StableSystemInsetsScope(
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 450),
-            curve: Curves.easeOutCubic,
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: bgColors,
-              ),
-            ),
-            child: Scaffold(
-              backgroundColor: Colors.transparent,
-              appBar: AppBar(
-                backgroundColor: Colors.transparent,
-                elevation: 0,
-                scrolledUnderElevation: 0,
-                leading: IconButton(
-                  tooltip: '收起播放器',
-                  icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 28),
-                  onPressed: () => Navigator.pop(context),
+        return PopScope(
+          canPop: true,
+          onPopInvokedWithResult: (didPop, _) {
+            if (didPop) {
+              WindowChrome.popScope(this);
+            }
+          },
+          child: StableSystemInsetsScope(
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 450),
+              curve: Curves.easeOutCubic,
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: bgColors,
                 ),
+              ),
+              child: Scaffold(
+                backgroundColor: Colors.transparent,
+                appBar: AppBar(
+                  backgroundColor: Colors.transparent,
+                  elevation: 0,
+                  scrolledUnderElevation: 0,
+                  leading: IconButton(
+                    tooltip: '收起播放器',
+                    icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 28),
+                    onPressed: () {
+                      WindowChrome.popScope(this);
+                      Navigator.pop(context);
+                    },
+                  ),
                 actions: [
                   if (mode == _PlayerLayoutMode.phonePortrait)
                     TextButton(
@@ -1396,6 +1404,7 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
                 ),
               ),
             ),
+          ),
           ),
         );
       },

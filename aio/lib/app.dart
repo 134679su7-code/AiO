@@ -7,7 +7,11 @@ import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/update/update_controller.dart';
 
-class AioApp extends StatelessWidget {
+/// Root MaterialApp shell.
+/// Caches [ThemeData] instances and rebuilds ONLY when [themeMode] or [customFontFamily]
+/// actually changes — preventing progress saves, music session persistence, or library
+/// mutations from triggering full-app AnimatedTheme storms.
+class AioApp extends StatefulWidget {
   final AioAppState appState;
   final MusicController music;
   final SyncController sync;
@@ -22,30 +26,74 @@ class AioApp extends StatelessWidget {
   });
 
   @override
+  State<AioApp> createState() => _AioAppState();
+}
+
+class _AioAppState extends State<AioApp> {
+  late ThemeMode _themeMode;
+  late String _customFont;
+  late ThemeData _lightTheme;
+  late ThemeData _darkTheme;
+
+  @override
+  void initState() {
+    super.initState();
+    _themeMode = widget.appState.themeMode;
+    _customFont = widget.appState.device.customFontFamily;
+    _lightTheme = AioTheme.light(customFont: _customFont);
+    _darkTheme = AioTheme.dark(customFont: _customFont);
+    widget.appState.addListener(_onAppStateChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant AioApp oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.appState != widget.appState) {
+      oldWidget.appState.removeListener(_onAppStateChanged);
+      widget.appState.addListener(_onAppStateChanged);
+      _onAppStateChanged();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.appState.removeListener(_onAppStateChanged);
+    super.dispose();
+  }
+
+  void _onAppStateChanged() {
+    final nextMode = widget.appState.themeMode;
+    final nextFont = widget.appState.device.customFontFamily;
+    if (nextMode == _themeMode && nextFont == _customFont) return;
+    setState(() {
+      _themeMode = nextMode;
+      if (nextFont != _customFont) {
+        _customFont = nextFont;
+        _lightTheme = AioTheme.light(customFont: _customFont);
+        _darkTheme = AioTheme.dark(customFont: _customFont);
+      }
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: appState,
-      builder: (context, _) {
-        final customFont = appState.device.customFontFamily;
-        return MaterialApp(
-          title: 'AiO',
-          debugShowCheckedModeBanner: false,
-          locale: const Locale('zh', 'CN'),
-          theme: AioTheme.light(customFont: customFont),
-          darkTheme: AioTheme.dark(customFont: customFont),
-          themeMode: appState.themeMode,
-          builder: (context, child) => ColoredBox(
-            color: Theme.of(context).scaffoldBackgroundColor,
-            child: child ?? const SizedBox.shrink(),
-          ),
-          home: AioShell(
-            appState: appState,
-            music: music,
-            sync: sync,
-            updater: updater,
-          ),
-        );
-      },
+    return MaterialApp(
+      title: 'AiO',
+      debugShowCheckedModeBanner: false,
+      locale: const Locale('zh', 'CN'),
+      theme: _lightTheme,
+      darkTheme: _darkTheme,
+      themeMode: _themeMode,
+      builder: (context, child) => ColoredBox(
+        color: Theme.of(context).scaffoldBackgroundColor,
+        child: child ?? const SizedBox.shrink(),
+      ),
+      home: AioShell(
+        appState: widget.appState,
+        music: widget.music,
+        sync: widget.sync,
+        updater: widget.updater,
+      ),
     );
   }
 }

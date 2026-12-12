@@ -123,6 +123,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
         _persistProgressNow();
       }
     }
+    WindowChrome.popScope(this);
     WindowChrome.setKeepScreenOn(false);
     WindowChrome.setScreenBrightness(null);
     WindowChrome.setImmersive(false);
@@ -152,6 +153,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
       _frozenMediaPadding = mq.padding;
       _frozenMediaViewPadding = mq.viewPadding;
     }
+    WindowChrome.popScope(this);
     WindowChrome.setImmersive(false);
   }
 
@@ -908,7 +910,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
             isDark ? const Color(0xFF8C909C) : const Color(0xFF6B6E76);
         final accent = theme.colorScheme.primary;
 
-        WindowChrome.sync(isDark: isDark, bg: bg, text: ink);
+        WindowChrome.syncScoped(this, isDark: isDark, bg: bg, text: ink);
 
         final mq = MediaQuery.of(context);
         final screenW = mq.size.width;
@@ -1043,7 +1045,6 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                       isDark: isDark,
                       onAfterCloseFullPlayer: () {
                         if (!mounted) return;
-                        WindowChrome.sync(isDark: isDark, bg: bg, text: ink);
                         _focusNode.requestFocus();
                       },
                     ),

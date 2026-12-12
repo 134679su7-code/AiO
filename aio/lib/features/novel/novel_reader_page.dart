@@ -173,6 +173,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
       _frozenMediaPadding = mq.padding;
       _frozenMediaViewPadding = mq.viewPadding;
     }
+    WindowChrome.popScope(this);
     WindowChrome.setImmersive(false);
   }
 
@@ -324,6 +325,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     _retiredScrollCtrls.clear();
     _pageCtrl?.dispose();
     _focusNode.dispose();
+    WindowChrome.popScope(this);
     WindowChrome.setKeepScreenOn(false);
     WindowChrome.setScreenBrightness(null);
     WindowChrome.setImmersive(false);
@@ -3930,7 +3932,8 @@ class _NovelReaderPageState extends State<NovelReaderPage>
         final screenW = MediaQuery.sizeOf(context).width;
         final usePaged = _usePagedMode(g, screenW);
 
-        WindowChrome.sync(
+        WindowChrome.syncScoped(
+          this,
           isDark: pal.isDark,
           bg: pal.bg,
           text: pal.text,
@@ -4145,15 +4148,6 @@ class _NovelReaderPageState extends State<NovelReaderPage>
                     },
                     onAfterCloseFullPlayer: () {
                       if (!mounted) return;
-                      final latestPal = NovelReaderPalette.byId(
-                        widget.appState.global.novelThemeId,
-                      );
-                      WindowChrome.sync(
-                        isDark: latestPal.isDark,
-                        bg: latestPal.bg,
-                        text: latestPal.text,
-                        border: latestPal.surface,
-                      );
                       _applyAndroidVolumeIntercept();
                       _focusNode.requestFocus();
                     },

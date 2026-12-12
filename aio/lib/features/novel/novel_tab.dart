@@ -618,7 +618,7 @@ class _NovelTabState extends State<NovelTab> {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: Listenable.merge([widget.appState, widget.sync]),
+      listenable: Listenable.merge([widget.appState, widget.sync.pendingRevision]),
       builder: (context, _) {
         final novels = widget.appState.novels;
         final sortedNovels = _sortByRecent(novels);

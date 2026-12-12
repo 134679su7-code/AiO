@@ -3,6 +3,27 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+class _ChromeSpec {
+  final bool isDark;
+  final Color bg;
+  final Color text;
+  final Color? border;
+
+  const _ChromeSpec({
+    required this.isDark,
+    required this.bg,
+    required this.text,
+    this.border,
+  });
+}
+
+class _ScopedChrome {
+  final Object token;
+  _ChromeSpec spec;
+
+  _ScopedChrome(this.token, this.spec);
+}
+
 /// Synchronizes Windows 11 DWM native title bar colors seamlessly with the current
 /// app theme or active reader canvas, and handles Windows Clipboard History (Win+V)
 /// synthetic paste forwarding. Zero-cost no-op on Android.
@@ -13,6 +34,19 @@ class WindowChrome {
   static bool? _lastMinimizeToTray;
   static bool _immersive = false;
   static bool _initialized = false;
+  static _ChromeSpec? _baseSpec;
+  static final List<_ScopedChrome> _scopes = [];
+
+  @visibleForTesting
+  static Color? get activeBgColorForTest =>
+      _scopes.isNotEmpty ? _scopes.last.spec.bg : _baseSpec?.bg;
+
+  @visibleForTesting
+  static void resetScopesForTest() {
+    _scopes.clear();
+    _baseSpec = null;
+    _lastSignature = null;
+  }
 
   static bool get isImmersive => _immersive;
   static Future<void> Function()? _onTrayExit;
@@ -241,13 +275,72 @@ class WindowChrome {
     } catch (_) {}
   }
 
-  static void syncFromTheme(ThemeData theme) {
-    final isDark = theme.brightness == Brightness.dark;
+  static void _applySpec(_ChromeSpec spec) {
     sync(
-      isDark: isDark,
+      isDark: spec.isDark,
+      bg: spec.bg,
+      text: spec.text,
+      border: spec.border,
+    );
+  }
+
+  /// Updates the base shell chrome (e.g. AioShell).
+  /// Never overwrites an active top-route override such as FullPlayerPage or readers;
+  /// instead caches the latest base theme so popping back restores it instantaneously.
+  static void setBaseFromTheme(ThemeData theme) {
+    final spec = _ChromeSpec(
+      isDark: theme.brightness == Brightness.dark,
       bg: theme.scaffoldBackgroundColor,
       text: theme.colorScheme.onSurface,
       border: theme.colorScheme.outlineVariant,
     );
+    _baseSpec = spec;
+    if (_scopes.isEmpty) {
+      _applySpec(spec);
+    }
+  }
+
+  /// Pushes or updates a route-owned chrome override (FullPlayerPage / Readers).
+  /// Applies to native DWM/status bar ONLY when [token] is the topmost active scope.
+  static void syncScoped(
+    Object token, {
+    required bool isDark,
+    required Color bg,
+    required Color text,
+    Color? border,
+  }) {
+    final spec = _ChromeSpec(
+      isDark: isDark,
+      bg: bg,
+      text: text,
+      border: border,
+    );
+    final idx = _scopes.indexWhere((e) => identical(e.token, token));
+    if (idx >= 0) {
+      _scopes[idx].spec = spec;
+    } else {
+      _scopes.add(_ScopedChrome(token, spec));
+    }
+    if (identical(_scopes.last.token, token)) {
+      _applySpec(spec);
+    }
+  }
+
+  /// Releases a route-owned chrome override and immediately restores the previous
+  /// scope (e.g., returning from FullPlayerPage to NovelReaderPage) or base shell.
+  /// Idempotent: safe to call from both PopScope and dispose().
+  static void popScope(Object token) {
+    final idx = _scopes.indexWhere((e) => identical(e.token, token));
+    if (idx < 0) return;
+    _scopes.removeAt(idx);
+    if (_scopes.isNotEmpty) {
+      _applySpec(_scopes.last.spec);
+    } else if (_baseSpec != null) {
+      _applySpec(_baseSpec!);
+    }
+  }
+
+  static void syncFromTheme(ThemeData theme) {
+    setBaseFromTheme(theme);
   }
 }

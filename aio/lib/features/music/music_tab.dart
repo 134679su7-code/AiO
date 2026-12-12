@@ -1068,7 +1068,11 @@ class _MusicTabState extends State<MusicTab> {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: Listenable.merge([widget.appState, widget.music, widget.sync]),
+      listenable: Listenable.merge([
+        widget.appState,
+        widget.music.metaRevision,
+        widget.sync.pendingRevision,
+      ]),
       builder: (context, _) {
         final tracks = widget.appState.tracks;
         final pendingOffline = widget.sync.pendingForCategory('music');
