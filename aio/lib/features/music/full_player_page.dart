@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' show lerpDouble;
 
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -1131,21 +1132,37 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
                             : CrossAxisAlignment.stretch,
                         children: [
                           for (var i = 0; i < lines.length; i++)
-                            _LyricLineBlock(
-                              key: _lineKeys[i],
-                              line: lines[i],
-                              isActive: i == active,
-                              alignLeft: alignLeft,
-                              onTap: () {
-                                _pauseAutoScrollUntil = null;
-                                widget.music.seek(
-                                  Duration(
-                                      milliseconds: lines[i].timeMs.toInt()),
+                            Builder(
+                              builder: (_) {
+                                final startMs = lines[i].timeMs.toInt();
+                                final nextStartMs = (i + 1 < lines.length)
+                                    ? lines[i + 1].timeMs.toInt()
+                                    : widget.music.duration.inMilliseconds;
+                                final lineDurMs = (nextStartMs > startMs
+                                        ? nextStartMs - startMs
+                                        : 4500)
+                                    .clamp(650, 12000);
+                                return _LyricLineBlock(
+                                  key: _lineKeys[i],
+                                  line: lines[i],
+                                  music: widget.music,
+                                  startMs: startMs,
+                                  durationMs: lineDurMs,
+                                  isActive: i == active,
+                                  alignLeft: alignLeft,
+                                  onTap: () {
+                                    _pauseAutoScrollUntil = null;
+                                    widget.music.seek(
+                                      Duration(milliseconds: startMs),
+                                    );
+                                    WidgetsBinding.instance
+                                        .addPostFrameCallback((_) {
+                                      if (mounted) {
+                                        _scrollToActiveLine(jump: false);
+                                      }
+                                    });
+                                  },
                                 );
-                                WidgetsBinding.instance
-                                    .addPostFrameCallback((_) {
-                                  if (mounted) _scrollToActiveLine(jump: false);
-                                });
                               },
                             ),
                         ],
@@ -1557,12 +1574,17 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
   }
 }
 
-/// Zero-reflow GPU-composited bilingual lyric line.
-/// Always lays out at static full font size with explicit Windows CJK font family
-/// (preventing mixed Japanese/Chinese font weights) and smoothly animates scale + opacity
-/// without ever changing layout height during scrolling.
-class _LyricLineBlock extends StatelessWidget {
+/// Zero-reflow GPU-composited bilingual lyric line with 60/120fps progressive
+/// karaoke character sweep on the active line (progress bar formed by the glyphs).
+///
+/// Inactive lines stay completely static with zero Tickers or CustomPainters.
+/// Only the single active line runs a local RepaintBoundary-isolated Ticker while
+/// playing, sweeping multi-line wrapped lyrics strictly in reading order.
+class _LyricLineBlock extends StatefulWidget {
   final LrcLine line;
+  final MusicController music;
+  final int startMs;
+  final int durationMs;
   final bool isActive;
   final bool alignLeft;
   final VoidCallback onTap;
@@ -1570,15 +1592,128 @@ class _LyricLineBlock extends StatelessWidget {
   const _LyricLineBlock({
     super.key,
     required this.line,
+    required this.music,
+    required this.startMs,
+    required this.durationMs,
     required this.isActive,
     required this.alignLeft,
     required this.onTap,
   });
 
   @override
+  State<_LyricLineBlock> createState() => _LyricLineBlockState();
+}
+
+class _LyricLineBlockState extends State<_LyricLineBlock>
+    with SingleTickerProviderStateMixin {
+  Ticker? _ticker;
+  final ValueNotifier<double> _progress = ValueNotifier<double>(0.0);
+  bool _listening = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncActiveState();
+  }
+
+  @override
+  void didUpdateWidget(covariant _LyricLineBlock oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.music != widget.music && _listening) {
+      _detachListeners(oldWidget.music);
+    }
+    if (oldWidget.isActive != widget.isActive ||
+        oldWidget.startMs != widget.startMs ||
+        oldWidget.durationMs != widget.durationMs ||
+        oldWidget.music != widget.music) {
+      _syncActiveState();
+    }
+  }
+
+  @override
+  void dispose() {
+    _detachListeners(widget.music);
+    _ticker?.dispose();
+    _progress.dispose();
+    super.dispose();
+  }
+
+  void _attachListeners() {
+    if (_listening) return;
+    _listening = true;
+    widget.music.isPlayingNotifier.addListener(_onMusicEvent);
+    widget.music.seekRevision.addListener(_onMusicEvent);
+    widget.music.lyricRevision.addListener(_onMusicEvent);
+  }
+
+  void _detachListeners(MusicController m) {
+    if (!_listening) return;
+    _listening = false;
+    m.isPlayingNotifier.removeListener(_onMusicEvent);
+    m.seekRevision.removeListener(_onMusicEvent);
+    m.lyricRevision.removeListener(_onMusicEvent);
+  }
+
+  double _computeProgress() {
+    if (widget.durationMs <= 0) return 0.0;
+    final effMs =
+        widget.music.interpolatedPositionMs + widget.music.currentLyricOffsetMs;
+    return ((effMs - widget.startMs) / widget.durationMs).clamp(0.0, 1.0);
+  }
+
+  void _onMusicEvent() {
+    if (!widget.isActive) return;
+    _progress.value = _computeProgress();
+    _syncTicker();
+  }
+
+  void _syncActiveState() {
+    if (!widget.isActive) {
+      _detachListeners(widget.music);
+      _ticker?.stop();
+      if (_progress.value != 0.0) {
+        _progress.value = 0.0;
+      }
+      return;
+    }
+    _attachListeners();
+    _progress.value = _computeProgress();
+    _syncTicker();
+  }
+
+  void _syncTicker() {
+    final shouldRun =
+        widget.isActive && widget.music.isPlaying && _progress.value < 0.999;
+    if (shouldRun) {
+      _ticker ??= createTicker(_onTick);
+      if (!_ticker!.isActive) {
+        _ticker!.start();
+      }
+    } else {
+      _ticker?.stop();
+    }
+  }
+
+  void _onTick(Duration _) {
+    if (!widget.isActive || !widget.music.isPlaying) {
+      _ticker?.stop();
+      return;
+    }
+    final next = _computeProgress();
+    if ((next - _progress.value).abs() > 0.0015 || next >= 1.0) {
+      _progress.value = next;
+    }
+    if (next >= 0.999) {
+      _ticker?.stop();
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final subLines = line.text
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final subLines = widget.line.text
         .split('\n')
         .map((s) => s.trim())
         .where((s) => s.isNotEmpty)
@@ -1588,69 +1723,99 @@ class _LyricLineBlock extends StatelessWidget {
     final primaryText = subLines.first;
     final translations =
         subLines.length > 1 ? subLines.sublist(1) : const <String>[];
-    final textAlign = alignLeft ? TextAlign.left : TextAlign.center;
+    final textAlign = widget.alignLeft ? TextAlign.left : TextAlign.center;
     final fontFam = Platform.isWindows ? 'Microsoft YaHei UI' : null;
+
+    final primaryStyle = TextStyle(
+      fontFamily: fontFam,
+      fontFamilyFallback: AioTheme.cjkFallback,
+      fontSize: 19.5,
+      fontWeight: FontWeight.w700,
+      color: scheme.onSurface,
+      height: 1.42,
+    );
+    final transBaseStyle = TextStyle(
+      fontFamily: fontFam,
+      fontFamilyFallback: AioTheme.cjkFallback,
+      fontSize: 14.5,
+      // Pure Regular (w400) avoids Windows DirectWrite synthetic w500 CJK fallback
+      fontWeight: FontWeight.w400,
+      color: scheme.onSurfaceVariant.withValues(alpha: 0.42),
+      height: 1.4,
+    );
+
+    final primaryHighlight =
+        isDark ? const Color(0xFF4ABCFF) : scheme.primary;
+    final transHighlight =
+        isDark ? const Color(0xFF7AD2FF) : scheme.primary;
+    final transActiveBase = scheme.onSurface.withValues(alpha: 0.62);
 
     return Container(
       width: double.infinity,
       margin: const EdgeInsets.symmetric(vertical: 5),
       child: InkWell(
         borderRadius: BorderRadius.circular(12),
-        onTap: onTap,
+        onTap: widget.onTap,
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
           child: TweenAnimationBuilder<double>(
-            tween: Tween<double>(end: isActive ? 1.0 : 0.0),
+            tween: Tween<double>(end: widget.isActive ? 1.0 : 0.0),
             duration: const Duration(milliseconds: 360),
             curve: Curves.easeOutCubic,
             builder: (context, t, _) {
               final scale = lerpDouble(0.89, 1.0, t)!;
               final primaryOpacity = lerpDouble(0.38, 1.0, t)!;
-              final transColor = Color.lerp(
-                scheme.onSurfaceVariant.withValues(alpha: 0.42),
-                scheme.primary.withValues(alpha: 0.96),
-                t,
-              )!;
 
               return Transform.scale(
                 scale: scale,
                 alignment:
-                    alignLeft ? Alignment.centerLeft : Alignment.center,
+                    widget.alignLeft ? Alignment.centerLeft : Alignment.center,
                 child: Column(
-                  crossAxisAlignment: alignLeft
+                  crossAxisAlignment: widget.alignLeft
                       ? CrossAxisAlignment.start
                       : CrossAxisAlignment.center,
                   children: [
-                    Opacity(
-                      opacity: primaryOpacity,
-                      child: Text(
-                        primaryText,
-                        textAlign: textAlign,
-                        style: TextStyle(
-                          fontFamily: fontFam,
-                          fontFamilyFallback: AioTheme.cjkFallback,
-                          fontSize: 19.5,
-                          fontWeight: FontWeight.w700,
-                          color: scheme.onSurface,
-                          height: 1.42,
+                    if (widget.isActive)
+                      RepaintBoundary(
+                        child: _KaraokeWrappedText(
+                          text: primaryText,
+                          style: primaryStyle,
+                          textAlign: textAlign,
+                          baseColor: scheme.onSurface,
+                          highlightColor: primaryHighlight,
+                          progressListenable: _progress,
+                        ),
+                      )
+                    else
+                      Opacity(
+                        opacity: primaryOpacity,
+                        child: Text(
+                          primaryText,
+                          textAlign: textAlign,
+                          style: primaryStyle,
                         ),
                       ),
-                    ),
                     for (final tr in translations) ...[
                       const SizedBox(height: 5),
-                      Text(
-                        tr,
-                        textAlign: textAlign,
-                        style: TextStyle(
-                          fontFamily: fontFam,
-                          fontFamilyFallback: AioTheme.cjkFallback,
-                          fontSize: 14.5,
-                          // Pure Regular (w400) avoids Windows DirectWrite synthetic w500 CJK fallback
-                          fontWeight: FontWeight.w400,
-                          color: transColor,
-                          height: 1.4,
+                      if (widget.isActive)
+                        RepaintBoundary(
+                          child: _KaraokeWrappedText(
+                            text: tr,
+                            style: transBaseStyle.copyWith(
+                              color: transActiveBase,
+                            ),
+                            textAlign: textAlign,
+                            baseColor: transActiveBase,
+                            highlightColor: transHighlight,
+                            progressListenable: _progress,
+                          ),
+                        )
+                      else
+                        Text(
+                          tr,
+                          textAlign: textAlign,
+                          style: transBaseStyle,
                         ),
-                      ),
                     ],
                   ],
                 ),
@@ -1660,5 +1825,161 @@ class _LyricLineBlock extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+/// Pixel-exact reading-order multi-line karaoke sweep text renderer.
+/// Caches & properly disposes [TextPainter] paragraphs so 60/120fps sweep ticks
+/// and parent scale transitions allocate ZERO text layouts or native paragraphs.
+class _KaraokeWrappedText extends StatefulWidget {
+  final String text;
+  final TextStyle style;
+  final TextAlign textAlign;
+  final Color baseColor;
+  final Color highlightColor;
+  final ValueNotifier<double> progressListenable;
+
+  const _KaraokeWrappedText({
+    required this.text,
+    required this.style,
+    required this.textAlign,
+    required this.baseColor,
+    required this.highlightColor,
+    required this.progressListenable,
+  });
+
+  @override
+  State<_KaraokeWrappedText> createState() => _KaraokeWrappedTextState();
+}
+
+class _KaraokeWrappedTextState extends State<_KaraokeWrappedText> {
+  TextPainter? _basePainter;
+  TextPainter? _hiPainter;
+  String? _cacheSig;
+
+  void _ensurePainters({
+    required double maxW,
+    required TextScaler textScaler,
+    required TextDirection dir,
+  }) {
+    final sig =
+        '${widget.text}|${widget.style.fontSize}|${widget.style.fontWeight}|'
+        '${widget.textAlign}|${widget.baseColor.toARGB32()}|'
+        '${widget.highlightColor.toARGB32()}|${maxW.toStringAsFixed(1)}|'
+        '${textScaler.scale(16.0).toStringAsFixed(2)}|$dir';
+    if (_cacheSig == sig && _basePainter != null && _hiPainter != null) return;
+    _basePainter?.dispose();
+    _hiPainter?.dispose();
+    _cacheSig = sig;
+
+    _basePainter = TextPainter(
+      text: TextSpan(
+        text: widget.text,
+        style: widget.style.copyWith(color: widget.baseColor),
+      ),
+      textAlign: widget.textAlign,
+      textDirection: dir,
+      textScaler: textScaler,
+    )..layout(minWidth: maxW, maxWidth: maxW);
+
+    _hiPainter = TextPainter(
+      text: TextSpan(
+        text: widget.text,
+        style: widget.style.copyWith(color: widget.highlightColor),
+      ),
+      textAlign: widget.textAlign,
+      textDirection: dir,
+      textScaler: textScaler,
+    )..layout(minWidth: maxW, maxWidth: maxW);
+  }
+
+  @override
+  void dispose() {
+    _basePainter?.dispose();
+    _hiPainter?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final textScaler = MediaQuery.textScalerOf(context);
+    final dir = Directionality.of(context);
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxW = constraints.maxWidth.isFinite
+            ? constraints.maxWidth
+            : MediaQuery.sizeOf(context).width;
+        _ensurePainters(maxW: maxW, textScaler: textScaler, dir: dir);
+
+        return SizedBox(
+          width: maxW,
+          height: _basePainter!.height,
+          child: CustomPaint(
+            painter: _KaraokeWrappedPainter(
+              basePainter: _basePainter!,
+              hiPainter: _hiPainter!,
+              progress: widget.progressListenable,
+            ),
+            willChange: true,
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _KaraokeWrappedPainter extends CustomPainter {
+  final TextPainter basePainter;
+  final TextPainter hiPainter;
+  final ValueNotifier<double> progress;
+
+  _KaraokeWrappedPainter({
+    required this.basePainter,
+    required this.hiPainter,
+    required this.progress,
+  }) : super(repaint: progress);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    basePainter.paint(canvas, Offset.zero);
+
+    final p = progress.value.clamp(0.0, 1.0);
+    if (p <= 0.002) return;
+
+    final metrics = basePainter.computeLineMetrics();
+    if (metrics.isEmpty) return;
+
+    var totalW = 0.0;
+    for (final m in metrics) {
+      totalW += m.width;
+    }
+    if (totalW <= 0.5) return;
+
+    var remainingW = totalW * p;
+    for (final m in metrics) {
+      if (remainingW <= 0.5) break;
+      final clipW = remainingW.clamp(0.0, m.width);
+      remainingW -= m.width;
+
+      final lineTop = m.baseline - m.ascent;
+      canvas.save();
+      canvas.clipRect(
+        Rect.fromLTWH(
+          m.left - 1.0,
+          lineTop - 4.0,
+          clipW + 1.0,
+          m.height + 8.0,
+        ),
+      );
+      hiPainter.paint(canvas, Offset.zero);
+      canvas.restore();
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _KaraokeWrappedPainter oldDelegate) {
+    return oldDelegate.basePainter != basePainter ||
+        oldDelegate.hiPainter != hiPainter;
   }
 }
