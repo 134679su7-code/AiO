@@ -100,6 +100,12 @@ class Win32Window {
   // Called when the user selects exit from the system tray menu.
   virtual void OnTrayExitRequested();
 
+  // Optional desktop lyrics hooks for the Windows system tray context menu.
+  virtual bool IsTrayLyricsEnabled() const { return false; }
+  virtual bool IsTrayLyricsLocked() const { return false; }
+  virtual void OnTrayToggleLyrics() {}
+  virtual void OnTrayUnlockLyrics() {}
+
  private:
   friend class WindowClassRegistrar;
 

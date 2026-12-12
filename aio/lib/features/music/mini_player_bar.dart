@@ -6,6 +6,7 @@ import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/widgets/async_cover.dart';
 import 'package:aio/features/music/audio_spectrum_visualizer.dart';
+import 'package:aio/features/music/floating_lyrics_service.dart';
 import 'package:aio/features/music/full_player_page.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/music/music_playlist_dialogs.dart';
@@ -25,6 +26,8 @@ class MiniPlayerBar extends StatelessWidget {
   Future<void> _showContextMenu(BuildContext context, Offset pos) async {
     final track = music.currentTrack;
     if (track == null) return;
+    final lyricsOn = appState.device.floatingLyricsEnabled;
+    final lyricsLocked = appState.device.floatingLyricsLocked;
     final choice = await showMenu<String>(
       context: context,
       position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx + 1, pos.dy + 1),
@@ -35,6 +38,14 @@ class MiniPlayerBar extends StatelessWidget {
         ),
         const PopupMenuItem(value: 'prev', child: Text('上一首')),
         const PopupMenuItem(value: 'next', child: Text('下一首')),
+        const PopupMenuDivider(),
+        PopupMenuItem(
+          value: 'lyrics',
+          child: Text(lyricsOn ? '关闭桌面歌词' : '开启桌面歌词'),
+        ),
+        if (lyricsOn && lyricsLocked)
+          const PopupMenuItem(value: 'unlock_lyrics', child: Text('解锁桌面歌词')),
+        const PopupMenuDivider(),
         const PopupMenuItem(value: 'info', child: Text('音频详情')),
         const PopupMenuItem(value: 'clear', child: Text('停止并关闭播放条')),
       ],
@@ -46,6 +57,10 @@ class MiniPlayerBar extends StatelessWidget {
       await music.previous();
     } else if (choice == 'next') {
       await music.next();
+    } else if (choice == 'lyrics') {
+      await FloatingLyricsService.instance.toggleEnabled(context, !lyricsOn);
+    } else if (choice == 'unlock_lyrics') {
+      await FloatingLyricsService.instance.setLocked(false);
     } else if (choice == 'info') {
       await MusicPlaylistDialogs.showAudioInfoSheet(
         context,

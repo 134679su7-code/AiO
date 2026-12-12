@@ -32,6 +32,8 @@ constexpr UINT kWmTrayIcon = WM_APP + 101;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kTrayCmdShow = 1001;
 constexpr UINT kTrayCmdExit = 1002;
+constexpr UINT kTrayCmdToggleLyrics = 1003;
+constexpr UINT kTrayCmdUnlockLyrics = 1004;
 constexpr UINT_PTR kTrayExitFallbackTimerId = 0xA10E;
 
 /// Registry key for app theme preference.
@@ -559,6 +561,15 @@ void Win32Window::ShowTrayContextMenu() {
   if (!menu) return;
   ::AppendMenuW(menu, MF_STRING, kTrayCmdShow, L"\u6253\u5F00 AiO");
   ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  ::AppendMenuW(
+      menu, MF_STRING, kTrayCmdToggleLyrics,
+      IsTrayLyricsEnabled() ? L"\u9690\u85CF\u684C\u9762\u6B4C\u8BCD"
+                            : L"\u663E\u793A\u684C\u9762\u6B4C\u8BCD");
+  if (IsTrayLyricsLocked()) {
+    ::AppendMenuW(menu, MF_STRING, kTrayCmdUnlockLyrics,
+                  L"\u89E3\u9501\u684C\u9762\u6B4C\u8BCD");
+  }
+  ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   ::AppendMenuW(menu, MF_STRING, kTrayCmdExit, L"\u9000\u51FA AiO");
 
   ::SetForegroundWindow(window_handle_);
@@ -572,6 +583,10 @@ void Win32Window::ShowTrayContextMenu() {
 
   if (cmd == kTrayCmdShow) {
     RestoreFromTray();
+  } else if (cmd == kTrayCmdToggleLyrics) {
+    OnTrayToggleLyrics();
+  } else if (cmd == kTrayCmdUnlockLyrics) {
+    OnTrayUnlockLyrics();
   } else if (cmd == kTrayCmdExit) {
     OnTrayExitRequested();
   }

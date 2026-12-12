@@ -6,6 +6,7 @@
 #include <iphlpapi.h>
 
 #include "flutter_window.h"
+#include "desktop_lyrics_window.h"
 #include "pdf_bridge.h"
 
 #include <commctrl.h>
@@ -493,6 +494,77 @@ bool FlutterWindow::OnCreate() {
         }
       });
 
+  // Native Windows GDI+ layered transparent desktop lyrics overlay.
+  lyrics_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "com.aio.media.aio/floating_lyrics",
+          &flutter::StandardMethodCodec::GetInstance());
+  lyrics_window_ = std::make_unique<DesktopLyricsWindow>(
+      [this](const std::string& action) {
+        if (lyrics_channel_) {
+          lyrics_channel_->InvokeMethod(
+              "onAction",
+              std::make_unique<flutter::EncodableValue>(action));
+        }
+      });
+  lyrics_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (call.method_name() == "hasPermission") {
+          result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "requestPermission") {
+          result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "resetPosition") {
+          if (lyrics_window_) lyrics_window_->ResetPosition();
+          result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "update") {
+          const auto* args =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          if (args && lyrics_window_) {
+            auto get_bool = [&](const char* k, bool fb) -> bool {
+              auto it = args->find(flutter::EncodableValue(k));
+              if (it == args->end()) return fb;
+              if (const auto* b = std::get_if<bool>(&it->second)) return *b;
+              return fb;
+            };
+            auto get_int = [&](const char* k, int fb) -> int {
+              auto it = args->find(flutter::EncodableValue(k));
+              if (it == args->end()) return fb;
+              if (const auto* v32 = std::get_if<int32_t>(&it->second)) {
+                return static_cast<int>(*v32);
+              }
+              if (const auto* v64 = std::get_if<int64_t>(&it->second)) {
+                return static_cast<int>(*v64);
+              }
+              return fb;
+            };
+            auto get_wstr = [&](const char* k) -> std::wstring {
+              auto it = args->find(flutter::EncodableValue(k));
+              if (it == args->end()) return {};
+              if (const auto* s = std::get_if<std::string>(&it->second)) {
+                return Utf8ToWide(*s);
+              }
+              return {};
+            };
+            bool visible = get_bool("visible", false);
+            bool user_enabled = get_bool("enabled", visible);
+            bool playing = get_bool("playing", false);
+            bool locked = get_bool("locked", false);
+            int size_level = get_int("sizeLevel", 1);
+            std::wstring primary = get_wstr("primary");
+            std::wstring secondary = get_wstr("secondary");
+            lyrics_user_enabled_ = user_enabled;
+            lyrics_window_->Update(visible, primary, secondary, playing,
+                                   locked, size_level);
+          }
+          result->Success(flutter::EncodableValue(true));
+        } else {
+          result->NotImplemented();
+        }
+      });
+
   // Install Win+V clipboard history paste fix subclass on Flutter view HWND.
   key_patch_state_ = std::make_unique<AioKeyPatchState>();
   key_patch_state_->chrome_channel = chrome_channel_.get();
@@ -517,11 +589,37 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnTrayExitRequested() {
+  if (lyrics_window_) {
+    lyrics_window_->Destroy();
+  }
   if (chrome_channel_) {
     ArmTrayExitFallbackTimer();
     chrome_channel_->InvokeMethod("trayExit", nullptr);
   } else {
     ExitApplication();
+  }
+}
+
+bool FlutterWindow::IsTrayLyricsEnabled() const {
+  return lyrics_user_enabled_;
+}
+
+bool FlutterWindow::IsTrayLyricsLocked() const {
+  return lyrics_window_ && lyrics_user_enabled_ && lyrics_window_->IsLocked();
+}
+
+void FlutterWindow::OnTrayToggleLyrics() {
+  if (lyrics_channel_) {
+    lyrics_channel_->InvokeMethod(
+        "onAction",
+        std::make_unique<flutter::EncodableValue>("toggleVisible"));
+  }
+}
+
+void FlutterWindow::OnTrayUnlockLyrics() {
+  if (lyrics_channel_) {
+    lyrics_channel_->InvokeMethod(
+        "onAction", std::make_unique<flutter::EncodableValue>("unlock"));
   }
 }
 
@@ -552,6 +650,11 @@ void FlutterWindow::OnDestroy() {
   drop_channel_.reset();
   chrome_channel_.reset();
   pdf_channel_.reset();
+  lyrics_channel_.reset();
+  if (lyrics_window_) {
+    lyrics_window_->Destroy();
+    lyrics_window_.reset();
+  }
   if (pdf_bridge_) {
     pdf_bridge_->Shutdown();
     pdf_bridge_.reset();

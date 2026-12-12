@@ -244,6 +244,10 @@ class DeviceSettings {
   final bool minimizeToTrayOnClose;
   // Local custom font loaded from config/fonts/ (empty = built-in RobotoMono + system CJK)
   final String customFontFamily;
+  // Local floating/desktop lyrics settings (per-device, never synced)
+  final bool floatingLyricsEnabled;
+  final bool floatingLyricsLocked;
+  final int floatingLyricsSize; // 0 = small, 1 = medium, 2 = large
   // Local playback memory (per-device, never synced to other devices)
   final String musicPlayMode; // 'sequence' | 'loopOne' | 'shuffle'
   final double musicVolume; // 0.0..1.0
@@ -277,6 +281,9 @@ class DeviceSettings {
     this.desktopDropBehavior = 'ask',
     this.minimizeToTrayOnClose = true,
     this.customFontFamily = '',
+    this.floatingLyricsEnabled = false,
+    this.floatingLyricsLocked = false,
+    this.floatingLyricsSize = 1,
     this.musicPlayMode = 'sequence',
     this.musicVolume = 1.0,
     this.lastPlayedTrackId = '',
@@ -347,6 +354,9 @@ class DeviceSettings {
     String? desktopDropBehavior,
     bool? minimizeToTrayOnClose,
     String? customFontFamily,
+    bool? floatingLyricsEnabled,
+    bool? floatingLyricsLocked,
+    int? floatingLyricsSize,
     String? musicPlayMode,
     double? musicVolume,
     String? lastPlayedTrackId,
@@ -381,6 +391,10 @@ class DeviceSettings {
       minimizeToTrayOnClose:
           minimizeToTrayOnClose ?? this.minimizeToTrayOnClose,
       customFontFamily: customFontFamily ?? this.customFontFamily,
+      floatingLyricsEnabled:
+          floatingLyricsEnabled ?? this.floatingLyricsEnabled,
+      floatingLyricsLocked: floatingLyricsLocked ?? this.floatingLyricsLocked,
+      floatingLyricsSize: floatingLyricsSize ?? this.floatingLyricsSize,
       musicPlayMode: musicPlayMode ?? this.musicPlayMode,
       musicVolume: musicVolume ?? this.musicVolume,
       lastPlayedTrackId: lastPlayedTrackId ?? this.lastPlayedTrackId,
@@ -415,6 +429,9 @@ class DeviceSettings {
         'desktopDropBehavior': desktopDropBehavior,
         'minimizeToTrayOnClose': minimizeToTrayOnClose,
         'customFontFamily': customFontFamily,
+        'floatingLyricsEnabled': floatingLyricsEnabled,
+        'floatingLyricsLocked': floatingLyricsLocked,
+        'floatingLyricsSize': floatingLyricsSize,
         'musicPlayMode': musicPlayMode,
         'musicVolume': musicVolume,
         'lastPlayedTrackId': lastPlayedTrackId,
@@ -476,6 +493,10 @@ class DeviceSettings {
       desktopDropBehavior: (json['desktopDropBehavior'] as String?) ?? 'ask',
       minimizeToTrayOnClose: (json['minimizeToTrayOnClose'] as bool?) ?? true,
       customFontFamily: (json['customFontFamily'] as String?) ?? '',
+      floatingLyricsEnabled: (json['floatingLyricsEnabled'] as bool?) ?? false,
+      floatingLyricsLocked: (json['floatingLyricsLocked'] as bool?) ?? false,
+      floatingLyricsSize:
+          ((json['floatingLyricsSize'] as num?)?.toInt() ?? 1).clamp(0, 2),
       musicPlayMode: (json['musicPlayMode'] as String?) ?? 'sequence',
       musicVolume: ((json['musicVolume'] as num?)?.toDouble() ?? 1.0)
           .clamp(0.0, 1.0)

@@ -8,6 +8,7 @@ import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/aio_brand_icon.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/library_welcome_card.dart';
+import 'package:aio/features/music/floating_lyrics_service.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/sync/sync_panel.dart';
 import 'package:aio/features/update/update_banner.dart';
@@ -761,6 +762,49 @@ class _SettingsTabState extends State<SettingsTab> {
                           d.copyWith(keepScreenAwakeInReader: v),
                         ),
                       ),
+                      const Divider(),
+                      SwitchListTile(
+                        secondary: const Icon(
+                          Icons.picture_in_picture_alt_outlined,
+                        ),
+                        title: Text(FloatingLyricsService.featureLabel),
+                        value: d.floatingLyricsEnabled,
+                        onChanged: (v) =>
+                            FloatingLyricsService.instance.toggleEnabled(
+                          context,
+                          v,
+                        ),
+                      ),
+                      if (d.floatingLyricsEnabled) ...[
+                        const Divider(),
+                        SwitchListTile(
+                          secondary: Icon(
+                            d.floatingLyricsLocked
+                                ? Icons.lock_rounded
+                                : Icons.lock_open_rounded,
+                          ),
+                          title: Text('${FloatingLyricsService.featureLabel}锁定穿透'),
+                          value: d.floatingLyricsLocked,
+                          onChanged: (v) =>
+                              FloatingLyricsService.instance.setLocked(v),
+                        ),
+                        const Divider(),
+                        _ResponsiveSegmentedTile(
+                          icon: Icons.format_size_rounded,
+                          title: '${FloatingLyricsService.featureLabel}字号',
+                          control: SegmentedButton<int>(
+                            segments: const [
+                              ButtonSegment(value: 0, label: Text('小')),
+                              ButtonSegment(value: 1, label: Text('中')),
+                              ButtonSegment(value: 2, label: Text('大')),
+                            ],
+                            selected: {d.floatingLyricsSize.clamp(0, 2)},
+                            onSelectionChanged: (s) => FloatingLyricsService
+                                .instance
+                                .setSizeLevel(s.first),
+                          ),
+                        ),
+                      ],
                       const Divider(),
                       ListTile(
                         leading: const Icon(Icons.badge_outlined),

@@ -13,12 +13,14 @@ import android.graphics.pdf.PdfRenderer
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.provider.Settings
 import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.core.app.ActivityCompat
@@ -43,6 +45,8 @@ class MainActivity : AudioServiceActivity() {
 
     private var volumeChannel: MethodChannel? = null
     private var networkChannel: MethodChannel? = null
+    private var lyricsChannel: MethodChannel? = null
+    private var floatingLyrics: FloatingLyricsOverlay? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastNetNotifyMs: Long = 0
@@ -258,6 +262,56 @@ class MainActivity : AudioServiceActivity() {
             }
         }
         registerNetworkWatcher()
+
+        val lyricsCh = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.aio.media.aio/floating_lyrics"
+        )
+        lyricsChannel = lyricsCh
+        val overlay = FloatingLyricsOverlay(applicationContext) { action ->
+            mainHandler.post {
+                lyricsChannel?.invokeMethod("onAction", action)
+            }
+        }
+        floatingLyrics = overlay
+        lyricsCh.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "hasPermission" -> result.success(overlay.hasPermission())
+                "requestPermission" -> {
+                    if (overlay.hasPermission()) {
+                        result.success(true)
+                    } else {
+                        try {
+                            val intent = Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:$packageName")
+                            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            startActivity(intent)
+                            result.success(true)
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    }
+                }
+                "resetPosition" -> {
+                    overlay.resetPosition()
+                    result.success(true)
+                }
+                "update" -> {
+                    @Suppress("UNCHECKED_CAST")
+                    val args = call.arguments as? Map<String, Any?>
+                    val visible = (args?.get("visible") as? Boolean) == true
+                    val primary = (args?.get("primary") as? String) ?: ""
+                    val secondary = (args?.get("secondary") as? String) ?: ""
+                    val playing = (args?.get("playing") as? Boolean) == true
+                    val locked = (args?.get("locked") as? Boolean) == true
+                    val sizeLevel = (args?.get("sizeLevel") as? Number)?.toInt() ?: 1
+                    overlay.update(visible, primary, secondary, playing, locked, sizeLevel)
+                    result.success(true)
+                }
+                else -> result.notImplemented()
+            }
+        }
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
@@ -525,7 +579,18 @@ class MainActivity : AudioServiceActivity() {
         } catch (_: Exception) {}
     }
 
+    override fun onResume() {
+        super.onResume()
+        val granted = floatingLyrics?.hasPermission() == true
+        lyricsChannel?.invokeMethod("onPermissionChanged", granted)
+    }
+
     override fun onDestroy() {
+        if (isFinishing) {
+            floatingLyrics?.destroy()
+        }
+        floatingLyrics = null
+        lyricsChannel = null
         networkCallback?.let { cb ->
             try {
                 val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager

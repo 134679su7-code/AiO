@@ -12,6 +12,7 @@ import 'package:aio/features/comic/comic_detail_page.dart';
 import 'package:aio/features/comic/comic_image_header.dart';
 import 'package:aio/features/music/audio_spectrum_visualizer.dart';
 import 'package:aio/features/music/cover_ambient_color.dart';
+import 'package:aio/features/music/floating_lyrics_service.dart';
 import 'package:aio/features/music/mini_player_bar.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/music/music_playlist_dialogs.dart';
@@ -960,5 +961,40 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(AudioSpectrumVisualizer), findsOneWidget);
     ctrl.dispose();
+  });
+
+  test('Floating lyrics local settings & bilingual line resolution work cleanly', () {
+    // 1. DeviceSettings floating lyrics defaults & serialization (strictly per-device)
+    final def = DeviceSettings.fromJson(const {});
+    expect(def.floatingLyricsEnabled, false);
+    expect(def.floatingLyricsLocked, false);
+    expect(def.floatingLyricsSize, 1);
+
+    final updated = def.copyWith(
+      floatingLyricsEnabled: true,
+      floatingLyricsLocked: true,
+      floatingLyricsSize: 2,
+    );
+    final roundtrip = DeviceSettings.fromJson(updated.toJson());
+    expect(roundtrip.floatingLyricsEnabled, true);
+    expect(roundtrip.floatingLyricsLocked, true);
+    expect(roundtrip.floatingLyricsSize, 2);
+
+    // 2. Bilingual lyric resolution vs instrumental intro fallback
+    final bilingual = FloatingLyricsService.resolveLines(
+      lyricLines: const ['I really want to stay at your house', '我真的很想留在你的世界'],
+      fallbackTitle: 'Track',
+      fallbackArtist: 'Artist',
+    );
+    expect(bilingual.primary, 'I really want to stay at your house');
+    expect(bilingual.secondary, '我真的很想留在你的世界');
+
+    final intro = FloatingLyricsService.resolveLines(
+      lyricLines: const [],
+      fallbackTitle: 'Night Rain',
+      fallbackArtist: 'Lo-Fi Studio',
+    );
+    expect(intro.primary, 'Night Rain');
+    expect(intro.secondary, 'Lo-Fi Studio');
   });
 }

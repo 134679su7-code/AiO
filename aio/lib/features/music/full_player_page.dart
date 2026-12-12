@@ -13,6 +13,7 @@ import 'package:aio/core/widgets/async_cover.dart';
 import 'package:aio/core/widgets/stable_safe_area.dart';
 import 'package:aio/features/music/audio_spectrum_visualizer.dart';
 import 'package:aio/features/music/cover_ambient_color.dart';
+import 'package:aio/features/music/floating_lyrics_service.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/music/music_playlist_dialogs.dart';
 import 'package:aio/src/rust/api/models.dart';
@@ -20,8 +21,8 @@ import 'package:aio/src/rust/api/models.dart';
 enum _PlayerLayoutMode { landscapeSplit, tabletPortrait, phonePortrait }
 
 class FullPlayerPage extends StatefulWidget {
-  static int _openCount = 0;
-  static bool get isOpen => _openCount > 0;
+  static final ValueNotifier<int> openCountNotifier = ValueNotifier<int>(0);
+  static bool get isOpen => openCountNotifier.value > 0;
 
   final AioAppState appState;
   final MusicController music;
@@ -58,7 +59,8 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
   @override
   void initState() {
     super.initState();
-    FullPlayerPage._openCount++;
+    FullPlayerPage.openCountNotifier.value =
+        FullPlayerPage.openCountNotifier.value + 1;
     widget.music.lyricRevision.addListener(_onLyricRevisionChanged);
     widget.music.addListener(_onTrackMetaChanged);
     if (Platform.isWindows) {
@@ -73,7 +75,8 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
 
   @override
   void dispose() {
-    FullPlayerPage._openCount = math.max(0, FullPlayerPage._openCount - 1);
+    FullPlayerPage.openCountNotifier.value =
+        math.max(0, FullPlayerPage.openCountNotifier.value - 1);
     if (Platform.isWindows) {
       HardwareKeyboard.instance.removeHandler(_onDesktopKey);
     }
@@ -245,10 +248,12 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
+      isScrollControlled: true,
       builder: (ctx) => ListenableBuilder(
         listenable: Listenable.merge([widget.appState, widget.music]),
         builder: (_, _) {
           final scheme = Theme.of(ctx).colorScheme;
+          final d = widget.appState.device;
           final offsetMs = widget.appState.lyricOffsetMs(track.id);
           final offsetText = offsetMs == 0
               ? '0.0s'
@@ -256,7 +261,7 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
           final sleepLabel = widget.music.sleepRemainingLabel;
 
           return SafeArea(
-            child: Padding(
+            child: SingleChildScrollView(
               padding: const EdgeInsets.fromLTRB(20, 0, 20, 18),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -357,6 +362,84 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
                       }
                     },
                   ),
+                  const Divider(height: 1),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    secondary: const Icon(Icons.picture_in_picture_alt_outlined,
+                        size: 20),
+                    title: Text(
+                      FloatingLyricsService.featureLabel,
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    value: d.floatingLyricsEnabled,
+                    onChanged: (v) =>
+                        FloatingLyricsService.instance.toggleEnabled(ctx, v),
+                  ),
+                  if (d.floatingLyricsEnabled)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          FilterChip(
+                            avatar: Icon(
+                              d.floatingLyricsLocked
+                                  ? Icons.lock_rounded
+                                  : Icons.lock_open_rounded,
+                              size: 15,
+                            ),
+                            label: Text(
+                              d.floatingLyricsLocked ? '已锁定穿透' : '锁定穿透',
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                            selected: d.floatingLyricsLocked,
+                            onSelected: (v) {
+                              FloatingLyricsService.instance.setLocked(v);
+                              AioToast.show(
+                                context,
+                                v
+                                    ? (Platform.isWindows
+                                        ? '已锁定桌面歌词（可从托盘或此处解锁）'
+                                        : '已锁定悬浮歌词（可从此处或设置解锁）')
+                                    : '已解锁${FloatingLyricsService.featureLabel}',
+                              );
+                            },
+                          ),
+                          for (final entry in const [
+                            (0, '小'),
+                            (1, '中'),
+                            (2, '大'),
+                          ])
+                            ChoiceChip(
+                              label: Text(
+                                entry.$2,
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                              selected: d.floatingLyricsSize == entry.$1,
+                              onSelected: (_) => FloatingLyricsService.instance
+                                  .setSizeLevel(entry.$1),
+                            ),
+                          ActionChip(
+                            avatar: const Icon(Icons.my_location_rounded,
+                                size: 15),
+                            label: const Text(
+                              '复位',
+                              style: TextStyle(fontSize: 12),
+                            ),
+                            onPressed: () {
+                              FloatingLyricsService.instance.resetPosition();
+                              AioToast.show(context, '已复位歌词位置');
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
                   const Divider(height: 1),
                   const SizedBox(height: 12),
 

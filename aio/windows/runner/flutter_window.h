@@ -13,6 +13,7 @@
 
 class AioDropTarget;
 struct AioKeyPatchState;
+class DesktopLyricsWindow;
 class WindowsPdfBridge;
 
 // A window that hosts the Flutter view and native Windows OLE Drag & Drop.
@@ -25,6 +26,10 @@ class FlutterWindow : public Win32Window {
   bool OnCreate() override;
   void OnDestroy() override;
   void OnTrayExitRequested() override;
+  bool IsTrayLyricsEnabled() const override;
+  bool IsTrayLyricsLocked() const override;
+  void OnTrayToggleLyrics() override;
+  void OnTrayUnlockLyrics() override;
   LRESULT MessageHandler(HWND window, UINT const message, WPARAM const wparam,
                          LPARAM const lparam) noexcept override;
 
@@ -34,7 +39,11 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> drop_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> chrome_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> pdf_channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      lyrics_channel_;
   std::unique_ptr<WindowsPdfBridge> pdf_bridge_;
+  std::unique_ptr<DesktopLyricsWindow> lyrics_window_;
+  bool lyrics_user_enabled_ = false;
   HWND drop_target_hwnd_ = nullptr;
   AioDropTarget* drop_target_ = nullptr;
   std::unique_ptr<AioKeyPatchState> key_patch_state_;
