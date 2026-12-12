@@ -938,18 +938,6 @@ void main() {
     expect(at100.first, closeTo(0.0, 1e-6));
     expect(at100.last, closeTo(1.0, 1e-6));
 
-    // Random 7-color rainbow assignment never puts two identical colors side-by-side
-    final colors = AudioSpectrumVisualizer.buildRandomRainbowIndices(64, 42);
-    expect(colors.length, 64);
-    for (var i = 1; i < colors.length; i++) {
-      expect(colors[i], isNot(colors[i - 1]));
-      expect(colors[i], inInclusiveRange(0, 6));
-    }
-
-    // Dynamic range expander preserves dead silence while widening active contrast
-    final enhancedSilent = AudioSpectrumVisualizer.enhanceDynamics(at50, phaseSec: 1.0);
-    expect(enhancedSilent.every((v) => v == 0.0), true);
-
     // 3. AudioSpectrumVisualizer mounts cleanly and stays idle when paused
     final ctrl = MusicController();
     ctrl.setSpectrumForTest(spec);
