@@ -12,7 +12,7 @@ import 'package:aio/src/rust/api/sync.dart' as rust_sync;
 
 class AioAppVersion {
   static const String fallbackVersionName = '1.0.0';
-  static const int fallbackVersionCode = 42;
+  static const int fallbackVersionCode = 43;
 }
 
 class AvailableUpdateInfo {
@@ -44,12 +44,15 @@ enum UpdatePhase {
   available,
   downloading,
   verifying,
+  readyToInstall,
   installing,
   error,
 }
 
-class UpdateController extends ChangeNotifier {
+class UpdateController extends ChangeNotifier with WidgetsBindingObserver {
   static const _channel = MethodChannel('com.aio.media.aio/app_updater');
+  static const Duration _resumeCheckCooldown = Duration(minutes: 10);
+  static const Duration _periodicCheckInterval = Duration(minutes: 30);
 
   final AioAppState appState;
 
@@ -63,7 +66,19 @@ class UpdateController extends ChangeNotifier {
   int downloadedBytes = 0;
   int totalBytes = 0;
   int speedBps = 0;
+  String? downloadedFilePath;
+  int? downloadedVersionCode;
+
+  /// Fired once per version when a new release finishes auto-downloading and SHA-256 verification.
+  void Function(AvailableUpdateInfo info)? onUpdateReadyToInstall;
+
   bool _versionLoaded = false;
+  bool _observerRegistered = false;
+  bool _installWhenDownloadFinishes = false;
+  bool _disposed = false;
+  int? _notifiedReadyVersionCode;
+  DateTime? _lastAutoCheckAt;
+  Timer? _periodicCheckTimer;
 
   UpdateController(this.appState);
 
@@ -71,6 +86,12 @@ class UpdateController extends ChangeNotifier {
   bool get hasUpdate =>
       availableUpdate != null &&
       availableUpdate!.versionCode > currentVersionCode;
+  bool get isReadyToInstall =>
+      phase == UpdatePhase.readyToInstall &&
+      hasUpdate &&
+      downloadedFilePath != null &&
+      downloadedVersionCode == availableUpdate?.versionCode;
+  bool get willAutoInstall => _installWhenDownloadFinishes;
   double get downloadRatio =>
       totalBytes > 0 ? (downloadedBytes / totalBytes).clamp(0.0, 1.0) : 0.0;
   bool get isDownloading =>
@@ -78,16 +99,136 @@ class UpdateController extends ChangeNotifier {
       phase == UpdatePhase.verifying ||
       phase == UpdatePhase.installing;
 
+  void _notifySafe() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
   Future<void> initAfterFirstFrame() async {
+    if (!_observerRegistered) {
+      WidgetsBinding.instance.addObserver(this);
+      _observerRegistered = true;
+    }
     await _loadInstalledVersion();
+    unawaited(_cleanupStaleInstallers());
     // Strictly respect manual opt-in: never make network calls unless user connected private cloud.
     if (appState.device.syncEnabled && appState.device.hasCloudConfig) {
       Future<void>.delayed(const Duration(seconds: 3), () {
-        if (appState.device.syncEnabled && appState.device.hasCloudConfig) {
-          checkForUpdate(silent: true);
+        if (!_disposed &&
+            appState.device.syncEnabled &&
+            appState.device.hasCloudConfig) {
+          _lastAutoCheckAt = DateTime.now();
+          checkForUpdate(silent: true, autoDownload: true);
         }
       });
     }
+    _periodicCheckTimer?.cancel();
+    _periodicCheckTimer = Timer.periodic(_periodicCheckInterval, (_) {
+      if (_disposed) return;
+      if (appState.device.syncEnabled &&
+          appState.device.hasCloudConfig &&
+          !isDownloading) {
+        _lastAutoCheckAt = DateTime.now();
+        checkForUpdate(silent: true, autoDownload: true);
+      }
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_disposed || state != AppLifecycleState.resumed) return;
+    if (!appState.device.syncEnabled || !appState.device.hasCloudConfig) return;
+    if (isDownloading) return;
+    final now = DateTime.now();
+    if (_lastAutoCheckAt != null &&
+        now.difference(_lastAutoCheckAt!) < _resumeCheckCooldown) {
+      return;
+    }
+    _lastAutoCheckAt = now;
+    checkForUpdate(silent: true, autoDownload: true);
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _periodicCheckTimer?.cancel();
+    _periodicCheckTimer = null;
+    if (_observerRegistered) {
+      WidgetsBinding.instance.removeObserver(this);
+      _observerRegistered = false;
+    }
+    super.dispose();
+  }
+
+  Future<Directory> _resolveUpdateDir() async {
+    if (Platform.isAndroid) {
+      final cacheRoot = await getTemporaryDirectory();
+      return Directory('${cacheRoot.path}${Platform.pathSeparator}updates');
+    }
+    final cfg = appState.configDirPath;
+    if (cfg.isNotEmpty) {
+      return Directory('$cfg${Platform.pathSeparator}update');
+    }
+    final tempRoot = await getTemporaryDirectory();
+    return Directory('${tempRoot.path}${Platform.pathSeparator}aio_updates');
+  }
+
+  Future<File> _resolveInstallerFile(AvailableUpdateInfo update) async {
+    final targetDir = await _resolveUpdateDir();
+    final fileName = Platform.isAndroid
+        ? 'AiO-${update.versionCode}.apk'
+        : 'AiO-Windows-${update.versionCode}.zip';
+    return File('${targetDir.path}${Platform.pathSeparator}$fileName');
+  }
+
+  Future<void> _cleanupStaleInstallers() async {
+    try {
+      final dir = await _resolveUpdateDir();
+      if (!dir.existsSync()) return;
+      final now = DateTime.now();
+      final reg = RegExp(r'^AiO(?:-(?:Windows))?-(\d+)\.(?:apk|zip)$');
+      for (final entity in dir.listSync()) {
+        if (entity is! File) continue;
+        final name = entity.uri.pathSegments.isNotEmpty
+            ? entity.uri.pathSegments.last
+            : '';
+        if (name.endsWith('.part')) {
+          final age = now.difference(entity.lastModifiedSync());
+          if (age > const Duration(hours: 1)) {
+            await entity.delete().catchError((_) => entity);
+          }
+          continue;
+        }
+        final m = reg.firstMatch(name);
+        if (m != null) {
+          final ver = int.tryParse(m.group(1) ?? '') ?? 0;
+          if (ver > 0 && ver <= currentVersionCode) {
+            await entity.delete().catchError((_) => entity);
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<bool> _verifyFileSha256(File file, String? expectedSha) async {
+    if (!await file.exists()) return false;
+    final trimmed = expectedSha?.trim() ?? '';
+    if (trimmed.isEmpty) {
+      return (await file.length()) > 0;
+    }
+    try {
+      final actualSha = await rust_sync.computeFileSha256(absPath: file.path);
+      return actualSha.toLowerCase() == trimmed.toLowerCase();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _emitReadyToInstallOnce(AvailableUpdateInfo update) {
+    if (_notifiedReadyVersionCode == update.versionCode) return;
+    _notifiedReadyVersionCode = update.versionCode;
+    onUpdateReadyToInstall?.call(update);
   }
 
   Future<void> _loadInstalledVersion() async {
@@ -107,7 +248,7 @@ class UpdateController extends ChangeNotifier {
             (map['versionName'] as String?) ?? currentVersionName;
         currentVersionCode =
             (map['versionCode'] as num?)?.toInt() ?? currentVersionCode;
-        notifyListeners();
+        _notifySafe();
       }
     } catch (_) {}
   }
@@ -115,6 +256,7 @@ class UpdateController extends ChangeNotifier {
   Future<void> checkForUpdate({
     bool silent = false,
     bool forceRefresh = false,
+    bool autoDownload = true,
   }) async {
     await _loadInstalledVersion();
     final d = appState.device;
@@ -122,7 +264,7 @@ class UpdateController extends ChangeNotifier {
       if (!silent) {
         phase = UpdatePhase.error;
         statusMessage = '请先在上方连接你的私有云服务器，再检查更新';
-        notifyListeners();
+        _notifySafe();
       }
       return;
     }
@@ -131,7 +273,7 @@ class UpdateController extends ChangeNotifier {
     if (!silent) {
       phase = UpdatePhase.checking;
       statusMessage = '正在通过私有云检查更新…';
-      notifyListeners();
+      _notifySafe();
     }
 
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
@@ -151,7 +293,7 @@ class UpdateController extends ChangeNotifier {
         if (!silent) {
           phase = UpdatePhase.error;
           statusMessage = '你的私有云服务端尚未升级到支持更新代理的版本';
-          notifyListeners();
+          _notifySafe();
         }
         return;
       }
@@ -166,16 +308,18 @@ class UpdateController extends ChangeNotifier {
         if (!silent) {
           phase = UpdatePhase.idle;
           statusMessage = '服务端未配置 AIO_GITHUB_REPO 更新源';
-          notifyListeners();
+          _notifySafe();
         }
         return;
       }
       if (!hasRelease) {
         availableUpdate = null;
+        downloadedFilePath = null;
+        downloadedVersionCode = null;
         if (!silent) {
           phase = UpdatePhase.upToDate;
           statusMessage = '当前已是最新版本（$currentVersionDisplay）';
-          notifyListeners();
+          _notifySafe();
         }
         return;
       }
@@ -188,7 +332,7 @@ class UpdateController extends ChangeNotifier {
       final notes = (json['notes'] as String?) ?? '';
 
       if (assetMap != null && remoteCode > currentVersionCode) {
-        availableUpdate = AvailableUpdateInfo(
+        final nextUpdate = AvailableUpdateInfo(
           tagName: tagName,
           versionName: remoteName,
           versionCode: remoteCode,
@@ -197,25 +341,48 @@ class UpdateController extends ChangeNotifier {
           sizeBytes: (assetMap['size_bytes'] as num?)?.toInt() ?? 0,
           sha256: assetMap['sha256'] as String?,
         );
-        final sizeMb = availableUpdate!.sizeBytes > 0
-            ? ' · ${(availableUpdate!.sizeBytes / (1024 * 1024)).toStringAsFixed(1)} MB'
+        availableUpdate = nextUpdate;
+
+        // Reuse already-downloaded & SHA-256-verified installer if present on disk
+        final cachedFile = await _resolveInstallerFile(nextUpdate);
+        if (await cachedFile.exists() &&
+            await _verifyFileSha256(cachedFile, nextUpdate.sha256)) {
+          downloadedFilePath = cachedFile.path;
+          downloadedVersionCode = nextUpdate.versionCode;
+          phase = UpdatePhase.readyToInstall;
+          statusMessage = Platform.isWindows
+              ? '已自动下载并校验完成，点击立即重启更新'
+              : '已自动下载并校验完成，点击立即安装';
+          _notifySafe();
+          _emitReadyToInstallOnce(nextUpdate);
+          return;
+        }
+
+        final sizeMb = nextUpdate.sizeBytes > 0
+            ? ' · ${(nextUpdate.sizeBytes / (1024 * 1024)).toStringAsFixed(1)} MB'
             : '';
         phase = UpdatePhase.available;
         statusMessage = '当前 $currentVersionDisplay$sizeMb';
-        notifyListeners();
+        _notifySafe();
+
+        if (autoDownload && !_disposed) {
+          unawaited(_downloadPackage(installAfter: false));
+        }
       } else {
         availableUpdate = null;
+        downloadedFilePath = null;
+        downloadedVersionCode = null;
         if (!silent) {
           phase = UpdatePhase.upToDate;
           statusMessage = '当前已是最新版本（$currentVersionDisplay）';
-          notifyListeners();
+          _notifySafe();
         }
       }
     } catch (e) {
       if (!silent) {
         phase = UpdatePhase.error;
         statusMessage = '检查更新失败：${e.toString().replaceFirst('Exception: ', '')}';
-        notifyListeners();
+        _notifySafe();
       }
     } finally {
       client.close(force: true);
@@ -223,16 +390,48 @@ class UpdateController extends ChangeNotifier {
   }
 
   Future<void> downloadAndInstall() async {
+    await _downloadPackage(installAfter: true);
+  }
+
+  Future<void> _downloadPackage({required bool installAfter}) async {
     final update = availableUpdate;
     final d = appState.device;
-    if (update == null || !d.hasCloudConfig || isDownloading) return;
+    if (update == null || !d.hasCloudConfig) return;
 
+    // If a silent background download is already running and user tapped "Update/Install",
+    // mark it to launch installation immediately as soon as download + SHA-256 finishes.
+    if (phase == UpdatePhase.downloading || phase == UpdatePhase.verifying) {
+      if (installAfter && !_installWhenDownloadFinishes) {
+        _installWhenDownloadFinishes = true;
+        statusMessage = '正在下载，完成后将自动安装…';
+        _notifySafe();
+      }
+      return;
+    }
+    if (phase == UpdatePhase.installing) return;
+
+    // Fast path: already downloaded & verified on disk -> install immediately in 0s!
+    if (isReadyToInstall && downloadedFilePath != null) {
+      final readyFile = File(downloadedFilePath!);
+      if (await readyFile.exists()) {
+        if (installAfter) {
+          await _installDownloadedFile(readyFile, update);
+        }
+        return;
+      }
+      downloadedFilePath = null;
+      downloadedVersionCode = null;
+    }
+
+    _installWhenDownloadFinishes = installAfter;
     phase = UpdatePhase.downloading;
     downloadedBytes = 0;
     totalBytes = update.sizeBytes;
     speedBps = 0;
-    statusMessage = '正在通过私有云加速下载…';
-    notifyListeners();
+    statusMessage = installAfter
+        ? '正在通过私有云加速下载…'
+        : '检测到新版本，正在后台自动下载…';
+    _notifySafe();
 
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
     File? destFile;
@@ -255,22 +454,11 @@ class UpdateController extends ChangeNotifier {
       }
       final serverSha = resp.headers.value('x-aio-sha256') ?? update.sha256;
 
-      final Directory targetDir;
-      final String fileName;
-      if (Platform.isAndroid) {
-        final cacheRoot = await getTemporaryDirectory();
-        targetDir = Directory('${cacheRoot.path}${Platform.pathSeparator}updates');
-        fileName = 'AiO-${update.versionCode}.apk';
-      } else {
-        targetDir = Directory(
-          '${appState.configDirPath}${Platform.pathSeparator}update',
-        );
-        fileName = 'AiO-Windows-${update.versionCode}.zip';
-      }
+      destFile = await _resolveInstallerFile(update);
+      final targetDir = destFile.parent;
       if (!targetDir.existsSync()) {
         await targetDir.create(recursive: true);
       }
-      destFile = File('${targetDir.path}${Platform.pathSeparator}$fileName');
       final tmpFile = File('${destFile.path}.part');
       final sink = tmpFile.openWrite();
 
@@ -288,7 +476,7 @@ class UpdateController extends ChangeNotifier {
           speedBps = (delta * 1000) ~/ dtMs;
           lastEmit = now;
           lastEmitBytes = downloadedBytes;
-          notifyListeners();
+          _notifySafe();
         }
       }
       await sink.flush();
@@ -303,7 +491,7 @@ class UpdateController extends ChangeNotifier {
       phase = UpdatePhase.verifying;
       speedBps = 0;
       statusMessage = '正在校验安装包完整性 (SHA-256)…';
-      notifyListeners();
+      _notifySafe();
 
       if (serverSha != null && serverSha.trim().isNotEmpty) {
         final actualSha =
@@ -314,27 +502,59 @@ class UpdateController extends ChangeNotifier {
         }
       }
 
-      phase = UpdatePhase.installing;
-      statusMessage = Platform.isAndroid
-          ? '正在唤起系统安装器…'
-          : '正在应用便携版热更新并重启…';
-      notifyListeners();
+      downloadedFilePath = destFile.path;
+      downloadedVersionCode = update.versionCode;
 
+      if (_installWhenDownloadFinishes) {
+        _installWhenDownloadFinishes = false;
+        await _installDownloadedFile(destFile, update);
+      } else {
+        phase = UpdatePhase.readyToInstall;
+        speedBps = 0;
+        statusMessage = Platform.isWindows
+            ? '已自动下载并校验完成，点击立即重启更新'
+            : '已自动下载并校验完成，点击立即安装';
+        _notifySafe();
+        _emitReadyToInstallOnce(update);
+      }
+    } catch (e) {
+      _installWhenDownloadFinishes = false;
+      phase = UpdatePhase.error;
+      speedBps = 0;
+      statusMessage = '更新失败：${e.toString().replaceFirst('Exception: ', '')}';
+      _notifySafe();
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<void> _installDownloadedFile(
+    File destFile,
+    AvailableUpdateInfo update,
+  ) async {
+    phase = UpdatePhase.installing;
+    speedBps = 0;
+    statusMessage = Platform.isAndroid
+        ? '正在唤起系统安装器…'
+        : '正在应用便携版热更新并重启…';
+    _notifySafe();
+
+    try {
       if (Platform.isAndroid) {
         await _channel.invokeMethod<bool>('installApk', destFile.path);
-        phase = UpdatePhase.available;
+        // Keep readyToInstall state so tapping again installs instantaneously without re-downloading
+        downloadedFilePath = destFile.path;
+        downloadedVersionCode = update.versionCode;
+        phase = UpdatePhase.readyToInstall;
         statusMessage = '已调起安装器，请在系统界面点击「更新」';
-        notifyListeners();
+        _notifySafe();
       } else if (Platform.isWindows) {
         await _applyWindowsPortableUpdate(destFile);
       }
     } catch (e) {
       phase = UpdatePhase.error;
-      speedBps = 0;
-      statusMessage = '更新失败：${e.toString().replaceFirst('Exception: ', '')}';
-      notifyListeners();
-    } finally {
-      client.close(force: true);
+      statusMessage = '安装失败：${e.toString().replaceFirst('Exception: ', '')}';
+      _notifySafe();
     }
   }
 

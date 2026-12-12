@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/features/update/update_controller.dart';
@@ -38,16 +40,31 @@ class AppUpdateCard extends StatelessWidget {
         final avail = updater.availableUpdate;
         final downloading = updater.isDownloading;
         final hasUpd = updater.hasUpdate;
+        final ready = updater.isReadyToInstall;
+        final accent = ready ? const Color(0xFF34C759) : const Color(0xFF0A84FF);
+        final canTapAction = ready ||
+            (!downloading) ||
+            (updater.phase == UpdatePhase.downloading && !updater.willAutoInstall);
+        final String actionLabel;
+        if (ready) {
+          actionLabel = Platform.isWindows ? '重启更新' : '立即安装';
+        } else if (updater.phase == UpdatePhase.installing) {
+          actionLabel = '安装中…';
+        } else if (updater.phase == UpdatePhase.verifying) {
+          actionLabel = '校验中…';
+        } else if (updater.phase == UpdatePhase.downloading) {
+          actionLabel = updater.willAutoInstall ? '即将安装…' : '下载完安装';
+        } else {
+          actionLabel = '立即更新';
+        }
 
         return Card(
-          color: hasUpd
-              ? const Color(0xFF0A84FF).withValues(alpha: 0.08)
-              : null,
+          color: hasUpd ? accent.withValues(alpha: 0.08) : null,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(16),
             side: BorderSide(
               color: hasUpd
-                  ? const Color(0xFF0A84FF).withValues(alpha: 0.35)
+                  ? accent.withValues(alpha: 0.35)
                   : scheme.outlineVariant.withValues(alpha: 0.5),
             ),
           ),
@@ -62,13 +79,13 @@ class AppUpdateCard extends StatelessWidget {
                 Row(
                   children: [
                     Icon(
-                      hasUpd
-                          ? Icons.system_update_alt_rounded
-                          : Icons.verified_outlined,
+                      ready
+                          ? Icons.download_done_rounded
+                          : (hasUpd
+                              ? Icons.system_update_alt_rounded
+                              : Icons.verified_outlined),
                       size: 20,
-                      color: hasUpd
-                          ? const Color(0xFF0A84FF)
-                          : scheme.onSurfaceVariant,
+                      color: hasUpd ? accent : scheme.onSurfaceVariant,
                     ),
                     const SizedBox(width: 10),
                     Expanded(
@@ -76,9 +93,11 @@ class AppUpdateCard extends StatelessWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            hasUpd
-                                ? '发现新版本 ${avail!.displayVersion}'
-                                : 'AiO ${updater.currentVersionDisplay}',
+                            ready
+                                ? '新版本 ${avail!.displayVersion} 已就绪'
+                                : (hasUpd
+                                    ? '发现新版本 ${avail!.displayVersion}'
+                                    : 'AiO ${updater.currentVersionDisplay}'),
                             style: const TextStyle(
                               fontSize: 14,
                               fontWeight: FontWeight.w600,
@@ -103,9 +122,15 @@ class AppUpdateCard extends StatelessWidget {
                     const SizedBox(width: 8),
                     if (hasUpd)
                       FilledButton(
+                        style: ready
+                            ? FilledButton.styleFrom(
+                                backgroundColor: const Color(0xFF34C759),
+                                foregroundColor: Colors.white,
+                              )
+                            : null,
                         onPressed:
-                            downloading ? null : updater.downloadAndInstall,
-                        child: Text(downloading ? '更新中…' : '立即更新'),
+                            canTapAction ? updater.downloadAndInstall : null,
+                        child: Text(actionLabel),
                       )
                     else
                       OutlinedButton(

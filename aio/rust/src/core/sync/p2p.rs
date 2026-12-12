@@ -583,6 +583,9 @@ async fn atomic_place_file(src: &Path, dest: &Path) -> Result<()> {
         fs::copy(src, dest).await?;
         let _ = fs::remove_file(src).await;
     }
+    fs::metadata(dest)
+        .await
+        .map_err(|e| anyhow!("文件落盘校验失败: {}", e))?;
     Ok(())
 }
 
@@ -655,10 +658,10 @@ where
         tokio::time::timeout(STREAM_IDLE_TIMEOUT, read_frame_json(&mut recv))
             .await
             .map_err(|_| anyhow!("等待对端响应超时"))??;
-    if !resp.ok {
+    if !resp.ok || resp.files.is_empty() {
         return Err(anyhow!(
             "对端拒绝或未找到文件: {}",
-            resp.error.unwrap_or_default()
+            resp.error.unwrap_or_else(|| "对端返回空文件列表".to_string())
         ));
     }
 

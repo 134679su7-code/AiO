@@ -75,6 +75,7 @@ class _AioShellState extends State<AioShell>
       }
     };
     widget.sync.onIncomingDropReceived = _handleIncomingDropReceived;
+    widget.updater.onUpdateReadyToInstall = _handleUpdateReadyToInstall;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         QuickDropPlatform.init(_handleExternalShare);
@@ -120,6 +121,7 @@ class _AioShellState extends State<AioShell>
     WidgetsBinding.instance.removeObserver(this);
     widget.music.onPlaybackError = null;
     widget.sync.onIncomingDropReceived = null;
+    widget.updater.onUpdateReadyToInstall = null;
     QuickDropPlatform.dispose();
     if (Platform.isWindows) {
       HardwareKeyboard.instance.removeHandler(_handleDesktopMediaKeys);
@@ -316,6 +318,52 @@ class _AioShellState extends State<AioShell>
     });
   }
 
+  void _handleUpdateReadyToInstall(AvailableUpdateInfo info) {
+    if (!mounted) return;
+    AioToast.show(
+      context,
+      '新版本 ${info.displayVersion} 已自动下载就绪',
+      tone: AioToastTone.success,
+      icon: Icons.download_done_rounded,
+      actionLabel: Platform.isWindows ? '重启更新' : '立即安装',
+      duration: const Duration(seconds: 6),
+      onTap: () {
+        if (mounted) widget.updater.downloadAndInstall();
+      },
+    );
+  }
+
+  Widget _buildSettingsNavIcon({required bool selected}) {
+    final baseIcon = Icon(selected ? Icons.tune_rounded : Icons.tune_outlined);
+    return ListenableBuilder(
+      listenable: widget.updater,
+      builder: (_, _) {
+        if (!widget.updater.hasUpdate) return baseIcon;
+        final dotColor = widget.updater.isReadyToInstall
+            ? const Color(0xFF34C759)
+            : const Color(0xFF0A84FF);
+        return Stack(
+          clipBehavior: Clip.none,
+          children: [
+            baseIcon,
+            Positioned(
+              right: -3,
+              top: -2,
+              child: Container(
+                width: 8,
+                height: 8,
+                decoration: BoxDecoration(
+                  color: dotColor,
+                  shape: BoxShape.circle,
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
   Widget _buildSyncStatusBadge(BuildContext context, {required bool compact}) {
     return SyncRingButton(
       appState: widget.appState,
@@ -473,26 +521,27 @@ class _AioShellState extends State<AioShell>
                             selectedIndex: _tabIndex,
                             onDestinationSelected: _selectTab,
                             labelType: NavigationRailLabelType.all,
-                            destinations: const [
-                              NavigationRailDestination(
+                            destinations: [
+                              const NavigationRailDestination(
                                 icon: Icon(Icons.menu_book_outlined),
                                 selectedIcon: Icon(Icons.menu_book_rounded),
                                 label: Text('图书'),
                               ),
-                              NavigationRailDestination(
+                              const NavigationRailDestination(
                                 icon: Icon(Icons.auto_stories_outlined),
                                 selectedIcon: Icon(Icons.auto_stories_rounded),
                                 label: Text('漫画'),
                               ),
-                              NavigationRailDestination(
+                              const NavigationRailDestination(
                                 icon: Icon(Icons.music_note_outlined),
                                 selectedIcon: Icon(Icons.music_note_rounded),
                                 label: Text('音乐'),
                               ),
                               NavigationRailDestination(
-                                icon: Icon(Icons.tune_outlined),
-                                selectedIcon: Icon(Icons.tune_rounded),
-                                label: Text('设置'),
+                                icon: _buildSettingsNavIcon(selected: false),
+                                selectedIcon:
+                                    _buildSettingsNavIcon(selected: true),
+                                label: const Text('设置'),
                               ),
                             ],
                           ),
@@ -542,25 +591,25 @@ class _AioShellState extends State<AioShell>
               indicatorColor: scheme.primary.withValues(alpha: 0.14),
               selectedIndex: _tabIndex,
               onDestinationSelected: _selectTab,
-              destinations: const [
-                NavigationDestination(
+              destinations: [
+                const NavigationDestination(
                   icon: Icon(Icons.menu_book_outlined),
                   selectedIcon: Icon(Icons.menu_book_rounded),
                   label: '图书',
                 ),
-                NavigationDestination(
+                const NavigationDestination(
                   icon: Icon(Icons.auto_stories_outlined),
                   selectedIcon: Icon(Icons.auto_stories_rounded),
                   label: '漫画',
                 ),
-                NavigationDestination(
+                const NavigationDestination(
                   icon: Icon(Icons.music_note_outlined),
                   selectedIcon: Icon(Icons.music_note_rounded),
                   label: '音乐',
                 ),
                 NavigationDestination(
-                  icon: Icon(Icons.tune_outlined),
-                  selectedIcon: Icon(Icons.tune_rounded),
+                  icon: _buildSettingsNavIcon(selected: false),
+                  selectedIcon: _buildSettingsNavIcon(selected: true),
                   label: '设置',
                 ),
               ],

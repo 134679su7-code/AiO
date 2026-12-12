@@ -191,11 +191,32 @@ struct LocalManifestEntry {
     sidecars: Vec<String>,
     revision: u64,
     deleted: bool,
+    /// True ONLY when this device initiated a deletion that has not yet been confirmed pushed.
+    /// Remote-applied tombstones stay `false` so devices NEVER resurrect purged tombstones.
+    #[serde(default)]
+    pending_delete_push: bool,
+    /// Local wall-clock timestamp when this item was first scanned or pulled onto this device.
+    /// Protects brand-new imported/pulled items from spurious implicit missing-file deletion.
+    #[serde(default)]
+    synced_at_ms: i64,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct LocalManifestFile {
     entries: HashMap<String, LocalManifestEntry>,
+    /// Monotonic high-water revisions for purged tombstones so re-importing the same path
+    /// always beats any older un-updated peer's stale tombstone revision.
+    #[serde(default)]
+    high_water_revs: HashMap<String, u64>,
+}
+
+const IMPLICIT_DELETE_GRACE_MS: i64 = 120_000;
+const IMPLICIT_DELETE_CONFIRM_MS: i64 = 15_000;
+static MANIFEST_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static MANIFEST_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn manifest_io_lock() -> &'static Mutex<()> {
+    MANIFEST_IO_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 fn manifest_file_path(config_dir: &str) -> PathBuf {
@@ -203,25 +224,49 @@ fn manifest_file_path(config_dir: &str) -> PathBuf {
 }
 
 fn load_local_manifest(config_dir: &str) -> LocalManifestFile {
+    let _io_guard = manifest_io_lock().lock().ok();
     let p = manifest_file_path(config_dir);
     if !p.is_file() {
         return LocalManifestFile::default();
     }
-    fs::read_to_string(&p)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    for attempt in 0..4 {
+        if let Ok(raw) = fs::read_to_string(&p) {
+            if let Ok(parsed) = serde_json::from_str::<LocalManifestFile>(&raw) {
+                return parsed;
+            }
+        }
+        if attempt < 3 {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    LocalManifestFile::default()
 }
 
 fn save_local_manifest(config_dir: &str, mf: &LocalManifestFile) {
+    let _io_guard = manifest_io_lock().lock().ok();
     let p = manifest_file_path(config_dir);
     if let Some(parent) = p.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let tmp = p.with_extension("json.tmp");
-    if let Ok(json) = serde_json::to_string(mf) {
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::rename(&tmp, &p);
+    let Ok(json) = serde_json::to_string(mf) else {
+        return;
+    };
+    let seq = MANIFEST_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = p.with_extension(format!("json.{}.tmp", seq));
+    if fs::write(&tmp, &json).is_ok() {
+        let mut renamed = false;
+        for attempt in 0..5 {
+            if fs::rename(&tmp, &p).is_ok() {
+                renamed = true;
+                break;
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+        if !renamed {
+            let _ = fs::write(&p, &json);
+            let _ = fs::remove_file(&tmp);
         }
     }
 }
@@ -260,6 +305,7 @@ struct ActiveSession {
     reconnect_notify: Arc<Notify>,
     device_name_lock: Arc<Mutex<String>>,
     manifest_lock: Arc<Mutex<LocalManifestFile>>,
+    missing_strikes: Arc<Mutex<HashMap<String, (u32, i64)>>>,
     download_tracker: Arc<Mutex<DownloadTracker>>,
     endpoint: Endpoint,
     conn_pool: p2p::PeerConnPool,
@@ -946,6 +992,7 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
         p2p::cleanup_stale_tmp(Path::new(&config_for_rt.library_root));
         let manifest = load_local_manifest(&config_for_rt.config_dir);
         let manifest_lock = Arc::new(Mutex::new(manifest));
+        let missing_strikes = Arc::new(Mutex::new(HashMap::new()));
         let drop_history = sync_global_drop_history_from_disk(&config_for_rt.config_dir);
         quick_drop::cleanup_orphan_outbox_blobs_with_grace(
             Path::new(&config_for_rt.library_root),
@@ -986,6 +1033,7 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
             reconnect_notify,
             device_name_lock,
             manifest_lock,
+            missing_strikes,
             download_tracker,
             endpoint: endpoint.clone(),
             conn_pool: p2p::new_conn_pool(),
@@ -1143,6 +1191,11 @@ pub fn emit_delete(rel_paths: Vec<String>) -> Result<u32> {
             if matches && !entry.deleted {
                 entry.deleted = true;
                 entry.revision += 1;
+                entry.pending_delete_push = true;
+                entry.modified_ms = util::now_ms();
+                if let Ok(mut strikes) = session.missing_strikes.lock() {
+                    strikes.remove(&entry.item_id);
+                }
                 marked += 1;
             }
         }
@@ -2554,6 +2607,9 @@ async fn perform_sync_cycle(
     trusted_peers: &Arc<RwLock<HashSet<String>>>,
     peer_names: &Arc<std::sync::RwLock<HashMap<String, String>>>,
 ) -> Result<()> {
+    if !is_current_session(session) {
+        return Ok(());
+    }
     let cfg = &session.config;
     let lib_root = PathBuf::from(&cfg.library_root);
     let subscribed: HashSet<String> = cfg.subscribed_categories.iter().cloned().collect();
@@ -2567,19 +2623,26 @@ async fn perform_sync_cycle(
     let lib_root_scan = lib_root.clone();
     let subscribed_scan = subscribed.clone();
     let manifest_lock_scan = session.manifest_lock.clone();
+    let missing_strikes_scan = session.missing_strikes.clone();
     let sync_delete_enabled = cfg.sync_delete_enabled;
     let config_dir_scan = cfg.config_dir.clone();
 
-    let (present_ids, mutations, warning_msg) = tokio::task::spawn_blocking(move || {
-        scan_and_diff_local(
-            &lib_root_scan,
-            &config_dir_scan,
-            &subscribed_scan,
-            sync_delete_enabled,
-            &manifest_lock_scan,
-        )
-    })
-    .await??;
+    let (present_ids, mutations, pushed_delete_ids, warning_msg) =
+        tokio::task::spawn_blocking(move || {
+            scan_and_diff_local(
+                &lib_root_scan,
+                &config_dir_scan,
+                &subscribed_scan,
+                sync_delete_enabled,
+                &manifest_lock_scan,
+                &missing_strikes_scan,
+            )
+        })
+        .await??;
+
+    if !is_current_session(session) {
+        return Ok(());
+    }
 
     update_status(|s| {
         s.warning = warning_msg.clone();
@@ -2641,6 +2704,25 @@ async fn perform_sync_cycle(
         return Err(anyhow!("同步目录清单失败: HTTP {}", resp.status().as_u16()));
     }
     let snapshot: SnapshotResponseWire = resp.json().await?;
+    if !is_current_session(session) {
+        return Ok(());
+    }
+
+    // 2b. Confirm pushed local deletions and prune server-purged tombstones so local manifests
+    // NEVER accumulate or resurrect stale zombie tombstones!
+    {
+        let remote_item_ids: HashSet<&str> = snapshot
+            .items
+            .iter()
+            .map(|it| it.item_id.as_str())
+            .collect();
+        if let Ok(mut mf) = session.manifest_lock.lock() {
+            if reconcile_manifest_after_push(&mut mf, &pushed_delete_ids, &remote_item_ids, &subscribed)
+            {
+                save_local_manifest(&cfg.config_dir, &mf);
+            }
+        }
+    }
 
     // 3. Update trusted peer whitelist & decrypt device table
     let mut device_infos = Vec::new();
@@ -2792,6 +2874,9 @@ async fn perform_sync_cycle(
                     if apply_remote_delete(&lib_root, &meta, cfg.use_local_trash).is_ok() {
                         tombstone_mutated = true;
                     }
+                    if let Ok(mut strikes) = session.missing_strikes.lock() {
+                        strikes.remove(&item.item_id);
+                    }
                     if let Ok(mut mf) = session.manifest_lock.lock() {
                         mf.entries.insert(
                             item.item_id.clone(),
@@ -2807,8 +2892,18 @@ async fn perform_sync_cycle(
                                 sidecars: meta.sidecars.clone(),
                                 revision: item.revision,
                                 deleted: true,
+                                pending_delete_push: false,
+                                synced_at_ms: util::now_ms(),
                             },
                         );
+                        save_local_manifest(&cfg.config_dir, &mf);
+                    }
+                } else if already_deleted && item.revision > local_rev {
+                    if let Ok(mut mf) = session.manifest_lock.lock() {
+                        if let Some(e) = mf.entries.get_mut(&item.item_id) {
+                            e.revision = item.revision;
+                            e.pending_delete_push = false;
+                        }
                         save_local_manifest(&cfg.config_dir, &mf);
                     }
                 }
@@ -3016,6 +3111,9 @@ async fn perform_sync_cycle(
     let mut dead_peers: HashSet<String> = HashSet::new();
 
     for (job_idx, job) in pull_jobs.into_iter().enumerate() {
+        if !is_current_session(session) {
+            return Ok(());
+        }
         let item = job.item;
         let meta = job.meta;
         let target_abs = lib_root.join(&meta.rel_path);
@@ -3146,12 +3244,28 @@ async fn perform_sync_cycle(
         }
 
         remaining_downloads = remaining_downloads.saturating_sub(1);
-        if pulled {
+        let placed_on_disk = pulled
+            && if item.is_dir {
+                target_abs.is_dir()
+            } else {
+                target_abs.is_file()
+            };
+        if pulled && !placed_on_disk {
+            last_err_msg = Some("文件落盘校验失败，请重试".to_string());
+        }
+        if !is_current_session(session) {
+            return Ok(());
+        }
+        if placed_on_disk {
             batch_download_completed = batch_download_completed.saturating_add(item.size_bytes);
+            let now_ts_pulled = util::now_ms();
             let mod_ms = fs::metadata(&target_abs)
                 .map(|m| util::modified_ms(&m))
-                .unwrap_or_else(|_| util::now_ms());
+                .unwrap_or(now_ts_pulled);
 
+            if let Ok(mut strikes) = session.missing_strikes.lock() {
+                strikes.remove(&item.item_id);
+            }
             if let Ok(mut mf) = session.manifest_lock.lock() {
                 mf.entries.insert(
                     item.item_id.clone(),
@@ -3167,8 +3281,11 @@ async fn perform_sync_cycle(
                         sidecars: meta.sidecars.clone(),
                         revision: item.revision,
                         deleted: false,
+                        pending_delete_push: false,
+                        synced_at_ms: now_ts_pulled,
                     },
                 );
+                mf.high_water_revs.remove(&item.item_id);
                 save_local_manifest(&cfg.config_dir, &mf);
             }
 
@@ -3280,13 +3397,61 @@ struct ScannedItem {
     sidecars: Vec<String>,
 }
 
+fn reconcile_manifest_after_push(
+    mf: &mut LocalManifestFile,
+    pushed_delete_ids: &[String],
+    remote_item_ids: &HashSet<&str>,
+    subscribed: &HashSet<String>,
+) -> bool {
+    let mut changed = false;
+    for id in pushed_delete_ids {
+        if let Some(entry) = mf.entries.get_mut(id) {
+            if entry.deleted && entry.pending_delete_push {
+                entry.pending_delete_push = false;
+                changed = true;
+            }
+        }
+    }
+    let to_prune: Vec<(String, u64)> = mf
+        .entries
+        .iter()
+        .filter(|(id, e)| {
+            e.deleted
+                && !e.pending_delete_push
+                && subscribed.contains(&e.category)
+                && !remote_item_ids.contains(id.as_str())
+        })
+        .map(|(id, e)| (id.clone(), e.revision))
+        .collect();
+    for (id, rev) in to_prune {
+        mf.entries.remove(&id);
+        let prev_hw = mf.high_water_revs.get(&id).copied().unwrap_or(0);
+        if rev > prev_hw {
+            mf.high_water_revs.insert(id, rev);
+        }
+        changed = true;
+    }
+    if mf.high_water_revs.len() > 500 {
+        let excess = mf.high_water_revs.len() - 400;
+        let keys: Vec<String> = mf.high_water_revs.keys().take(excess).cloned().collect();
+        for k in keys {
+            mf.high_water_revs.remove(&k);
+        }
+    }
+    changed
+}
+
 fn scan_local_sync_items(
     library_root: &Path,
     subscribed: &HashSet<String>,
-) -> Vec<ScannedItem> {
+) -> (Vec<ScannedItem>, HashSet<String>) {
     let mut out = Vec::new();
+    let mut io_error_categories: HashSet<String> = HashSet::new();
     if !library_root.is_dir() {
-        return out;
+        for cat in subscribed {
+            io_error_categories.insert(cat.clone());
+        }
+        return (out, io_error_categories);
     }
 
     // 1. Music
@@ -3299,41 +3464,53 @@ fn scan_local_sync_items(
             None
         };
         if let Some(dir) = music_dir {
-            for entry in WalkDir::new(&dir)
+            for res in WalkDir::new(&dir)
                 .into_iter()
                 .filter_entry(|e| !util::is_hidden_or_junk(&e.file_name().to_string_lossy()))
-                .flatten()
             {
+                let entry = match res {
+                    Ok(e) => e,
+                    Err(_) => {
+                        io_error_categories.insert("music".to_string());
+                        continue;
+                    }
+                };
                 let p = entry.path();
                 if p.is_file() && util::is_audio_ext(p) {
-                    if let Ok(m) = fs::metadata(p) {
-                        let rel = util::normalize_rel_path(library_root, p);
-                        let title = p
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_else(|| rel.clone());
-                        let mut sidecars = Vec::new();
-                        let lrc = p.with_extension("lrc");
-                        if lrc.is_file() {
-                            sidecars.push(util::normalize_rel_path(library_root, &lrc));
-                        }
-                        if let Some(cov) = util::find_sibling_cover(p) {
-                            let cov_rel = util::normalize_rel_path(library_root, Path::new(&cov));
-                            if !sidecars.contains(&cov_rel) {
-                                sidecars.push(cov_rel);
+                    match fs::metadata(p) {
+                        Ok(m) => {
+                            let rel = util::normalize_rel_path(library_root, p);
+                            let title = p
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| rel.clone());
+                            let mut sidecars = Vec::new();
+                            let lrc = p.with_extension("lrc");
+                            if lrc.is_file() {
+                                sidecars.push(util::normalize_rel_path(library_root, &lrc));
                             }
+                            if let Some(cov) = util::find_sibling_cover(p) {
+                                let cov_rel =
+                                    util::normalize_rel_path(library_root, Path::new(&cov));
+                                if !sidecars.contains(&cov_rel) {
+                                    sidecars.push(cov_rel);
+                                }
+                            }
+                            out.push(ScannedItem {
+                                item_id: util::make_stable_id("sync_m", &rel),
+                                category: "music".to_string(),
+                                rel_path: rel,
+                                title,
+                                abs_path: p.to_path_buf(),
+                                size_bytes: m.len(),
+                                modified_ms: util::modified_ms(&m),
+                                is_dir: false,
+                                sidecars,
+                            });
                         }
-                        out.push(ScannedItem {
-                            item_id: util::make_stable_id("sync_m", &rel),
-                            category: "music".to_string(),
-                            rel_path: rel,
-                            title,
-                            abs_path: p.to_path_buf(),
-                            size_bytes: m.len(),
-                            modified_ms: util::modified_ms(&m),
-                            is_dir: false,
-                            sidecars,
-                        });
+                        Err(_) => {
+                            io_error_categories.insert("music".to_string());
+                        }
                     }
                 }
             }
@@ -3350,34 +3527,46 @@ fn scan_local_sync_items(
             None
         };
         if let Some(dir) = novels_dir {
-            for entry in WalkDir::new(&dir)
+            for res in WalkDir::new(&dir)
                 .into_iter()
                 .filter_entry(|e| !util::is_hidden_or_junk(&e.file_name().to_string_lossy()))
-                .flatten()
             {
+                let entry = match res {
+                    Ok(e) => e,
+                    Err(_) => {
+                        io_error_categories.insert("novel".to_string());
+                        continue;
+                    }
+                };
                 let p = entry.path();
                 if p.is_file() && util::is_novel_ext(p).is_some() {
-                    if let Ok(m) = fs::metadata(p) {
-                        let rel = util::normalize_rel_path(library_root, p);
-                        let title = p
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_else(|| rel.clone());
-                        let mut sidecars = Vec::new();
-                        if let Some(cov) = util::find_sibling_cover(p) {
-                            sidecars.push(util::normalize_rel_path(library_root, Path::new(&cov)));
+                    match fs::metadata(p) {
+                        Ok(m) => {
+                            let rel = util::normalize_rel_path(library_root, p);
+                            let title = p
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| rel.clone());
+                            let mut sidecars = Vec::new();
+                            if let Some(cov) = util::find_sibling_cover(p) {
+                                sidecars
+                                    .push(util::normalize_rel_path(library_root, Path::new(&cov)));
+                            }
+                            out.push(ScannedItem {
+                                item_id: util::make_stable_id("sync_n", &rel),
+                                category: "novel".to_string(),
+                                rel_path: rel,
+                                title,
+                                abs_path: p.to_path_buf(),
+                                size_bytes: m.len(),
+                                modified_ms: util::modified_ms(&m),
+                                is_dir: false,
+                                sidecars,
+                            });
                         }
-                        out.push(ScannedItem {
-                            item_id: util::make_stable_id("sync_n", &rel),
-                            category: "novel".to_string(),
-                            rel_path: rel,
-                            title,
-                            abs_path: p.to_path_buf(),
-                            size_bytes: m.len(),
-                            modified_ms: util::modified_ms(&m),
-                            is_dir: false,
-                            sidecars,
-                        });
+                        Err(_) => {
+                            io_error_categories.insert("novel".to_string());
+                        }
                     }
                 }
             }
@@ -3394,55 +3583,59 @@ fn scan_local_sync_items(
             None
         };
         if let Some(dir) = comics_dir {
-            let series_list = comic::scan_comics_dir(library_root, &dir);
-            for series in series_list {
-                let multi = series.volumes.len() > 1;
-                let mut series_sidecars = Vec::new();
-                let series_dir = library_root.join(&series.rel_path);
-                if series_dir.is_dir() {
-                    if let Some(xml) = comic::find_series_comic_info_xml(&series_dir) {
-                        series_sidecars.push(util::normalize_rel_path(library_root, &xml));
+            if fs::read_dir(&dir).is_err() {
+                io_error_categories.insert("comic".to_string());
+            } else {
+                let series_list = comic::scan_comics_dir(library_root, &dir);
+                for series in series_list {
+                    let multi = series.volumes.len() > 1;
+                    let mut series_sidecars = Vec::new();
+                    let series_dir = library_root.join(&series.rel_path);
+                    if series_dir.is_dir() {
+                        if let Some(xml) = comic::find_series_comic_info_xml(&series_dir) {
+                            series_sidecars.push(util::normalize_rel_path(library_root, &xml));
+                        }
+                        if let Some(cov) = comic::find_series_cover_image(&series_dir) {
+                            series_sidecars.push(util::normalize_rel_path(library_root, &cov));
+                        }
                     }
-                    if let Some(cov) = comic::find_series_cover_image(&series_dir) {
-                        series_sidecars.push(util::normalize_rel_path(library_root, &cov));
-                    }
-                }
-                for (vol_idx, vol) in series.volumes.into_iter().enumerate() {
-                    let abs = PathBuf::from(&vol.abs_path);
-                    let is_dir = vol.kind == "dir";
-                    let (size_bytes, mod_ms) = if is_dir {
-                        dir_size_and_latest_mtime(&abs)
-                    } else {
-                        fs::metadata(&abs)
-                            .map(|m| (m.len(), util::modified_ms(&m)))
-                            .unwrap_or((0, 0))
-                    };
-                    let title = if multi {
-                        format!("{} · {}", series.title, vol.title)
-                    } else {
-                        series.title.clone()
-                    };
-                    out.push(ScannedItem {
-                        item_id: util::make_stable_id("sync_c", &vol.rel_path),
-                        category: "comic".to_string(),
-                        rel_path: vol.rel_path,
-                        title,
-                        abs_path: abs,
-                        size_bytes,
-                        modified_ms: mod_ms,
-                        is_dir,
-                        sidecars: if vol_idx == 0 {
-                            series_sidecars.clone()
+                    for (vol_idx, vol) in series.volumes.into_iter().enumerate() {
+                        let abs = PathBuf::from(&vol.abs_path);
+                        let is_dir = vol.kind == "dir";
+                        let (size_bytes, mod_ms) = if is_dir {
+                            dir_size_and_latest_mtime(&abs)
                         } else {
-                            Vec::new()
-                        },
-                    });
+                            fs::metadata(&abs)
+                                .map(|m| (m.len(), util::modified_ms(&m)))
+                                .unwrap_or((0, 0))
+                        };
+                        let title = if multi {
+                            format!("{} · {}", series.title, vol.title)
+                        } else {
+                            series.title.clone()
+                        };
+                        out.push(ScannedItem {
+                            item_id: util::make_stable_id("sync_c", &vol.rel_path),
+                            category: "comic".to_string(),
+                            rel_path: vol.rel_path,
+                            title,
+                            abs_path: abs,
+                            size_bytes,
+                            modified_ms: mod_ms,
+                            is_dir,
+                            sidecars: if vol_idx == 0 {
+                                series_sidecars.clone()
+                            } else {
+                                Vec::new()
+                            },
+                        });
+                    }
                 }
             }
         }
     }
 
-    out
+    (out, io_error_categories)
 }
 
 fn dir_size_and_latest_mtime(dir: &Path) -> (u64, i64) {
@@ -3508,8 +3701,34 @@ fn scan_and_diff_local(
     subscribed: &HashSet<String>,
     sync_delete_enabled: bool,
     manifest_lock: &Arc<Mutex<LocalManifestFile>>,
-) -> Result<(Vec<String>, Vec<LocalManifestEntry>, Option<String>)> {
-    let scanned = scan_local_sync_items(library_root, subscribed);
+    missing_strikes: &Arc<Mutex<HashMap<String, (u32, i64)>>>,
+) -> Result<(Vec<String>, Vec<LocalManifestEntry>, Vec<String>, Option<String>)> {
+    scan_and_diff_local_with_policy(
+        library_root,
+        config_dir,
+        subscribed,
+        sync_delete_enabled,
+        manifest_lock,
+        missing_strikes,
+        util::now_ms(),
+        IMPLICIT_DELETE_GRACE_MS,
+        IMPLICIT_DELETE_CONFIRM_MS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_and_diff_local_with_policy(
+    library_root: &Path,
+    config_dir: &str,
+    subscribed: &HashSet<String>,
+    sync_delete_enabled: bool,
+    manifest_lock: &Arc<Mutex<LocalManifestFile>>,
+    missing_strikes: &Arc<Mutex<HashMap<String, (u32, i64)>>>,
+    now_ms: i64,
+    implicit_grace_ms: i64,
+    missing_confirm_ms: i64,
+) -> Result<(Vec<String>, Vec<LocalManifestEntry>, Vec<String>, Option<String>)> {
+    let (scanned, io_error_categories) = scan_local_sync_items(library_root, subscribed);
     let scanned_map: HashMap<String, ScannedItem> = scanned
         .into_iter()
         .map(|s| (s.item_id.clone(), s))
@@ -3520,12 +3739,16 @@ fn scan_and_diff_local(
         .map_err(|_| anyhow!("本地清单锁异常"))?;
 
     let mut mutations: Vec<LocalManifestEntry> = Vec::new();
+    let mut pushed_delete_ids: Vec<String> = Vec::new();
     let mut present_ids: Vec<String> = Vec::with_capacity(scanned_map.len());
     let mut dirty = false;
 
     // 1. Check present items: compute BLAKE3 only when new or modified
     for (id, item) in &scanned_map {
         present_ids.push(id.clone());
+        if let Ok(mut strikes) = missing_strikes.lock() {
+            strikes.remove(id);
+        }
         let needs_rehash = match mf.entries.get(id) {
             Some(prev) => {
                 prev.deleted
@@ -3545,17 +3768,21 @@ fn scan_and_diff_local(
             if hash.is_empty() {
                 continue;
             }
-            let prev_rev = mf.entries.get(id).map(|e| e.revision).unwrap_or(0);
-            let prev_hash = mf
-                .entries
-                .get(id)
-                .map(|e| e.content_hash.as_str())
-                .unwrap_or("");
-            let prev_deleted = mf.entries.get(id).map(|e| e.deleted).unwrap_or(true);
+            let prev_entry = mf.entries.get(id);
+            let high_water = mf.high_water_revs.get(id).copied().unwrap_or(0);
+            let prev_rev = prev_entry.map(|e| e.revision).unwrap_or(0).max(high_water);
+            let prev_hash = prev_entry.map(|e| e.content_hash.as_str()).unwrap_or("");
+            let prev_deleted = prev_entry.map(|e| e.deleted).unwrap_or(true);
             let next_rev = if prev_deleted || prev_hash != hash || prev_rev == 0 {
                 prev_rev + 1
             } else {
                 prev_rev
+            };
+            let synced_at_ms = if prev_deleted || prev_entry.map(|e| e.synced_at_ms).unwrap_or(0) <= 0
+            {
+                now_ms
+            } else {
+                prev_entry.map(|e| e.synced_at_ms).unwrap_or(now_ms)
             };
 
             let entry = LocalManifestEntry {
@@ -3570,8 +3797,11 @@ fn scan_and_diff_local(
                 sidecars: item.sidecars.clone(),
                 revision: next_rev,
                 deleted: false,
+                pending_delete_push: false,
+                synced_at_ms,
             };
             mf.entries.insert(id.clone(), entry.clone());
+            mf.high_water_revs.remove(id);
             mutations.push(entry);
             dirty = true;
         } else if let Some(existing) = mf.entries.get(id) {
@@ -3580,7 +3810,12 @@ fn scan_and_diff_local(
         }
     }
 
-    // 2. Detect missing items (potential local deletions) with .sync-root & 30% mass-delete protection
+    // 2. Detect missing items (potential external disk deletions) with multi-layer safety guards:
+    //    (a) .sync-root sentinel check & 30% mass-delete circuit breaker
+    //    (b) Category IO-error suspension (never delete if WalkDir/metadata saw transient errors)
+    //    (c) Direct Path::try_exists double-check (never delete if path still exists or IO errors)
+    //    (d) Freshness grace window (120s after local import/pull; explicit UI delete still instant!)
+    //    (e) 2-consecutive-scan debounce (>= 15s apart) to eliminate transient FUSE/lock glitches
     let mut warning: Option<String> = None;
     let prev_alive_ids: Vec<String> = mf
         .entries
@@ -3613,32 +3848,99 @@ fn scan_and_diff_local(
     if !superseded_dir_ids.is_empty() {
         for id in &superseded_dir_ids {
             mf.entries.remove(id);
+            if let Ok(mut strikes) = missing_strikes.lock() {
+                strikes.remove(id);
+            }
         }
         dirty = true;
     }
 
-    let missing_ids: Vec<String> = prev_alive_ids
+    let raw_missing_ids: Vec<String> = prev_alive_ids
         .iter()
         .filter(|id| !scanned_map.contains_key(*id) && !superseded_dir_ids.contains(*id))
         .cloned()
         .collect();
 
-    if !missing_ids.is_empty() && sync_delete_enabled {
+    // Filter out any item whose category had scan IO errors OR whose path still exists / errored on direct check
+    let mut verified_missing_ids: Vec<String> = Vec::new();
+    for id in &raw_missing_ids {
+        let Some(entry) = mf.entries.get(id) else {
+            continue;
+        };
+        if io_error_categories.contains(&entry.category) {
+            continue;
+        }
+        let direct_abs = library_root.join(&entry.rel_path);
+        match direct_abs.try_exists() {
+            Ok(false) => {
+                verified_missing_ids.push(id.clone());
+            }
+            Ok(true) | Err(_) => {
+                // File still exists on disk or filesystem returned a transient error: NEVER delete!
+                if let Ok(mut strikes) = missing_strikes.lock() {
+                    strikes.remove(id);
+                }
+            }
+        }
+    }
+
+    // Clear stale strikes for items no longer missing
+    if let Ok(mut strikes) = missing_strikes.lock() {
+        let missing_set: HashSet<&str> = verified_missing_ids.iter().map(|s| s.as_str()).collect();
+        strikes.retain(|k, _| missing_set.contains(k.as_str()));
+    }
+
+    if !verified_missing_ids.is_empty() && sync_delete_enabled {
         let has_sentinel = library_root.join(".sync-root").is_file();
         if !has_sentinel {
             warning = Some("未检测到 .sync-root 标识文件，已暂停删除同步以防磁盘未挂载导致误删".to_string());
-        } else if prev_alive_ids.len() >= 10 && missing_ids.len() * 100 >= prev_alive_ids.len() * 30
+        } else if prev_alive_ids.len() >= 10
+            && verified_missing_ids.len() * 100 >= prev_alive_ids.len() * 30
         {
             warning = Some(format!(
                 "检测到批量消失 {}/{} 个媒体文件（超过 30% 熔断阈值），已保护性暂停删除同步",
-                missing_ids.len(),
+                verified_missing_ids.len(),
                 prev_alive_ids.len()
             ));
         } else {
-            for id in missing_ids {
-                if let Some(entry) = mf.entries.get_mut(&id) {
+            for id in verified_missing_ids {
+                let Some(entry) = mf.entries.get_mut(&id) else {
+                    continue;
+                };
+                // Freshly imported or pulled files are protected from implicit disk-missing deletion
+                // during the grace window (explicit in-app `emit_delete` still works immediately!).
+                if entry.synced_at_ms > 0
+                    && now_ms.saturating_sub(entry.synced_at_ms) < implicit_grace_ms
+                {
+                    continue;
+                }
+                let confirmed_gone = if let Ok(mut strikes) = missing_strikes.lock() {
+                    match strikes.get_mut(&id) {
+                        Some((count, first_seen_ms)) => {
+                            *count = count.saturating_add(1);
+                            if *count >= 2
+                                && now_ms.saturating_sub(*first_seen_ms) >= missing_confirm_ms
+                            {
+                                strikes.remove(&id);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        None => {
+                            strikes.insert(id.clone(), (1, now_ms));
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                if confirmed_gone {
                     entry.deleted = true;
                     entry.revision += 1;
+                    entry.pending_delete_push = true;
+                    entry.modified_ms = now_ms;
+                    pushed_delete_ids.push(entry.item_id.clone());
                     mutations.push(entry.clone());
                     dirty = true;
                 }
@@ -3646,9 +3948,14 @@ fn scan_and_diff_local(
         }
     }
 
-    // Also include explicit tombstones already marked deleted in manifest so coordinator receives them
+    // ONLY include local tombstones that THIS device initiated and hasn't confirmed pushed yet!
+    // Passive remote-applied tombstones (`pending_delete_push == false`) are reported solely via
+    // `acked_deleted_item_ids`, completely eliminating infinite zombie tombstone ping-pong.
     for entry in mf.entries.values() {
-        if entry.deleted && subscribed.contains(&entry.category) {
+        if entry.deleted && entry.pending_delete_push && subscribed.contains(&entry.category) {
+            if !pushed_delete_ids.contains(&entry.item_id) {
+                pushed_delete_ids.push(entry.item_id.clone());
+            }
             if !mutations.iter().any(|m| m.item_id == entry.item_id) {
                 mutations.push(entry.clone());
             }
@@ -3659,7 +3966,7 @@ fn scan_and_diff_local(
         save_local_manifest(config_dir, &mf);
     }
 
-    Ok((present_ids, mutations, warning))
+    Ok((present_ids, mutations, pushed_delete_ids, warning))
 }
 
 fn dir_contains_child_comic_volumes(dir: &Path) -> bool {
@@ -3875,16 +4182,20 @@ mod tests {
                 sidecars: vec![],
                 revision: 1,
                 deleted: false,
+                pending_delete_push: false,
+                synced_at_ms: 0,
             },
         );
         let mf_lock = Arc::new(Mutex::new(mf));
+        let strikes = Arc::new(Mutex::new(HashMap::new()));
         let sub: HashSet<String> = ["comic".to_string()].into_iter().collect();
-        let (_, mutations, _) = scan_and_diff_local(
+        let (_, mutations, _, _) = scan_and_diff_local(
             &tmp,
             &cfg_dir.to_string_lossy(),
             &sub,
             true,
             &mf_lock,
+            &strikes,
         )
         .unwrap();
         assert!(
@@ -3892,6 +4203,155 @@ mod tests {
             "Must NOT emit a deletion tombstone for superseded parent directory"
         );
         assert!(!mf_lock.lock().unwrap().entries.contains_key(&legacy_id));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn implicit_delete_requires_grace_and_two_consecutive_missing_scans_and_prunes_tombstones() {
+        let tmp = std::env::temp_dir().join(format!("aio_sync_del_guard_{}", util::now_ms()));
+        let music_dir = tmp.join("Music");
+        let cfg_dir = tmp.join("cfg");
+        fs::create_dir_all(&music_dir).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(tmp.join(".sync-root"), "ok").unwrap();
+
+        let song_path = music_dir.join("DOUDOU - A Rusty Dream.flac");
+        fs::write(&song_path, b"fake flac payload 123456").unwrap();
+
+        let mf_lock = Arc::new(Mutex::new(LocalManifestFile::default()));
+        let strikes = Arc::new(Mutex::new(HashMap::new()));
+        let sub: HashSet<String> = ["music".to_string()].into_iter().collect();
+        let cfg_str = cfg_dir.to_string_lossy().to_string();
+
+        // 1. Initial scan at t = 1_000_000 registers song at rev=1 with synced_at_ms = t0
+        let t0 = 1_000_000i64;
+        let (present, muts, pushed_dels, _) = scan_and_diff_local_with_policy(
+            &tmp, &cfg_str, &sub, true, &mf_lock, &strikes, t0, 120_000, 15_000,
+        )
+        .unwrap();
+        assert_eq!(present.len(), 1);
+        assert_eq!(muts.len(), 1);
+        assert!(pushed_dels.is_empty());
+        let song_id = present[0].clone();
+
+        // 2. Remove file from disk while STILL inside 120s freshness grace window -> MUST NOT delete!
+        fs::remove_file(&song_path).unwrap();
+        let (_, muts_grace, pushed_grace, _) = scan_and_diff_local_with_policy(
+            &tmp,
+            &cfg_str,
+            &sub,
+            true,
+            &mf_lock,
+            &strikes,
+            t0 + 60_000,
+            120_000,
+            15_000,
+        )
+        .unwrap();
+        assert!(!muts_grace.iter().any(|m| m.deleted));
+        assert!(pushed_grace.is_empty());
+        assert!(!mf_lock.lock().unwrap().entries[&song_id].deleted);
+
+        // 3. Past grace window (t0 + 130s): Strike #1 records missing, MUST NOT emit tombstone yet!
+        let (_, muts_s1, pushed_s1, _) = scan_and_diff_local_with_policy(
+            &tmp,
+            &cfg_str,
+            &sub,
+            true,
+            &mf_lock,
+            &strikes,
+            t0 + 130_000,
+            120_000,
+            15_000,
+        )
+        .unwrap();
+        assert!(!muts_s1.iter().any(|m| m.deleted));
+        assert!(pushed_s1.is_empty());
+
+        // 4. Too soon after Strike #1 (only 5s later < 15s confirm window) -> still NOT deleted!
+        let (_, muts_soon, _, _) = scan_and_diff_local_with_policy(
+            &tmp,
+            &cfg_str,
+            &sub,
+            true,
+            &mf_lock,
+            &strikes,
+            t0 + 135_000,
+            120_000,
+            15_000,
+        )
+        .unwrap();
+        assert!(!muts_soon.iter().any(|m| m.deleted));
+
+        // 5. Second confirmed scan >= 15s after Strike #1 -> emits rev=2 tombstone with pending_delete_push=true!
+        let (_, muts_s2, pushed_s2, _) = scan_and_diff_local_with_policy(
+            &tmp,
+            &cfg_str,
+            &sub,
+            true,
+            &mf_lock,
+            &strikes,
+            t0 + 150_000,
+            120_000,
+            15_000,
+        )
+        .unwrap();
+        assert_eq!(pushed_s2, vec![song_id.clone()]);
+        let del_m = muts_s2.iter().find(|m| m.item_id == song_id).unwrap();
+        assert!(del_m.deleted);
+        assert_eq!(del_m.revision, 2);
+
+        // 6. After coordinator accepts push (tombstone still pending peer ACKs): pending_delete_push becomes false
+        //    so subsequent sync cycles NEVER re-push the tombstone as a zombie mutation!
+        {
+            let mut mf = mf_lock.lock().unwrap();
+            let remote_still_has: HashSet<&str> = [song_id.as_str()].into_iter().collect();
+            assert!(reconcile_manifest_after_push(&mut mf, &pushed_s2, &remote_still_has, &sub));
+            assert!(mf.entries.contains_key(&song_id));
+            assert!(!mf.entries[&song_id].pending_delete_push);
+        }
+        let (_, muts_after_ack, pushed_after_ack, _) = scan_and_diff_local_with_policy(
+            &tmp,
+            &cfg_str,
+            &sub,
+            true,
+            &mf_lock,
+            &strikes,
+            t0 + 180_000,
+            120_000,
+            15_000,
+        )
+        .unwrap();
+        assert!(muts_after_ack.is_empty(), "Confirmed tombstone must NEVER be re-pushed as zombie");
+        assert!(pushed_after_ack.is_empty());
+
+        // 7. Once coordinator purges tombstone (absent from snapshot), local entry is pruned
+        //    and high_water_revs remembers rev=2 so re-importing the same file starts at rev=3!
+        {
+            let mut mf = mf_lock.lock().unwrap();
+            let remote_empty: HashSet<&str> = HashSet::new();
+            assert!(reconcile_manifest_after_push(&mut mf, &[], &remote_empty, &sub));
+            assert!(!mf.entries.contains_key(&song_id));
+            assert_eq!(mf.high_water_revs.get(&song_id).copied(), Some(2));
+        }
+
+        fs::write(&song_path, b"fake flac payload 123456").unwrap();
+        let (_, muts_reimport, _, _) = scan_and_diff_local_with_policy(
+            &tmp,
+            &cfg_str,
+            &sub,
+            true,
+            &mf_lock,
+            &strikes,
+            t0 + 200_000,
+            120_000,
+            15_000,
+        )
+        .unwrap();
+        let revived = muts_reimport.iter().find(|m| m.item_id == song_id).unwrap();
+        assert!(!revived.deleted);
+        assert_eq!(revived.revision, 3, "Re-imported file must beat purged tombstone rev=2");
 
         let _ = fs::remove_dir_all(&tmp);
     }

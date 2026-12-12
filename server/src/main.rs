@@ -109,6 +109,10 @@ pub struct RoomData {
     /// Ephemeral E2EE Quick Drop manifests (zero file bytes stored; purged immediately once all targets ACK).
     #[serde(default)]
     pub drops: HashMap<String, DropRecord>,
+    /// Monotonic high-water revisions of purged tombstones so re-imported files automatically
+    /// receive a strictly higher revision and orphan zombie tombstones from older clients are rejected.
+    #[serde(default)]
+    pub purged_revs: HashMap<String, u64>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -377,7 +381,8 @@ fn purge_global_state_if_fully_delivered(room: &mut RoomData) -> bool {
 fn purge_acked_tombstones(room: &mut RoomData) -> bool {
     let before = room.items.len();
     let devices = &room.devices;
-    room.items.retain(|_, item| {
+    let mut purged: Vec<(String, u64)> = Vec::new();
+    room.items.retain(|id, item| {
         if !item.deleted {
             return true;
         }
@@ -386,8 +391,26 @@ fn purge_acked_tombstones(room: &mut RoomData) -> bool {
                 || dev.subscribed_categories.iter().any(|c| c == &item.category);
             !interested || item.delete_acked_by.iter().any(|d| d == &dev.device_id)
         });
-        !all_acked
+        if all_acked {
+            purged.push((id.clone(), item.revision));
+            false
+        } else {
+            true
+        }
     });
+    for (id, rev) in purged {
+        let prev = room.purged_revs.get(&id).copied().unwrap_or(0);
+        if rev > prev {
+            room.purged_revs.insert(id, rev);
+        }
+    }
+    if room.purged_revs.len() > 500 {
+        let excess = room.purged_revs.len() - 400;
+        let keys: Vec<String> = room.purged_revs.keys().take(excess).cloned().collect();
+        for k in keys {
+            room.purged_revs.remove(&k);
+        }
+    }
     room.items.len() != before
 }
 
@@ -412,7 +435,7 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
         "service": "aio-coordinator",
-        "version": "0.4.0",
+        "version": "0.4.1",
         "update_proxy_enabled": state.github_repo.is_some(),
         "time_ms": now_ms(),
     }))
@@ -968,6 +991,8 @@ fn merge_manifest_mutation(room: &mut RoomData, device_id: &str, m: IncomingMani
                 || (m.revision == existing.revision && m.deleted && !existing.deleted)
                 || resurrect_new_content
             {
+                let prev_rev = existing.revision;
+                let prev_deleted = existing.deleted;
                 let next_rev = if resurrect_new_content {
                     existing.revision.max(m.revision) + 1
                 } else {
@@ -983,10 +1008,30 @@ fn merge_manifest_mutation(room: &mut RoomData, device_id: &str, m: IncomingMani
                 existing.enc_meta = m.enc_meta;
                 existing.updated_at_ms = now_ms();
                 if m.deleted {
+                    if !prev_deleted {
+                        info!(
+                            device_id = %device_id,
+                            item_id = %existing.item_id,
+                            category = %existing.category,
+                            prev_rev,
+                            next_rev,
+                            "Manifest item marked deleted"
+                        );
+                    }
                     existing.deleted_by = Some(device_id.to_string());
                     existing.holders.clear();
                     existing.delete_acked_by = vec![device_id.to_string()];
                 } else {
+                    if prev_deleted {
+                        info!(
+                            device_id = %device_id,
+                            item_id = %existing.item_id,
+                            category = %existing.category,
+                            prev_rev,
+                            next_rev,
+                            "Manifest item resurrected"
+                        );
+                    }
                     existing.deleted_by = None;
                     existing.delete_acked_by.clear();
                     if hash_changed || resurrect_new_content {
@@ -996,7 +1041,8 @@ fn merge_manifest_mutation(room: &mut RoomData, device_id: &str, m: IncomingMani
                     }
                 }
                 true
-            } else if !existing.deleted
+            } else if !m.deleted
+                && !existing.deleted
                 && existing.content_hash == m.content_hash
                 && !existing.holders.iter().any(|h| h == device_id)
             {
@@ -1007,16 +1053,13 @@ fn merge_manifest_mutation(room: &mut RoomData, device_id: &str, m: IncomingMani
             }
         }
         None => {
-            let holders = if m.deleted {
-                Vec::new()
-            } else {
-                vec![device_id.to_string()]
-            };
-            let delete_acked_by = if m.deleted {
-                vec![device_id.to_string()]
-            } else {
-                Vec::new()
-            };
+            // Never allow orphan/zombie deletion tombstones to be re-created after purge
+            // (e.g. from older clients that still re-broadcast local deleted entries).
+            if m.deleted {
+                return false;
+            }
+            let purged_rev = room.purged_revs.remove(&m.item_id).unwrap_or(0);
+            let next_rev = m.revision.max(1).max(purged_rev + 1);
             room.items.insert(
                 m.item_id.clone(),
                 CatalogItem {
@@ -1025,16 +1068,12 @@ fn merge_manifest_mutation(room: &mut RoomData, device_id: &str, m: IncomingMani
                     content_hash: m.content_hash,
                     size_bytes: m.size_bytes,
                     is_dir: m.is_dir,
-                    revision: m.revision.max(1),
-                    deleted: m.deleted,
-                    deleted_by: if m.deleted {
-                        Some(device_id.to_string())
-                    } else {
-                        None
-                    },
+                    revision: next_rev,
+                    deleted: false,
+                    deleted_by: None,
                     enc_meta: m.enc_meta,
-                    holders,
-                    delete_acked_by,
+                    holders: vec![device_id.to_string()],
+                    delete_acked_by: Vec::new(),
                     updated_at_ms: now_ms(),
                 },
             );
@@ -2000,5 +2039,89 @@ mod tests {
         .unwrap();
         assert!(remove_device_from_room(&mut room, "tablet_1"));
         assert!(!room.drops.contains_key("drp_3"));
+    }
+
+    #[test]
+    fn ignores_orphan_zombie_tombstones_and_bumps_reimport_over_purged_rev() {
+        let mut room = RoomData::default();
+        room.devices.insert("dev_a".into(), mk_dev("dev_a"));
+        room.devices.insert("dev_b".into(), mk_dev("dev_b"));
+        room.items.insert(
+            "song_doudou".into(),
+            CatalogItem {
+                item_id: "song_doudou".into(),
+                category: "music".into(),
+                content_hash: "same_hash".into(),
+                size_bytes: 36_000_000,
+                is_dir: false,
+                revision: 6,
+                deleted: true,
+                deleted_by: Some("dev_a".into()),
+                enc_meta: "m".into(),
+                holders: vec![],
+                delete_acked_by: vec!["dev_a".into(), "dev_b".into()],
+                updated_at_ms: 100,
+            },
+        );
+
+        // 1. Purge remembers rev=6 in purged_revs
+        assert!(purge_acked_tombstones(&mut room));
+        assert!(!room.items.contains_key("song_doudou"));
+        assert_eq!(room.purged_revs.get("song_doudou").copied(), Some(6));
+
+        // 2. Old v42 peer pushing zombie tombstone for purged item is rejected!
+        let zombie_changed = merge_manifest_mutation(
+            &mut room,
+            "dev_b",
+            IncomingManifestItem {
+                item_id: "song_doudou".into(),
+                category: "music".into(),
+                content_hash: "same_hash".into(),
+                size_bytes: 36_000_000,
+                is_dir: false,
+                revision: 6,
+                deleted: true,
+                enc_meta: "m".into(),
+            },
+        );
+        assert!(!zombie_changed);
+        assert!(!room.items.contains_key("song_doudou"));
+
+        // 3. Re-importing the exact same file at local rev=1 gets floored to rev=7 (> purged 6)!
+        let reimport_changed = merge_manifest_mutation(
+            &mut room,
+            "dev_a",
+            IncomingManifestItem {
+                item_id: "song_doudou".into(),
+                category: "music".into(),
+                content_hash: "same_hash".into(),
+                size_bytes: 36_000_000,
+                is_dir: false,
+                revision: 1,
+                deleted: false,
+                enc_meta: "m".into(),
+            },
+        );
+        assert!(reimport_changed);
+        assert_eq!(room.items["song_doudou"].revision, 7);
+        assert!(!room.items["song_doudou"].deleted);
+
+        // 4. Stale v42 peer spraying rev=6 tombstone CANNOT delete the re-imported rev=7 song!
+        let stale_del = merge_manifest_mutation(
+            &mut room,
+            "dev_b",
+            IncomingManifestItem {
+                item_id: "song_doudou".into(),
+                category: "music".into(),
+                content_hash: "same_hash".into(),
+                size_bytes: 36_000_000,
+                is_dir: false,
+                revision: 6,
+                deleted: true,
+                enc_meta: "m".into(),
+            },
+        );
+        assert!(!stale_del);
+        assert!(!room.items["song_doudou"].deleted);
     }
 }

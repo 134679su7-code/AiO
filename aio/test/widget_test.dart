@@ -22,6 +22,8 @@ import 'package:aio/features/sync/drop_thumb_cache.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/sync/sync_queue_sheet.dart';
 import 'package:aio/features/sync/sync_ring_button.dart';
+import 'package:aio/features/update/update_banner.dart';
+import 'package:aio/features/update/update_controller.dart';
 import 'package:aio/src/rust/api/models.dart';
 import 'package:aio/src/rust/api/sync.dart';
 
@@ -1487,5 +1489,54 @@ void main() {
     expect(find.text('准备接收'), findsOneWidget);
 
     sync.dispose();
+  });
+
+  testWidgets('AppUpdateCard renders background auto-download and ready-to-install states cleanly',
+      (tester) async {
+    final appState = AioAppState();
+    final updater = UpdateController(appState);
+    updater.currentVersionCode = 42;
+    updater.availableUpdate = const AvailableUpdateInfo(
+      tagName: 'v1.0.0+43',
+      versionName: '1.0.0',
+      versionCode: 43,
+      notes: '同步安全加固与自动下载更新',
+      assetName: 'AiO-Windows-portable.zip',
+      sizeBytes: 24 * 1024 * 1024,
+      sha256: 'abc',
+    );
+    updater.phase = UpdatePhase.downloading;
+    updater.downloadedBytes = 12 * 1024 * 1024;
+    updater.totalBytes = 24 * 1024 * 1024;
+    updater.speedBps = 2 * 1024 * 1024;
+    updater.statusMessage = '检测到新版本，正在后台自动下载…';
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AioTheme.dark(),
+        home: Scaffold(
+          body: AppUpdateCard(updater: updater),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('发现新版本 v1.0.0+43'), findsOneWidget);
+    expect(find.text('下载完安装'), findsOneWidget);
+
+    // Transition to readyToInstall -> shows ready label & instant install button
+    updater.downloadedFilePath = '/tmp/AiO-Windows-43.zip';
+    updater.downloadedVersionCode = 43;
+    updater.phase = UpdatePhase.readyToInstall;
+    updater.statusMessage = '已自动下载并校验完成，点击立即重启更新';
+    updater.notifyListeners();
+    await tester.pump();
+
+    expect(find.text('新版本 v1.0.0+43 已就绪'), findsOneWidget);
+    expect(
+      find.text(Platform.isWindows ? '重启更新' : '立即安装'),
+      findsOneWidget,
+    );
+
+    updater.dispose();
   });
 }
