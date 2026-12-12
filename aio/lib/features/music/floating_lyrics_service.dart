@@ -50,7 +50,7 @@ class FloatingLyricsPayload {
 ///
 /// Sends IPC updates ONLY on lyric line changes, play/pause, seek, or setting changes
 /// (~1 tiny call every 3–5 seconds); smooth 30fps karaoke sweep runs natively on-platform.
-class FloatingLyricsService {
+class FloatingLyricsService with WidgetsBindingObserver {
   FloatingLyricsService._();
   static final FloatingLyricsService instance = FloatingLyricsService._();
 
@@ -59,10 +59,26 @@ class FloatingLyricsService {
   AioAppState? _appState;
   MusicController? _music;
   bool _attached = false;
+  bool _appFocused = true;
   bool _pendingEnableAfterPermission = false;
   String? _lastSignature;
 
   static String get featureLabel => Platform.isWindows ? '桌面歌词' : '悬浮歌词';
+
+  /// Pure visibility rule (unit-testable):
+  /// Hide floating lyrics ONLY when the user is actively focused inside AiO's
+  /// FullPlayerPage; show whenever enabled + track loaded, including when AiO
+  /// loses focus or goes to background while FullPlayerPage remains open.
+  static bool shouldShowOverlay({
+    required bool enabled,
+    required bool hasTrack,
+    required bool isFullPlayerOpen,
+    required bool appFocused,
+  }) {
+    if (!enabled || !hasTrack) return false;
+    if (isFullPlayerOpen && appFocused) return false;
+    return true;
+  }
 
   void attach({
     required AioAppState appState,
@@ -72,7 +88,12 @@ class FloatingLyricsService {
     _attached = true;
     _appState = appState;
     _music = music;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (lifecycle != null) {
+      _appFocused = lifecycle == AppLifecycleState.resumed;
+    }
 
+    WidgetsBinding.instance.addObserver(this);
     _channel.setMethodCallHandler(_handleNativeCallback);
     appState.addListener(_syncToNative);
     music.lyricRevision.addListener(_syncToNative);
@@ -82,6 +103,15 @@ class FloatingLyricsService {
     FullPlayerPage.openCountNotifier.addListener(_syncToNative);
 
     _syncToNative();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final nextFocused = state == AppLifecycleState.resumed;
+    if (nextFocused != _appFocused) {
+      _appFocused = nextFocused;
+      _syncToNative();
+    }
   }
 
   static List<String> _splitLines(String raw) {
@@ -236,11 +266,14 @@ class FloatingLyricsService {
       appState.device.copyWith(floatingLyricsEnabled: true),
     );
     if (context.mounted) {
+      final inFullPlayer = FullPlayerPage.isOpen && _appFocused;
       AioToast.show(
         context,
-        Platform.isWindows
-            ? '已开启桌面歌词（悬停可拖动或控制）'
-            : '已开启悬浮歌词（拖动可调位置，轻点可控制）',
+        inFullPlayer
+            ? '已开启$featureLabel（切出播放页或切至其他应用时自动显示）'
+            : (Platform.isWindows
+                ? '已开启桌面歌词（悬停可拖动或控制）'
+                : '已开启悬浮歌词（拖动可调位置，轻点可控制）'),
       );
     }
     return true;
@@ -280,6 +313,15 @@ class FloatingLyricsService {
     final appState = _appState;
     final music = _music;
     if (appState == null || music == null) return;
+
+    if (call.method == 'onWindowFocusChanged') {
+      final focused = call.arguments == true;
+      if (focused != _appFocused) {
+        _appFocused = focused;
+        _syncToNative();
+      }
+      return;
+    }
 
     if (call.method == 'onPermissionChanged') {
       final granted = call.arguments == true;
@@ -341,7 +383,12 @@ class FloatingLyricsService {
     final d = appState.device;
     final track = music.currentTrack;
     final enabled = d.floatingLyricsEnabled;
-    final visible = enabled && track != null && !FullPlayerPage.isOpen;
+    final visible = shouldShowOverlay(
+      enabled: enabled,
+      hasTrack: track != null,
+      isFullPlayerOpen: FullPlayerPage.isOpen,
+      appFocused: _appFocused,
+    );
     final playing = music.isPlaying;
     final locked = d.floatingLyricsLocked;
     final sizeLevel = d.floatingLyricsSize.clamp(0, 2);

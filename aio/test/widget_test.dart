@@ -1054,5 +1054,44 @@ void main() {
     expect(single.bottomText, '');
     expect(single.staggeredAlign, false);
     expect(single.progress, closeTo(0.5, 1e-6));
+
+    // 5. Overlay visibility hides ONLY when focused inside FullPlayerPage;
+    //    unfocused/backgrounded FullPlayerPage MUST show desktop/floating lyrics!
+    expect(
+      FloatingLyricsService.shouldShowOverlay(
+        enabled: true,
+        hasTrack: true,
+        isFullPlayerOpen: true,
+        appFocused: true,
+      ),
+      false,
+    );
+    expect(
+      FloatingLyricsService.shouldShowOverlay(
+        enabled: true,
+        hasTrack: true,
+        isFullPlayerOpen: true,
+        appFocused: false,
+      ),
+      true,
+    );
+    expect(
+      FloatingLyricsService.shouldShowOverlay(
+        enabled: true,
+        hasTrack: true,
+        isFullPlayerOpen: false,
+        appFocused: true,
+      ),
+      true,
+    );
+    expect(
+      FloatingLyricsService.shouldShowOverlay(
+        enabled: true,
+        hasTrack: true,
+        isFullPlayerOpen: false,
+        appFocused: false,
+      ),
+      true,
+    );
   });
 }

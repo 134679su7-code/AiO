@@ -698,6 +698,27 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case WM_ACTIVATE: {
+      if (lyrics_channel_) {
+        bool focused = (LOWORD(wparam) != WA_INACTIVE) &&
+                       ::IsWindowVisible(hwnd) && !::IsIconic(hwnd);
+        lyrics_channel_->InvokeMethod(
+            "onWindowFocusChanged",
+            std::make_unique<flutter::EncodableValue>(focused));
+      }
+      break;
+    }
+    case WM_SHOWWINDOW: {
+      if (lyrics_channel_) {
+        bool showing = (wparam != FALSE);
+        bool focused = showing && (::GetForegroundWindow() == hwnd) &&
+                       !::IsIconic(hwnd);
+        lyrics_channel_->InvokeMethod(
+            "onWindowFocusChanged",
+            std::make_unique<flutter::EncodableValue>(focused));
+      }
+      break;
+    }
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
       break;
