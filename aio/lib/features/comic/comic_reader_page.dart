@@ -59,10 +59,13 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   final Map<int, List<ComicPageInfo>> _volumePages = {};
   final Set<int> _loadingVolumes = {};
   final LinkedHashMap<String, Uint8List> _pageBytesCache = LinkedHashMap();
+  int _cachedBytesTotal = 0;
   final Map<String, Size> _pageSizes = {};
   final Set<String> _inFlightPages = {};
   final Set<String> _failedPages = {};
   static const int _maxCachedPages = 64;
+  static const int _maxCachedBytes = 72 * 1024 * 1024; // 72 MB cap (safe for decoded AVIF->BMP on mobile)
+  static const int _minProtectedCachedPages = 8;
 
   // Webtoon seamless multi-chapter sliding window
   int _anchorVol = 0;
@@ -430,7 +433,9 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   }
 
   void _evictCacheIfNeeded() {
-    while (_pageBytesCache.length > _maxCachedPages) {
+    while (_pageBytesCache.length > _maxCachedPages ||
+        (_cachedBytesTotal > _maxCachedBytes &&
+            _pageBytesCache.length > _minProtectedCachedPages)) {
       String? worstKey;
       int worstDist = -1;
       for (final k in _pageBytesCache.keys) {
@@ -448,7 +453,10 @@ class _ComicReaderPageState extends State<ComicReaderPage>
         }
       }
       if (worstKey == null) break;
-      _pageBytesCache.remove(worstKey);
+      final removed = _pageBytesCache.remove(worstKey);
+      if (removed != null) {
+        _cachedBytesTotal = math.max(0, _cachedBytesTotal - removed.length);
+      }
     }
   }
 
@@ -476,8 +484,12 @@ class _ComicReaderPageState extends State<ComicReaderPage>
         pageIndex: pageIdx,
       );
       if (!mounted) return;
-      _pageBytesCache.remove(key);
+      final prev = _pageBytesCache.remove(key);
+      if (prev != null) {
+        _cachedBytesTotal = math.max(0, _cachedBytesTotal - prev.length);
+      }
       _pageBytesCache[key] = bytes;
+      _cachedBytesTotal += bytes.length;
       _evictCacheIfNeeded();
 
       final prevSize = _pageSizes[key];

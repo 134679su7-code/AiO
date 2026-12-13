@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -9,6 +10,7 @@ import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/stable_safe_area.dart';
+import 'package:aio/core/widgets/windows_title_bar.dart';
 import 'package:aio/features/comic/comic_detail_page.dart';
 import 'package:aio/features/comic/comic_image_header.dart';
 import 'package:aio/features/music/audio_spectrum_visualizer.dart';
@@ -599,6 +601,26 @@ void main() {
       0x03, 0x01, 0x11, 0x00,
     ]);
     expect(decodeComicImageHeaderSize(jpeg), const Size(800, 1150));
+
+    // BMP BITMAPINFOHEADER 765x2185 (bottom-up positive height)
+    final bmp24 = Uint8List(54);
+    bmp24[0] = 0x42; // 'B'
+    bmp24[1] = 0x4D; // 'M'
+    final bmpBd = ByteData.sublistView(bmp24);
+    bmpBd.setUint32(14, 40, Endian.little);
+    bmpBd.setInt32(18, 765, Endian.little);
+    bmpBd.setInt32(22, 2185, Endian.little);
+    expect(decodeComicImageHeaderSize(bmp24), const Size(765, 2185));
+
+    // BMP BITMAPV4HEADER 1100x1540 (top-down negative height)
+    final bmp32 = Uint8List(122);
+    bmp32[0] = 0x42;
+    bmp32[1] = 0x4D;
+    final bmp32Bd = ByteData.sublistView(bmp32);
+    bmp32Bd.setUint32(14, 108, Endian.little);
+    bmp32Bd.setInt32(18, 1100, Endian.little);
+    bmp32Bd.setInt32(22, -1540, Endian.little);
+    expect(decodeComicImageHeaderSize(bmp32), const Size(1100, 1540));
 
     expect(decodeComicImageHeaderSize(Uint8List.fromList([1, 2, 3])), isNull);
   });
@@ -1538,5 +1560,76 @@ void main() {
     );
 
     updater.dispose();
+  });
+
+  testWidgets('WindowsTitleBar hovers cleanly without Overlay ancestor and never gets stuck',
+      (tester) async {
+    WindowChrome.isFocusedNotifier.value = true;
+    WindowChrome.isDarkNotifier.value = true;
+
+    // Mount directly inside Directionality (no Navigator/Overlay ancestor, matching MaterialApp.builder)
+    await tester.pumpWidget(
+      const Directionality(
+        textDirection: TextDirection.ltr,
+        child: Align(
+          alignment: Alignment.topCenter,
+          child: SizedBox(
+            width: 800,
+            height: 32,
+            child: WindowsTitleBar(forceVisibleForTest: true),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    int highlightedCount() {
+      return tester
+          .widgetList<AnimatedContainer>(find.byType(AnimatedContainer))
+          .where((c) {
+        final dec = c.decoration;
+        return dec is BoxDecoration && dec.color != Colors.transparent;
+      }).length;
+    }
+
+    expect(highlightedCount(), 0);
+
+    final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await gesture.addPointer(location: Offset.zero);
+    addTearDown(gesture.removePointer);
+
+    // Hover Minimize, wait >700ms (previously triggered Tooltip Overlay crash -> grey bar!)
+    final minCenter = tester.getCenter(find.bySemanticsLabel('最小化'));
+    await gesture.moveTo(minCenter);
+    await tester.pump(const Duration(milliseconds: 800));
+    expect(tester.takeException(), isNull);
+    expect(highlightedCount(), 1);
+
+    // Sweep across Maximize -> Close: strictly mutually exclusive (only 1 lit at a time)
+    final maxCenter = tester.getCenter(find.bySemanticsLabel('最大化'));
+    await gesture.moveTo(maxCenter);
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(highlightedCount(), 1);
+
+    final closeCenter = tester.getCenter(find.bySemanticsLabel('关闭'));
+    await gesture.moveTo(closeCenter);
+    await tester.pump(const Duration(milliseconds: 800));
+    expect(tester.takeException(), isNull);
+    expect(highlightedCount(), 1);
+
+    // Leave title bar downward -> hover clears completely
+    await gesture.moveTo(const Offset(400, 120));
+    await tester.pumpAndSettle();
+    expect(highlightedCount(), 0);
+
+    // Hover again, then simulate Win32 WM_ACTIVATE WA_INACTIVE -> hover clears immediately
+    await gesture.moveTo(closeCenter);
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(highlightedCount(), 1);
+    WindowChrome.isFocusedNotifier.value = false;
+    await tester.pumpAndSettle();
+    expect(highlightedCount(), 0);
+
+    WindowChrome.isFocusedNotifier.value = true;
   });
 }

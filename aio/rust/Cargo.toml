@@ -29,6 +29,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 tokio-tungstenite = "0.26"
 urlencoding = "2"
 walkdir = "2"
+zenavif = "0.1"
+zenpixels = { version = "0.2", default-features = false, features = ["imgref", "rgb"] }
+rgb = { version = "0.8", default-features = false }
 zhconv = "0.3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
@@ -40,3 +43,13 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = "symbols"
+
+# Keep pure-Rust AV1 decoding blazing fast (SIMD + loop optimizations) even under size-optimized release profile
+[profile.release.package.rav1d-safe]
+opt-level = 3
+
+[profile.release.package.zenavif]
+opt-level = 3
+
+[profile.release.package.yuv]
+opt-level = 3

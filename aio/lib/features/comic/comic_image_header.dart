@@ -1,7 +1,7 @@
 import 'dart:typed_data';
 import 'dart:ui';
 
-/// Fast, zero-dependency binary header dimension parser for PNG, JPEG, WebP, and GIF.
+/// Fast, zero-dependency binary header dimension parser for PNG, JPEG, WebP, GIF, and BMP.
 /// Used by [ComicReaderPage] to lock exact webtoon aspect ratios immediately on load
 /// (preventing scroll jitter) and detect wide double-page spreads (`w > h * 1.05`) in
 /// smart dual-page mode without waiting for full bitmap decode.
@@ -125,6 +125,21 @@ Size? decodeComicImageHeaderSize(Uint8List bytes) {
     }
   }
 
+  // 5. BMP: "BM" header (14B) + DIB header (width @ 18..21, height @ 22..25 LE)
+  if (bytes.length >= 26 && bytes[0] == 0x42 && bytes[1] == 0x4D) {
+    final dibSize = _readUint32LE(bytes, 14);
+    if (dibSize >= 40) {
+      final w = _readInt32LE(bytes, 18).abs();
+      final h = _readInt32LE(bytes, 22).abs();
+      if (w > 0 && h > 0) return Size(w.toDouble(), h.toDouble());
+    } else if (dibSize == 12 && bytes.length >= 22) {
+      final w = _readUint16LE(bytes, 18);
+      final h = _readUint16LE(bytes, 20);
+      if (w > 0 && h > 0) return Size(w.toDouble(), h.toDouble());
+    }
+    return null;
+  }
+
   return null;
 }
 
@@ -134,3 +149,9 @@ int _readUint24LE(Uint8List b, int o) =>
     b[o] | (b[o + 1] << 8) | (b[o + 2] << 16);
 int _readUint32BE(Uint8List b, int o) =>
     (b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3];
+int _readUint32LE(Uint8List b, int o) =>
+    b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24);
+int _readInt32LE(Uint8List b, int o) {
+  final u = _readUint32LE(b, o);
+  return u >= 0x80000000 ? u - 0x100000000 : u;
+}

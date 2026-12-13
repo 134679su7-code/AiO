@@ -748,9 +748,14 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       break;
     }
     case WM_ACTIVATE: {
+      bool focused = (LOWORD(wparam) != WA_INACTIVE) &&
+                     ::IsWindowVisible(hwnd) && !::IsIconic(hwnd);
+      if (chrome_channel_) {
+        chrome_channel_->InvokeMethod(
+            "windowFocusChanged",
+            std::make_unique<flutter::EncodableValue>(focused));
+      }
       if (lyrics_channel_) {
-        bool focused = (LOWORD(wparam) != WA_INACTIVE) &&
-                       ::IsWindowVisible(hwnd) && !::IsIconic(hwnd);
         lyrics_channel_->InvokeMethod(
             "onWindowFocusChanged",
             std::make_unique<flutter::EncodableValue>(focused));

@@ -42,10 +42,12 @@ fn is_series_cover_filename(name: &str) -> bool {
             | "cover.jpeg"
             | "cover.png"
             | "cover.webp"
+            | "cover.avif"
             | "folder.jpg"
             | "folder.jpeg"
             | "folder.png"
             | "folder.webp"
+            | "folder.avif"
     )
 }
 
@@ -55,10 +57,12 @@ pub fn find_series_cover_image(dir: &Path) -> Option<PathBuf> {
         "cover.jpeg",
         "cover.png",
         "cover.webp",
+        "cover.avif",
         "folder.jpg",
         "folder.jpeg",
         "folder.png",
         "folder.webp",
+        "folder.avif",
     ] {
         let p = dir.join(name);
         if p.is_file() {
@@ -661,7 +665,7 @@ pub fn list_pages(abs_path: &str, kind: &str) -> Result<Vec<ComicPageInfo>> {
 
 pub fn read_page_bytes(abs_path: &str, kind: &str, page_index: u32) -> Result<Vec<u8>> {
     let path = Path::new(abs_path);
-    if kind == "cbz" {
+    let raw = if kind == "cbz" {
         let names = list_cbz_image_names_cached(path)?;
         let target = names
             .get(page_index as usize)
@@ -671,20 +675,23 @@ pub fn read_page_bytes(abs_path: &str, kind: &str, page_index: u32) -> Result<Ve
         let mut entry = archive.by_name(target)?;
         let mut buf = Vec::with_capacity(entry.size() as usize);
         entry.read_to_end(&mut buf)?;
-        return Ok(buf);
-    }
-    let paths = list_dir_image_paths(path)?;
-    let target = paths
-        .get(page_index as usize)
-        .ok_or_else(|| anyhow!("Page {} out of range", page_index))?;
-    Ok(fs::read(target)?)
+        buf
+    } else {
+        let paths = list_dir_image_paths(path)?;
+        let target = paths
+            .get(page_index as usize)
+            .ok_or_else(|| anyhow!("Page {} out of range", page_index))?;
+        fs::read(target)?
+    };
+    crate::core::avif::decode_avif_to_bmp_if_needed(raw)
 }
 
 pub fn read_cover_bytes(abs_path: &str, kind: &str) -> Result<Option<Vec<u8>>> {
     if kind == "file" {
         let p = Path::new(abs_path);
         if p.is_file() {
-            return Ok(Some(fs::read(p)?));
+            let raw = fs::read(p)?;
+            return Ok(Some(crate::core::avif::decode_avif_to_bmp_if_needed(raw)?));
         }
         return Ok(None);
     }
@@ -769,6 +776,48 @@ mod tests {
         .unwrap();
         let after = scan_comics_dir(&root, &comics_root);
         assert_eq!(after.len(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reads_avif_cover_and_avif_cbz_pages_as_lossless_bmp() {
+        let root = std::env::temp_dir().join(format!(
+            "aio_comic_avif_test_{}",
+            crate::core::util::now_ms()
+        ));
+        let comics_root = root.join("Comics");
+        let series_dir = comics_root.join("蓝溪测试");
+        fs::create_dir_all(&series_dir).unwrap();
+
+        let avif_bytes = crate::core::avif::tests::SAMPLE_QUADRANT_AVIF;
+        fs::write(series_dir.join("cover.avif"), avif_bytes).unwrap();
+        let cbz_path = series_dir.join("001 - 第001话.cbz");
+        {
+            let f = File::create(&cbz_path).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            z.start_file("001.avif", stored).unwrap();
+            z.write_all(avif_bytes).unwrap();
+            z.finish().unwrap();
+        }
+
+        let scanned = scan_comics_dir(&root, &comics_root);
+        assert_eq!(scanned.len(), 1);
+        let s = &scanned[0];
+        assert_eq!(s.cover_volume_kind, "file");
+        assert!(s.cover_volume_path.ends_with("cover.avif"));
+
+        let cover_bmp = read_cover_bytes(&s.cover_volume_path, &s.cover_volume_kind)
+            .unwrap()
+            .expect("cover.avif should decode");
+        assert_eq!(&cover_bmp[0..2], b"BM");
+
+        let page_bmp = read_page_bytes(&s.volumes[0].abs_path, &s.volumes[0].kind, 0).unwrap();
+        assert_eq!(&page_bmp[0..2], b"BM");
+        let w = i32::from_le_bytes(page_bmp[18..22].try_into().unwrap());
+        let h = i32::from_le_bytes(page_bmp[22..26].try_into().unwrap());
+        assert_eq!((w, h), (16, 16));
 
         let _ = fs::remove_dir_all(&root);
     }

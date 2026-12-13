@@ -165,10 +165,18 @@ pub fn find_sibling_cover(path: &Path) -> Option<String> {
     let parent = path.parent()?;
     let stem = path.file_stem()?.to_string_lossy();
     let mut candidates: Vec<PathBuf> = Vec::new();
-    for ext in ["jpg", "jpeg", "png", "webp"] {
+    for ext in ["jpg", "jpeg", "png", "webp", "avif"] {
         candidates.push(parent.join(format!("{}.{}", stem, ext)));
     }
-    for name in ["cover.jpg", "cover.jpeg", "cover.png", "cover.webp", "folder.jpg", "folder.png"] {
+    for name in [
+        "cover.jpg",
+        "cover.jpeg",
+        "cover.png",
+        "cover.webp",
+        "cover.avif",
+        "folder.jpg",
+        "folder.png",
+    ] {
         candidates.push(parent.join(name));
     }
     candidates

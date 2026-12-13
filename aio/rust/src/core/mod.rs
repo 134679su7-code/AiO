@@ -1,3 +1,4 @@
+pub mod avif;
 pub mod comic;
 pub mod demo;
 pub mod importer;

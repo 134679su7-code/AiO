@@ -1034,13 +1034,18 @@ pub fn get_novel_image_bytes(
     _format: &str,
     image_ref: &str,
 ) -> Result<Option<Vec<u8>>> {
-    if image_ref.starts_with("data:") {
-        return Ok(decode_data_uri_bytes(image_ref));
+    let raw = if image_ref.starts_with("data:") {
+        decode_data_uri_bytes(image_ref)
+    } else {
+        let path = Path::new(abs_path);
+        let file = File::open(path)?;
+        let mut archive = ZipArchive::new(file)?;
+        read_zip_bytes(&mut archive, image_ref)
+    };
+    match raw {
+        Some(bytes) => Ok(Some(crate::core::avif::decode_avif_to_bmp_if_needed(bytes)?)),
+        None => Ok(None),
     }
-    let path = Path::new(abs_path);
-    let file = File::open(path)?;
-    let mut archive = ZipArchive::new(file)?;
-    Ok(read_zip_bytes(&mut archive, image_ref))
 }
 
 pub fn get_novel_cover_bytes(
@@ -1053,7 +1058,8 @@ pub fn get_novel_cover_bytes(
     if let Some(cp) = cover_path {
         let p = Path::new(&cp);
         if p.is_file() {
-            return Ok(Some(fs::read(p)?));
+            let raw = fs::read(p)?;
+            return Ok(Some(crate::core::avif::decode_avif_to_bmp_if_needed(raw)?));
         }
     }
     // 2. EPUB embedded cover
@@ -1063,7 +1069,7 @@ pub fn get_novel_cover_bytes(
                 let file = File::open(path)?;
                 let mut archive = ZipArchive::new(file)?;
                 if let Some(bytes) = read_zip_bytes(&mut archive, href) {
-                    return Ok(Some(bytes));
+                    return Ok(Some(crate::core::avif::decode_avif_to_bmp_if_needed(bytes)?));
                 }
             }
         }

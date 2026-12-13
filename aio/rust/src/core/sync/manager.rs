@@ -4037,10 +4037,12 @@ fn is_shared_series_sidecar_name(path: &Path) -> bool {
             | "cover.jpeg"
             | "cover.png"
             | "cover.webp"
+            | "cover.avif"
             | "folder.jpg"
             | "folder.jpeg"
             | "folder.png"
             | "folder.webp"
+            | "folder.avif"
     )
 }
 

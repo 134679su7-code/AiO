@@ -45,6 +45,10 @@ class WindowChrome {
   static final ValueNotifier<bool> isMaximizedNotifier =
       ValueNotifier<bool>(false);
 
+  /// Tracks whether the Windows host window is currently active/focused.
+  static final ValueNotifier<bool> isFocusedNotifier =
+      ValueNotifier<bool>(true);
+
   @visibleForTesting
   static Color? get activeBgColorForTest =>
       _scopes.isNotEmpty ? _scopes.last.spec.bg : _baseSpec?.bg;
@@ -93,6 +97,8 @@ class WindowChrome {
         _onNetworkChanged?.call();
       } else if (call.method == 'windowMaximizedChanged') {
         isMaximizedNotifier.value = call.arguments == true;
+      } else if (call.method == 'windowFocusChanged') {
+        isFocusedNotifier.value = call.arguments == true;
       }
     });
     _channel.invokeMethod<bool>('isWindowMaximized').then((v) {
