@@ -49,6 +49,11 @@ class WindowChrome {
   static final ValueNotifier<bool> isFocusedNotifier =
       ValueNotifier<bool>(true);
 
+  /// Tracks whether the host window is currently visible and not minimized/hidden to tray.
+  /// When `false`, all UI tickers, spectrum bars, karaoke sweeps, and position rebuilds sleep (0% GPU).
+  static final ValueNotifier<bool> isRenderActiveNotifier =
+      ValueNotifier<bool>(true);
+
   @visibleForTesting
   static Color? get activeBgColorForTest =>
       _scopes.isNotEmpty ? _scopes.last.spec.bg : _baseSpec?.bg;
@@ -99,6 +104,8 @@ class WindowChrome {
         isMaximizedNotifier.value = call.arguments == true;
       } else if (call.method == 'windowFocusChanged') {
         isFocusedNotifier.value = call.arguments == true;
+      } else if (call.method == 'windowRenderActiveChanged') {
+        isRenderActiveNotifier.value = call.arguments == true;
       }
     });
     _channel.invokeMethod<bool>('isWindowMaximized').then((v) {

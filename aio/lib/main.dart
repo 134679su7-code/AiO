@@ -17,6 +17,11 @@ import 'package:aio/src/rust/frb_generated.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
+  // Keep decoded bitmap cache lean (48 MB / 200 entries instead of Flutter's 100 MB default)
+  // so high-res covers and comic pages never bloat desktop/mobile RAM.
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 48 << 20;
+  PaintingBinding.instance.imageCache.maximumSize = 200;
+
   // Only perform instant, non-blocking startup work before painting frame #1.
   await RustLib.init();
 

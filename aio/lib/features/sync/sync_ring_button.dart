@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/src/rust/api/sync.dart';
 
@@ -42,10 +44,15 @@ class SyncRingButton extends StatefulWidget {
 }
 
 class _SyncRingButtonState extends State<SyncRingButton>
-    with TickerProviderStateMixin {
+    with SingleTickerProviderStateMixin {
   static const int _maxDeviceDots = 5;
+  static const Duration _flowTickInterval = Duration(milliseconds: 33); // ~30 FPS cap
+  static const double _flowCycleMs = 1150.0;
 
-  late final AnimationController _flowCtrl;
+  final ValueNotifier<double> _flowPhase = ValueNotifier<double>(0.0);
+  Timer? _flowTimer;
+  DateTime? _lastFlowTickAt;
+  bool _tickerModeEnabled = true;
   late final AnimationController _morphCtrl;
 
   double _fromUpProgress = 0;
@@ -58,10 +65,6 @@ class _SyncRingButtonState extends State<SyncRingButton>
   @override
   void initState() {
     super.initState();
-    _flowCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1150),
-    );
     _morphCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 300),
@@ -69,7 +72,18 @@ class _SyncRingButtonState extends State<SyncRingButton>
     );
     widget.sync.addListener(_onStateChanged);
     widget.appState.addListener(_onStateChanged);
+    WindowChrome.isRenderActiveNotifier.addListener(_syncAnimations);
     _syncAnimations(immediate: true);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final enabled = TickerMode.valuesOf(context).enabled;
+    if (_tickerModeEnabled != enabled) {
+      _tickerModeEnabled = enabled;
+      _syncAnimations();
+    }
   }
 
   @override
@@ -90,9 +104,17 @@ class _SyncRingButtonState extends State<SyncRingButton>
   void dispose() {
     widget.sync.removeListener(_onStateChanged);
     widget.appState.removeListener(_onStateChanged);
-    _flowCtrl.dispose();
+    WindowChrome.isRenderActiveNotifier.removeListener(_syncAnimations);
+    _stopFlowTimer();
+    _flowPhase.dispose();
     _morphCtrl.dispose();
     super.dispose();
+  }
+
+  void _stopFlowTimer() {
+    _flowTimer?.cancel();
+    _flowTimer = null;
+    _lastFlowTickAt = null;
   }
 
   void _onStateChanged() {
@@ -108,15 +130,31 @@ class _SyncRingButtonState extends State<SyncRingButton>
     final isDownloading = sync.isEnabled && sync.isDownloading;
     final isReconnecting =
         sync.isEnabled && !sync.isOnline && (st.running || st.phase == 'connecting');
-    final needsFlow = isUploading || isDownloading || isReconnecting;
+    final needsFlow = _tickerModeEnabled &&
+        WindowChrome.isRenderActiveNotifier.value &&
+        (isUploading || isDownloading || isReconnecting);
 
     if (needsFlow) {
-      if (!_flowCtrl.isAnimating) {
-        _flowCtrl.repeat();
+      if (_flowTimer == null) {
+        _lastFlowTickAt = DateTime.now();
+        _flowTimer = Timer.periodic(_flowTickInterval, (_) {
+          if (!mounted ||
+              !_tickerModeEnabled ||
+              !WindowChrome.isRenderActiveNotifier.value) {
+            _stopFlowTimer();
+            return;
+          }
+          final now = DateTime.now();
+          final dtMs = _lastFlowTickAt == null
+              ? 33.0
+              : now.difference(_lastFlowTickAt!).inMilliseconds.clamp(8, 120).toDouble();
+          _lastFlowTickAt = now;
+          _flowPhase.value = (_flowPhase.value + dtMs / _flowCycleMs) % 1.0;
+        });
       }
-    } else if (_flowCtrl.isAnimating) {
-      _flowCtrl.stop();
-      _flowCtrl.value = 0;
+    } else if (_flowTimer != null) {
+      _stopFlowTimer();
+      _flowPhase.value = 0.0;
     }
 
     final nextUpProg = isUploading ? sync.uploadProgress : 0.0;
@@ -257,48 +295,50 @@ class _SyncRingButtonState extends State<SyncRingButton>
     final deviceDots =
         cloudEnabled ? _buildDeviceDots(st, cloudOnline) : const <bool>[];
 
-    return Tooltip(
-      message: _buildTooltip(),
-      child: Material(
-        color: Colors.transparent,
-        shape: const CircleBorder(),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          customBorder: const CircleBorder(),
-          onTap: widget.onTap,
-          child: SizedBox(
-            width: widget.size,
-            height: widget.size,
-            child: AnimatedBuilder(
-              animation: Listenable.merge([_flowCtrl, _morphCtrl]),
-              builder: (context, _) {
-                final mt = Curves.easeOutCubic.transform(_morphCtrl.value);
-                final upProg = _lerp(_fromUpProgress, _toUpProgress, mt);
-                final dnProg = _lerp(_fromDownProgress, _toDownProgress, mt);
-                final upShare = _lerp(_fromUpShare, _toUpShare, mt);
+    return RepaintBoundary(
+      child: Tooltip(
+        message: _buildTooltip(),
+        child: Material(
+          color: Colors.transparent,
+          shape: const CircleBorder(),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            customBorder: const CircleBorder(),
+            onTap: widget.onTap,
+            child: SizedBox(
+              width: widget.size,
+              height: widget.size,
+              child: AnimatedBuilder(
+                animation: Listenable.merge([_flowPhase, _morphCtrl]),
+                builder: (context, _) {
+                  final mt = Curves.easeOutCubic.transform(_morphCtrl.value);
+                  final upProg = _lerp(_fromUpProgress, _toUpProgress, mt);
+                  final dnProg = _lerp(_fromDownProgress, _toDownProgress, mt);
+                  final upShare = _lerp(_fromUpShare, _toUpShare, mt);
 
-                return CustomPaint(
-                  painter: _SyncRingPainter(
-                    isDark: isDark,
-                    surfaceColor: scheme.surface,
-                    trackColor: scheme.outlineVariant.withValues(
-                      alpha: isDark ? 0.55 : 0.72,
+                  return CustomPaint(
+                    painter: _SyncRingPainter(
+                      isDark: isDark,
+                      surfaceColor: scheme.surface,
+                      trackColor: scheme.outlineVariant.withValues(
+                        alpha: isDark ? 0.55 : 0.72,
+                      ),
+                      cloudEnabled: cloudEnabled,
+                      cloudOnline: cloudOnline,
+                      isReconnecting: isReconnecting,
+                      isUploading: isUploading,
+                      isDownloading: isDownloading,
+                      uploadProgress: upProg,
+                      downloadProgress: dnProg,
+                      uploadShare: upShare,
+                      uploadRouteKind: st.uploadRouteKind,
+                      downloadRouteKind: st.downloadRouteKind,
+                      deviceDots: deviceDots,
+                      flowPhase: _flowPhase.value,
                     ),
-                    cloudEnabled: cloudEnabled,
-                    cloudOnline: cloudOnline,
-                    isReconnecting: isReconnecting,
-                    isUploading: isUploading,
-                    isDownloading: isDownloading,
-                    uploadProgress: upProg,
-                    downloadProgress: dnProg,
-                    uploadShare: upShare,
-                    uploadRouteKind: st.uploadRouteKind,
-                    downloadRouteKind: st.downloadRouteKind,
-                    deviceDots: deviceDots,
-                    flowPhase: _flowCtrl.value,
-                  ),
-                );
-              },
+                  );
+                },
+              ),
             ),
           ),
         ),

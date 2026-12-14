@@ -738,12 +738,18 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
   switch (message) {
     case WM_SIZE: {
-      if (chrome_channel_ &&
-          (wparam == SIZE_MAXIMIZED || wparam == SIZE_RESTORED)) {
-        bool is_max = (wparam == SIZE_MAXIMIZED);
+      if (chrome_channel_) {
+        if (wparam == SIZE_MAXIMIZED || wparam == SIZE_RESTORED) {
+          bool is_max = (wparam == SIZE_MAXIMIZED);
+          chrome_channel_->InvokeMethod(
+              "windowMaximizedChanged",
+              std::make_unique<flutter::EncodableValue>(is_max));
+        }
+        bool render_active = (wparam != SIZE_MINIMIZED) &&
+                             (::IsWindowVisible(hwnd) != FALSE);
         chrome_channel_->InvokeMethod(
-            "windowMaximizedChanged",
-            std::make_unique<flutter::EncodableValue>(is_max));
+            "windowRenderActiveChanged",
+            std::make_unique<flutter::EncodableValue>(render_active));
       }
       break;
     }
@@ -763,8 +769,14 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       break;
     }
     case WM_SHOWWINDOW: {
+      bool showing = (wparam != FALSE);
+      if (chrome_channel_) {
+        bool render_active = showing && !::IsIconic(hwnd);
+        chrome_channel_->InvokeMethod(
+            "windowRenderActiveChanged",
+            std::make_unique<flutter::EncodableValue>(render_active));
+      }
       if (lyrics_channel_) {
-        bool showing = (wparam != FALSE);
         bool focused = showing && (::GetForegroundWindow() == hwnd) &&
                        !::IsIconic(hwnd);
         lyrics_channel_->InvokeMethod(

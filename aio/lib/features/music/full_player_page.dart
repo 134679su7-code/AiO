@@ -1,8 +1,8 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' show lerpDouble;
 
-import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -1605,16 +1605,32 @@ class _LyricLineBlock extends StatefulWidget {
   State<_LyricLineBlock> createState() => _LyricLineBlockState();
 }
 
-class _LyricLineBlockState extends State<_LyricLineBlock>
-    with SingleTickerProviderStateMixin {
-  Ticker? _ticker;
+class _LyricLineBlockState extends State<_LyricLineBlock> {
+  static const Duration _focusedInterval = Duration(milliseconds: 33); // ~30 FPS
+  static const Duration _unfocusedInterval = Duration(milliseconds: 66); // ~15 FPS
+
+  Timer? _timer;
+  Duration? _activeInterval;
+  bool _tickerModeEnabled = true;
   final ValueNotifier<double> _progress = ValueNotifier<double>(0.0);
   bool _listening = false;
 
   @override
   void initState() {
     super.initState();
+    WindowChrome.isRenderActiveNotifier.addListener(_syncTimer);
+    WindowChrome.isFocusedNotifier.addListener(_syncTimer);
     _syncActiveState();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final enabled = TickerMode.valuesOf(context).enabled;
+    if (_tickerModeEnabled != enabled) {
+      _tickerModeEnabled = enabled;
+      _syncTimer();
+    }
   }
 
   @override
@@ -1633,10 +1649,18 @@ class _LyricLineBlockState extends State<_LyricLineBlock>
 
   @override
   void dispose() {
+    WindowChrome.isRenderActiveNotifier.removeListener(_syncTimer);
+    WindowChrome.isFocusedNotifier.removeListener(_syncTimer);
     _detachListeners(widget.music);
-    _ticker?.dispose();
+    _stopTimer();
     _progress.dispose();
     super.dispose();
+  }
+
+  void _stopTimer() {
+    _timer?.cancel();
+    _timer = null;
+    _activeInterval = null;
   }
 
   void _attachListeners() {
@@ -1665,13 +1689,13 @@ class _LyricLineBlockState extends State<_LyricLineBlock>
   void _onMusicEvent() {
     if (!widget.isActive) return;
     _progress.value = _computeProgress();
-    _syncTicker();
+    _syncTimer();
   }
 
   void _syncActiveState() {
     if (!widget.isActive) {
       _detachListeners(widget.music);
-      _ticker?.stop();
+      _stopTimer();
       if (_progress.value != 0.0) {
         _progress.value = 0.0;
       }
@@ -1679,33 +1703,44 @@ class _LyricLineBlockState extends State<_LyricLineBlock>
     }
     _attachListeners();
     _progress.value = _computeProgress();
-    _syncTicker();
+    _syncTimer();
   }
 
-  void _syncTicker() {
-    final shouldRun =
-        widget.isActive && widget.music.isPlaying && _progress.value < 0.999;
-    if (shouldRun) {
-      _ticker ??= createTicker(_onTick);
-      if (!_ticker!.isActive) {
-        _ticker!.start();
-      }
-    } else {
-      _ticker?.stop();
+  void _syncTimer() {
+    final visibleAndActive =
+        _tickerModeEnabled && WindowChrome.isRenderActiveNotifier.value;
+    final shouldRun = visibleAndActive &&
+        widget.isActive &&
+        widget.music.isPlaying &&
+        _progress.value < 0.999;
+    if (!shouldRun) {
+      _stopTimer();
+      return;
     }
+    final desired = WindowChrome.isFocusedNotifier.value
+        ? _focusedInterval
+        : _unfocusedInterval;
+    if (_timer != null && _activeInterval == desired) return;
+    _stopTimer();
+    _activeInterval = desired;
+    _timer = Timer.periodic(desired, (_) => _onTick());
   }
 
-  void _onTick(Duration _) {
-    if (!widget.isActive || !widget.music.isPlaying) {
-      _ticker?.stop();
+  void _onTick() {
+    if (!mounted ||
+        !widget.isActive ||
+        !widget.music.isPlaying ||
+        !_tickerModeEnabled ||
+        !WindowChrome.isRenderActiveNotifier.value) {
+      _stopTimer();
       return;
     }
     final next = _computeProgress();
-    if ((next - _progress.value).abs() > 0.0015 || next >= 1.0) {
+    if ((next - _progress.value).abs() > 0.0025 || next >= 1.0) {
       _progress.value = next;
     }
     if (next >= 0.999) {
-      _ticker?.stop();
+      _stopTimer();
     }
   }
 

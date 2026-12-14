@@ -326,6 +326,9 @@ Win32Window::MessageHandler(HWND hwnd,
       if (minimize_to_tray_on_close_ && !force_quit_) {
         EnsureTrayIcon();
         ::ShowWindow(hwnd, SW_HIDE);
+        ::SetProcessWorkingSetSizeEx(::GetCurrentProcess(),
+                                     static_cast<SIZE_T>(-1),
+                                     static_cast<SIZE_T>(-1), 0);
         return 0;
       }
       break;

@@ -6,6 +6,7 @@ import 'package:audio_service/audio_service.dart';
 import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart';
 
+import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
 
@@ -95,6 +96,8 @@ class MusicController extends ChangeNotifier {
 
   Timer? _sessionSaveDebounce;
   DateTime? _lastPosPersistAt;
+  DateTime? _lastPositionNotifyAt;
+  bool _renderActiveListenerAttached = false;
 
   final List<StreamSubscription<dynamic>> _subs = [];
   final Random _rng = Random();
@@ -229,6 +232,11 @@ class MusicController extends ChangeNotifier {
       }),
     );
 
+    if (!_renderActiveListenerAttached) {
+      _renderActiveListenerAttached = true;
+      WindowChrome.isRenderActiveNotifier.addListener(_onRenderActiveChanged);
+    }
+
     _subs.add(
       player.positionStream.listen((pos) {
         if (_pendingLazyLoad) return;
@@ -243,6 +251,15 @@ class MusicController extends ChangeNotifier {
           _lastPosPersistAt = now;
           _schedulePersistSession();
         }
+        // Throttle UI progress bar notifications to 4Hz (250ms) and suppress completely
+        // while minimized/hidden in tray (0% background GPU frames).
+        if (!WindowChrome.isRenderActiveNotifier.value) return;
+        if (_lastPositionNotifyAt != null &&
+            now.difference(_lastPositionNotifyAt!) <
+                const Duration(milliseconds: 250)) {
+          return;
+        }
+        _lastPositionNotifyAt = now;
         notifyListeners();
       }),
     );
@@ -759,8 +776,19 @@ class MusicController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _onRenderActiveChanged() {
+    if (WindowChrome.isRenderActiveNotifier.value) {
+      _lastPositionNotifyAt = null;
+      notifyListeners();
+    }
+  }
+
   @override
   void dispose() {
+    if (_renderActiveListenerAttached) {
+      _renderActiveListenerAttached = false;
+      WindowChrome.isRenderActiveNotifier.removeListener(_onRenderActiveChanged);
+    }
     _sessionSaveDebounce?.cancel();
     _sleepTimer?.cancel();
     _sleepTickTimer?.cancel();

@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:aio/core/layout/aio_shell.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
+import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/windows_title_bar.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/sync/sync_controller.dart';
@@ -108,20 +109,27 @@ class _AioAppState extends State<AioApp> {
             top: mq.viewPadding.top > topInset ? mq.viewPadding.top : topInset,
           ),
         );
-        return ColoredBox(
-          color: Theme.of(context).scaffoldBackgroundColor,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              MediaQuery(data: paddedMq, child: content),
-              const Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                height: WindowsTitleBar.kBarHeight,
-                child: WindowsTitleBar(),
-              ),
-            ],
+        return ValueListenableBuilder<bool>(
+          valueListenable: WindowChrome.isRenderActiveNotifier,
+          builder: (_, renderActive, child) => TickerMode(
+            enabled: renderActive,
+            child: child!,
+          ),
+          child: ColoredBox(
+            color: Theme.of(context).scaffoldBackgroundColor,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                MediaQuery(data: paddedMq, child: content),
+                const Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  height: WindowsTitleBar.kBarHeight,
+                  child: WindowsTitleBar(),
+                ),
+              ],
+            ),
           ),
         );
       },
