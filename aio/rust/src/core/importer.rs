@@ -1,7 +1,8 @@
 use crate::api::models::{DropImportSummary, DropInspectResult, DropPreviewItem};
+use crate::core::comic_pack::{prepare_imported_comic_archive, PreparedComicArchive};
 use crate::core::util::{
-    is_audio_ext, is_comic_archive_ext, is_hidden_or_junk, is_image_ext, is_inside_root,
-    is_novel_ext,
+    is_audio_ext, is_hidden_or_junk, is_image_ext, is_importable_comic_archive_ext,
+    is_inside_root, is_novel_ext,
 };
 use anyhow::{anyhow, Result};
 use std::fs;
@@ -38,7 +39,7 @@ fn classify_file(path: &Path) -> Option<MediaCategory> {
         Some(MediaCategory::Music)
     } else if is_novel_ext(path).is_some() {
         Some(MediaCategory::Novel)
-    } else if is_comic_archive_ext(path) {
+    } else if is_importable_comic_archive_ext(path) {
         Some(MediaCategory::Comic)
     } else {
         None
@@ -83,7 +84,7 @@ fn classify_folder_as_unit(dir: &Path) -> Option<MediaCategory> {
             music += 1;
         } else if is_novel_ext(p).is_some() {
             novel += 1;
-        } else if is_comic_archive_ext(p) {
+        } else if is_importable_comic_archive_ext(p) {
             comic_arc += 1;
         } else if is_image_ext(p) {
             images += 1;
@@ -324,11 +325,48 @@ pub fn import_dropped(
 
         let target_base = root.join(cat.subdir_name());
         fs::create_dir_all(&target_base)?;
-        let dest = unique_dest_path(&target_base, &item.display_name);
 
         let ok = if item.is_dir {
+            let dest = unique_dest_path(&target_base, &item.display_name);
             transfer_dir(src, &dest, move_files).is_ok()
+        } else if cat == MediaCategory::Comic && is_importable_comic_archive_ext(src) {
+            match prepare_imported_comic_archive(src) {
+                Ok(PreparedComicArchive::DirectSingleCbz) => {
+                    let dest = unique_dest_path(&target_base, &item.display_name);
+                    let res = transfer_file(src, &dest, move_files);
+                    if res.is_ok() {
+                        transfer_sidecars(src, &dest, cat, move_files);
+                    }
+                    res.is_ok()
+                }
+                Ok(PreparedComicArchive::RepackedSingleCbz {
+                    cbz_path,
+                    suggested_filename,
+                    _guard,
+                }) => {
+                    let dest = unique_dest_path(&target_base, &suggested_filename);
+                    let res = transfer_file(&cbz_path, &dest, false);
+                    if res.is_ok() && move_files {
+                        let _ = fs::remove_file(src);
+                    }
+                    res.is_ok()
+                }
+                Ok(PreparedComicArchive::PreparedSeriesDir {
+                    series_dir,
+                    series_name,
+                    _guard,
+                }) => {
+                    let dest = unique_dest_path(&target_base, &series_name);
+                    let res = transfer_dir(&series_dir, &dest, false);
+                    if res.is_ok() && move_files {
+                        let _ = fs::remove_file(src);
+                    }
+                    res.is_ok()
+                }
+                Err(_) => false,
+            }
         } else {
+            let dest = unique_dest_path(&target_base, &item.display_name);
             let res = transfer_file(src, &dest, move_files);
             if res.is_ok() {
                 transfer_sidecars(src, &dest, cat, move_files);

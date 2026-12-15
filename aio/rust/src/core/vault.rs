@@ -1,9 +1,10 @@
 use crate::api::models::{
     ComicSeries, ComicVolume, DropImportSummary, LibraryScanResult, MusicTrack, NovelItem,
 };
+use crate::core::comic_pack::{prepare_imported_comic_archive, PreparedComicArchive};
 use crate::core::util::{
-    atomic_write_bytes, detect_image_format, is_audio_ext, is_comic_archive_ext,
-    is_hidden_or_junk, is_image_ext, is_novel_ext, natural_cmp, now_ms,
+    atomic_write_bytes, detect_image_format, is_audio_ext, is_hidden_or_junk, is_image_ext,
+    is_importable_comic_archive_ext, is_novel_ext, natural_cmp, now_ms,
 };
 use crate::core::{comic, music, novel};
 use anyhow::{anyhow, Result};
@@ -1731,17 +1732,45 @@ pub fn import_paths_to_vault(paths: &[String], move_files: bool) -> Result<DropI
                 } else {
                     skipped += 1;
                 }
-            } else if is_comic_archive_ext(p) {
-                let parent = p.parent().unwrap_or(p);
-                let scanned = comic::scan_single_cbz_for_vault(parent, p);
-                if let Ok(series) = scanned {
-                    if import_comic_series_into_vault(&sess, &series, &mut idx).is_ok() {
-                        imported_comics += 1;
-                        if move_files {
-                            to_remove_if_move.push(p.to_path_buf());
+            } else if is_importable_comic_archive_ext(p) {
+                let imported_ok = match prepare_imported_comic_archive(p) {
+                    Ok(PreparedComicArchive::DirectSingleCbz) => {
+                        let parent = p.parent().unwrap_or(p);
+                        comic::scan_single_cbz_for_vault(parent, p)
+                            .and_then(|series| import_comic_series_into_vault(&sess, &series, &mut idx))
+                            .is_ok()
+                    }
+                    Ok(PreparedComicArchive::RepackedSingleCbz {
+                        cbz_path,
+                        _guard,
+                        ..
+                    }) => {
+                        let parent = cbz_path.parent().unwrap_or(&cbz_path);
+                        comic::scan_single_cbz_for_vault(parent, &cbz_path)
+                            .and_then(|series| import_comic_series_into_vault(&sess, &series, &mut idx))
+                            .is_ok()
+                    }
+                    Ok(PreparedComicArchive::PreparedSeriesDir {
+                        series_dir,
+                        _guard,
+                        ..
+                    }) => {
+                        let parent = series_dir.parent().unwrap_or(&series_dir);
+                        let list = comic::scan_single_dir_for_vault(parent, &series_dir);
+                        let mut any = false;
+                        for s in &list {
+                            if import_comic_series_into_vault(&sess, s, &mut idx).is_ok() {
+                                any = true;
+                            }
                         }
-                    } else {
-                        skipped += 1;
+                        any
+                    }
+                    Err(_) => false,
+                };
+                if imported_ok {
+                    imported_comics += 1;
+                    if move_files {
+                        to_remove_if_move.push(p.to_path_buf());
                     }
                 } else {
                     skipped += 1;
@@ -2995,12 +3024,17 @@ pub fn drain_sealed_inbox() -> Result<u32> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_vault_lock_for_external() -> std::sync::MutexGuard<'static, ()> {
+    tests::test_vault_guard()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     static TEST_VAULT_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
 
-    fn test_vault_guard() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn test_vault_guard() -> std::sync::MutexGuard<'static, ()> {
         TEST_VAULT_MUTEX
             .get_or_init(|| Mutex::new(()))
             .lock()

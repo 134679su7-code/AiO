@@ -1,5 +1,6 @@
 pub mod avif;
 pub mod comic;
+pub mod comic_pack;
 pub mod demo;
 pub mod importer;
 pub mod music;

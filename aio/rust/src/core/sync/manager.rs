@@ -1354,18 +1354,33 @@ pub fn emit_delete(rel_paths: Vec<String>) -> Result<u32> {
         return Ok(0);
     }
 
+    let subscribed: HashSet<&str> = session
+        .config
+        .subscribed_categories
+        .iter()
+        .map(|s| s.as_str())
+        .collect();
+
     let mut marked = 0u32;
+    let mut removed_unsubscribed = false;
     {
         let mut mf = session
             .manifest_lock
             .lock()
             .map_err(|_| anyhow!("本地清单锁异常"))?;
+        let mut unsubscribed_ids_to_drop: Vec<String> = Vec::new();
         for entry in mf.entries.values_mut() {
             let entry_rel = entry.rel_path.replace('\\', "/");
             let matches = normalized_targets.iter().any(|t| {
                 entry_rel == *t || entry_rel.starts_with(&format!("{}/", t))
             });
             if matches && !entry.deleted {
+                if !subscribed.contains(entry.category.as_str()) {
+                    // Category sync is turned OFF on this device: NEVER plant a dormant deletion tombstone
+                    // (which would otherwise wipe other devices if the user re-enables this category later!).
+                    unsubscribed_ids_to_drop.push(entry.item_id.clone());
+                    continue;
+                }
                 entry.deleted = true;
                 entry.revision += 1;
                 entry.pending_delete_push = true;
@@ -1376,7 +1391,14 @@ pub fn emit_delete(rel_paths: Vec<String>) -> Result<u32> {
                 marked += 1;
             }
         }
-        if marked > 0 {
+        for drop_id in unsubscribed_ids_to_drop {
+            mf.entries.remove(&drop_id);
+            if let Ok(mut strikes) = session.missing_strikes.lock() {
+                strikes.remove(&drop_id);
+            }
+            removed_unsubscribed = true;
+        }
+        if marked > 0 || removed_unsubscribed {
             save_local_manifest(&session.config.config_dir, &mf);
         }
     }
@@ -3471,7 +3493,12 @@ async fn perform_sync_cycle(
 
         // Fast path: remote cleared all sidecars while main file is identical -> clean local obsolete sidecars immediately
         if have_main && sidecars_need_update && meta.sidecars.is_empty() {
-            remove_obsolete_sidecars(&lib_root, &prev_sidecars, &meta.sidecars);
+            remove_obsolete_sidecars(
+                &lib_root,
+                &prev_sidecars,
+                &meta.sidecars,
+                cfg.use_local_trash,
+            );
             tombstone_mutated = true;
             if let Ok(mut mf) = session.manifest_lock.lock() {
                 if let Some(e) = mf.entries.get_mut(&item.item_id) {
@@ -3859,7 +3886,12 @@ async fn perform_sync_cycle(
             return Ok(());
         }
         if placed_on_disk {
-            remove_obsolete_sidecars(&lib_root, &prev_sidecars, &meta.sidecars);
+            remove_obsolete_sidecars(
+                &lib_root,
+                &prev_sidecars,
+                &meta.sidecars,
+                cfg.use_local_trash,
+            );
             let (sc_size, sc_mtime) = sidecars_stats(&lib_root, &meta.sidecars);
             let actual_sc_hash = if !meta.sidecars_hash.is_empty() {
                 meta.sidecars_hash.clone()
@@ -4064,10 +4096,12 @@ fn hash_sidecars_blake3(library_root: &Path, sidecars: &[String]) -> String {
 
 /// Removes obsolete sidecar files that existed in `prev_sidecars` but were removed or replaced
 /// in `next_sidecars` (e.g., `cover.jpg` replaced by `cover.avif`, or deleted `.lrc`).
+/// When `use_local_trash` is true, obsolete files are moved into `.trash/` instead of hard-deleted.
 fn remove_obsolete_sidecars(
     library_root: &Path,
     prev_sidecars: &[String],
     next_sidecars: &[String],
+    use_local_trash: bool,
 ) {
     for old_rel in prev_sidecars {
         if next_sidecars.iter().any(|n| n.eq_ignore_ascii_case(old_rel)) {
@@ -4075,7 +4109,20 @@ fn remove_obsolete_sidecars(
         }
         let p = library_root.join(old_rel);
         if p.is_file() && util::is_inside_root(library_root, &p) {
-            let _ = fs::remove_file(&p);
+            if use_local_trash {
+                let trash_dir = library_root.join(".trash");
+                let _ = fs::create_dir_all(&trash_dir);
+                let fname = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "sidecar".to_string());
+                let dest = trash_dir.join(format!("{}_{}", util::now_ms(), fname));
+                if fs::rename(&p, &dest).is_err() {
+                    let _ = fs::remove_file(&p);
+                }
+            } else {
+                let _ = fs::remove_file(&p);
+            }
         }
     }
     for new_rel in next_sidecars {
@@ -4453,6 +4500,25 @@ fn scan_and_diff_local_with_policy(
     let mut present_ids: Vec<String> = Vec::with_capacity(scanned_map.len());
     let mut dirty = false;
 
+    // 0. Prune manifest records belonging to categories currently UNSUBSCRIBED on this device!
+    //    This guarantees that deleting local files to free space while a category is disabled
+    //    NEVER plants a dormant tombstone or triggers reverse-deletions when re-enabled later.
+    let unsub_ids: Vec<String> = mf
+        .entries
+        .iter()
+        .filter(|(_, e)| !subscribed.contains(&e.category))
+        .map(|(id, _)| id.clone())
+        .collect();
+    if !unsub_ids.is_empty() {
+        for id in &unsub_ids {
+            mf.entries.remove(id);
+            if let Ok(mut strikes) = missing_strikes.lock() {
+                strikes.remove(id);
+            }
+        }
+        dirty = true;
+    }
+
     // 1. Check present items: compute BLAKE3 only when main content OR sidecars changed
     for (id, item) in &scanned_map {
         present_ids.push(id.clone());
@@ -4507,7 +4573,16 @@ fn scan_and_diff_local_with_policy(
                 .map(|e| e.sidecars != item.sidecars)
                 .unwrap_or(!item.sidecars.is_empty());
             let prev_deleted = prev_entry.map(|e| e.deleted).unwrap_or(true);
-            let sc_digest_changed = prev_sc_hash != sidecars_hash || prev_sc_list_changed;
+            // Schema-upgrade protection: backfilling `sidecars_hash` from empty on an unchanged
+            // legacy manifest entry MUST NEVER bump `revision` or claim `sidecars_holder_id`!
+            let is_legacy_sc_backfill = !prev_deleted
+                && prev_sc_hash.is_empty()
+                && !prev_sc_list_changed
+                && prev_entry
+                    .map(|e| e.sidecars_size_bytes == 0 && e.sidecars_mtime_ms == 0)
+                    .unwrap_or(false);
+            let sc_digest_changed =
+                !is_legacy_sc_backfill && (prev_sc_hash != sidecars_hash || prev_sc_list_changed);
             let next_rev = if prev_deleted || prev_hash != hash || sc_digest_changed || prev_rev == 0 {
                 prev_rev + 1
             } else {
@@ -4515,6 +4590,10 @@ fn scan_and_diff_local_with_policy(
             };
             let sidecars_holder_id = if sc_digest_changed || prev_deleted {
                 self_device_id.to_string()
+            } else if is_legacy_sc_backfill {
+                prev_entry
+                    .map(|e| e.sidecars_holder_id.clone())
+                    .unwrap_or_default()
             } else {
                 prev_entry
                     .map(|e| e.sidecars_holder_id.clone())
@@ -5536,6 +5615,153 @@ mod tests {
         assert_eq!(st3.vault_active_download_count, 0);
         assert_eq!(st3.active_download_count, 0);
         clear_completed_transfers();
+    }
+
+    #[test]
+    fn unsubscribed_category_prunes_manifest_and_resubscribe_never_emits_reverse_delete() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::CompressionMethod;
+
+        let tmp = std::env::temp_dir().join(format!("aio_unsub_guard_{}", util::now_ms()));
+        let series_dir = tmp.join("Comics").join("测试漫画");
+        let cfg_dir = tmp.join("cfg");
+        fs::create_dir_all(&series_dir).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(tmp.join(".sync-root"), "ok").unwrap();
+
+        let tiny_png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE,
+        ];
+        {
+            let f = File::create(series_dir.join("001.cbz")).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            z.start_file("001.png", stored).unwrap();
+            z.write_all(tiny_png).unwrap();
+            z.finish().unwrap();
+        }
+
+        let mf_lock = Arc::new(Mutex::new(LocalManifestFile::default()));
+        let strikes = Arc::new(Mutex::new(HashMap::new()));
+        let cfg_str = cfg_dir.to_string_lossy().to_string();
+        let all_sub: HashSet<String> = ["novel".into(), "comic".into(), "music".into()].into_iter().collect();
+        let no_comic: HashSet<String> = ["novel".into(), "music".into()].into_iter().collect();
+
+        // 1. Initially subscribed to comics -> manifest tracks 001.cbz
+        let (present1, _, _, _) = scan_and_diff_local_with_policy(
+            &tmp, &cfg_str, "phone_1", &all_sub, true, &mf_lock, &strikes, 1_000_000, 0, 0,
+        )
+        .unwrap();
+        assert_eq!(present1.len(), 1);
+        assert_eq!(mf_lock.lock().unwrap().entries.len(), 1);
+
+        // 2. User disables comic sync on phone -> manifest prunes comic entry, ZERO tombstones!
+        let (_, muts_unsub, dels_unsub, _) = scan_and_diff_local_with_policy(
+            &tmp, &cfg_str, "phone_1", &no_comic, true, &mf_lock, &strikes, 1_010_000, 0, 0,
+        )
+        .unwrap();
+        assert!(dels_unsub.is_empty());
+        assert!(!muts_unsub.iter().any(|m| m.deleted));
+        assert!(mf_lock.lock().unwrap().entries.is_empty());
+
+        // 3. User deletes comic files locally to free phone storage while comic sync is OFF
+        fs::remove_dir_all(&series_dir).unwrap();
+
+        // 4. Weeks later, user re-enables comic sync -> MUST emit ZERO deletion tombstones!
+        let (present_re, muts_re, dels_re, _) = scan_and_diff_local_with_policy(
+            &tmp, &cfg_str, "phone_1", &all_sub, true, &mf_lock, &strikes, 2_000_000, 0, 0,
+        )
+        .unwrap();
+        assert!(present_re.is_empty());
+        assert!(dels_re.is_empty());
+        assert!(!muts_re.iter().any(|m| m.deleted));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn legacy_sidecars_hash_backfill_never_bumps_revision_or_claims_holder() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::CompressionMethod;
+
+        let tmp = std::env::temp_dir().join(format!("aio_backfill_guard_{}", util::now_ms()));
+        let series_dir = tmp.join("Comics").join("蓝溪测试");
+        let cfg_dir = tmp.join("cfg");
+        fs::create_dir_all(&series_dir).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(tmp.join(".sync-root"), "ok").unwrap();
+        fs::write(
+            series_dir.join("ComicInfo.xml"),
+            "<ComicInfo><Series>蓝溪测试</Series></ComicInfo>",
+        )
+        .unwrap();
+        let cbz_path = series_dir.join("001.cbz");
+        let tiny_png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE,
+        ];
+        {
+            let f = File::create(&cbz_path).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            z.start_file("001.png", stored).unwrap();
+            z.write_all(tiny_png).unwrap();
+            z.finish().unwrap();
+        }
+        let cbz_meta = fs::metadata(&cbz_path).unwrap();
+        let rel = "Comics/蓝溪测试/001.cbz".to_string();
+        let item_id = util::make_stable_id("sync_c", &rel);
+        let main_hash = hash_file_blake3(&cbz_path).unwrap();
+
+        // Simulate legacy pre-v49 manifest entry (revision=2 from peer, empty sidecars_hash)
+        let mut mf = LocalManifestFile::default();
+        mf.entries.insert(
+            item_id.clone(),
+            LocalManifestEntry {
+                item_id: item_id.clone(),
+                category: "comic".to_string(),
+                rel_path: rel,
+                title: "蓝溪测试".to_string(),
+                content_hash: main_hash,
+                size_bytes: cbz_meta.len(),
+                modified_ms: util::modified_ms(&cbz_meta),
+                is_dir: false,
+                sidecars: vec!["Comics/蓝溪测试/ComicInfo.xml".to_string()],
+                sidecars_hash: String::new(),
+                sidecars_holder_id: String::new(),
+                sidecars_size_bytes: 0,
+                sidecars_mtime_ms: 0,
+                revision: 2,
+                deleted: false,
+                pending_delete_push: false,
+                synced_at_ms: 1000,
+            },
+        );
+        let mf_lock = Arc::new(Mutex::new(mf));
+        let strikes = Arc::new(Mutex::new(HashMap::new()));
+        let sub: HashSet<String> = ["comic".into()].into_iter().collect();
+
+        let (_, muts, _, _) = scan_and_diff_local(
+            &tmp,
+            &cfg_dir.to_string_lossy(),
+            "tablet_upgraded",
+            &sub,
+            true,
+            &mf_lock,
+            &strikes,
+        )
+        .unwrap();
+        let m = muts.iter().find(|e| e.item_id == item_id).unwrap();
+        assert!(!m.sidecars_hash.is_empty());
+        assert_eq!(m.revision, 2, "Legacy sidecar hash backfill must NEVER bump revision to 3!");
+        assert!(m.sidecars_holder_id.is_empty(), "Legacy backfill must NEVER claim sidecar authorship!");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -835,7 +835,7 @@ class _ComicTabState extends State<ComicTab> {
                   icon: Icons.auto_stories_rounded,
                   categoryLabel: '漫画',
                   subdirName: 'Comics',
-                  formatsHint: 'CBZ / ZIP / 图片文件夹',
+                  formatsHint: 'CBZ / ZIP / 7Z / 图片文件夹',
                 ),
               ),
             ],

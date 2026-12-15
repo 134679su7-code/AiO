@@ -134,6 +134,17 @@ pub fn is_comic_archive_ext(path: &Path) -> bool {
     )
 }
 
+pub fn is_7z_archive_ext(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("7z" | "cb7")
+    )
+}
+
+pub fn is_importable_comic_archive_ext(path: &Path) -> bool {
+    is_comic_archive_ext(path) || is_7z_archive_ext(path)
+}
+
 pub fn is_hidden_or_junk(name: &str) -> bool {
     name.starts_with('.') || name.starts_with("._") || name.eq_ignore_ascii_case("__MACOSX") || name.eq_ignore_ascii_case("thumbs.db")
 }

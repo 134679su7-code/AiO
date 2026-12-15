@@ -23,6 +23,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "cha
 rustls = { version = "0.23", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["util", "deflate", "ppmd"] }
 sha2 = "0.10"
 symphonia = { version = "0.5", default-features = false, features = ["flac", "mp3", "pcm", "wav", "ogg", "vorbis", "isomp4", "aac", "alac"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "fs"] }
@@ -35,6 +36,9 @@ zenpixels = { version = "0.2", default-features = false, features = ["imgref", "
 rgb = { version = "0.8", default-features = false }
 zhconv = "0.3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["util", "deflate", "ppmd", "compress"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }

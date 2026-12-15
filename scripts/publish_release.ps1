@@ -194,7 +194,7 @@ for path, name, ctype in candidates:
     try:
         r = subprocess.run(
             [
-                'curl.exe', '-fSL', '--retry', '3', '--retry-delay', '3',
+                'curl.exe', '--http1.1', '-fSL', '--connect-timeout', '20', '--speed-time', '30', '--speed-limit', '10240', '--retry', '3', '--retry-delay', '3',
                 '-X', 'POST',
                 '-H', f'Authorization: Bearer {token}',
                 '-H', 'Accept: application/vnd.github+json',
