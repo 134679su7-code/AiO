@@ -68,6 +68,7 @@ class WindowChrome {
   static bool get isImmersive => _immersive;
   static Future<void> Function()? _onTrayExit;
   static VoidCallback? _onNetworkChanged;
+  static void Function(int timestampUs)? _onFramePacerTick;
 
   static void setTrayExitHandler(Future<void> Function()? handler) {
     _onTrayExit = handler;
@@ -77,6 +78,30 @@ class WindowChrome {
   static void setNetworkChangedHandler(VoidCallback? handler) {
     _onNetworkChanged = handler;
     ensureInitialized();
+  }
+
+  static void setFramePacerTickHandler(
+    void Function(int timestampUs)? handler,
+  ) {
+    _onFramePacerTick = handler;
+    ensureInitialized();
+  }
+
+  /// Toggles Windows native DWM VBlank-locked 60 FPS frame pacer.
+  /// Returns `true` if handled natively by Windows runner, or `false` on
+  /// non-Windows / headless widget test environments.
+  static Future<bool> setFramePacerActive(bool active) async {
+    if (!Platform.isWindows) return false;
+    ensureInitialized();
+    try {
+      final ok = await _channel.invokeMethod<bool>(
+        'setFramePacerActive',
+        active,
+      );
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
   }
 
   static void ensureInitialized() {
@@ -106,6 +131,9 @@ class WindowChrome {
         isFocusedNotifier.value = call.arguments == true;
       } else if (call.method == 'windowRenderActiveChanged') {
         isRenderActiveNotifier.value = call.arguments == true;
+      } else if (call.method == 'framePacerTick') {
+        final ts = (call.arguments as num?)?.toInt() ?? 0;
+        _onFramePacerTick?.call(ts);
       }
     });
     _channel.invokeMethod<bool>('isWindowMaximized').then((v) {

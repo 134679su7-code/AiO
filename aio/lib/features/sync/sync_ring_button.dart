@@ -1,9 +1,9 @@
 import 'dart:math' as math;
 
-import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/core/theme/frame_pacer.dart';
 import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/src/rust/api/sync.dart';
@@ -44,14 +44,14 @@ class SyncRingButton extends StatefulWidget {
 }
 
 class _SyncRingButtonState extends State<SyncRingButton>
-    with TickerProviderStateMixin {
+    with SingleTickerProviderStateMixin {
   static const int _maxDeviceDots = 5;
-  static const int _minFrameUs = 15500; // VSync-aligned 60 FPS cap (zero jitter)
   static const double _flowCycleUs = 1150000.0;
 
   final ValueNotifier<double> _flowPhase = ValueNotifier<double>(0.0);
-  late final Ticker _flowTicker;
-  Duration? _lastFlowElapsed;
+  bool _tickerModeEnabled = true;
+  bool _pacerSubscribed = false;
+  int? _lastFlowUs;
   late final AnimationController _morphCtrl;
 
   double _fromUpProgress = 0;
@@ -64,7 +64,6 @@ class _SyncRingButtonState extends State<SyncRingButton>
   @override
   void initState() {
     super.initState();
-    _flowTicker = createTicker(_onFlowTick);
     _morphCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 300),
@@ -74,6 +73,16 @@ class _SyncRingButtonState extends State<SyncRingButton>
     widget.appState.addListener(_onStateChanged);
     WindowChrome.isRenderActiveNotifier.addListener(_syncAnimations);
     _syncAnimations(immediate: true);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final enabled = TickerMode.valuesOf(context).enabled;
+    if (enabled != _tickerModeEnabled) {
+      _tickerModeEnabled = enabled;
+      _syncAnimations();
+    }
   }
 
   @override
@@ -95,26 +104,33 @@ class _SyncRingButtonState extends State<SyncRingButton>
     widget.sync.removeListener(_onStateChanged);
     widget.appState.removeListener(_onStateChanged);
     WindowChrome.isRenderActiveNotifier.removeListener(_syncAnimations);
-    _flowTicker.dispose();
+    _setPacerSubscribed(false);
     _flowPhase.dispose();
     _morphCtrl.dispose();
     super.dispose();
   }
 
-  void _onFlowTick(Duration elapsed) {
-    if (!WindowChrome.isRenderActiveNotifier.value) {
-      _flowTicker.stop();
-      _lastFlowElapsed = null;
+  void _setPacerSubscribed(bool active) {
+    if (active == _pacerSubscribed) return;
+    _pacerSubscribed = active;
+    if (active) {
+      _lastFlowUs = null;
+      AioFramePacer.instance.addListener(_onFlowTick);
+    } else {
+      AioFramePacer.instance.removeListener(_onFlowTick);
+      _lastFlowUs = null;
+    }
+  }
+
+  void _onFlowTick(int timestampUs) {
+    if (!_tickerModeEnabled || !WindowChrome.isRenderActiveNotifier.value) {
+      _setPacerSubscribed(false);
       return;
     }
-    if (_lastFlowElapsed != null &&
-        (elapsed - _lastFlowElapsed!).inMicroseconds < _minFrameUs) {
-      return;
-    }
-    final dtUs = _lastFlowElapsed == null
+    final dtUs = _lastFlowUs == null
         ? 16667.0
-        : (elapsed - _lastFlowElapsed!).inMicroseconds.clamp(4000, 100000).toDouble();
-    _lastFlowElapsed = elapsed;
+        : (timestampUs - _lastFlowUs!).clamp(4000, 100000).toDouble();
+    _lastFlowUs = timestampUs;
     _flowPhase.value = (_flowPhase.value + dtUs / _flowCycleUs) % 1.0;
   }
 
@@ -131,18 +147,17 @@ class _SyncRingButtonState extends State<SyncRingButton>
     final isDownloading = sync.isEnabled && sync.isDownloading;
     final isReconnecting =
         sync.isEnabled && !sync.isOnline && (st.running || st.phase == 'connecting');
-    final needsFlow = WindowChrome.isRenderActiveNotifier.value &&
+    final needsFlow = _tickerModeEnabled &&
+        WindowChrome.isRenderActiveNotifier.value &&
         (isUploading || isDownloading || isReconnecting);
 
     if (needsFlow) {
-      if (!_flowTicker.isActive) {
-        _lastFlowElapsed = null;
-        _flowTicker.start();
+      _setPacerSubscribed(true);
+    } else {
+      if (_pacerSubscribed) {
+        _setPacerSubscribed(false);
+        _flowPhase.value = 0.0;
       }
-    } else if (_flowTicker.isActive) {
-      _flowTicker.stop();
-      _lastFlowElapsed = null;
-      _flowPhase.value = 0.0;
     }
 
     final nextUpProg = isUploading ? sync.uploadProgress : 0.0;

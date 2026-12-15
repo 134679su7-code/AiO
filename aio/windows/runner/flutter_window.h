@@ -7,7 +7,11 @@
 #include <flutter/method_channel.h>
 #include <ole2.h>
 
+#include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
+#include <thread>
 
 #include "win32_window.h"
 
@@ -34,6 +38,11 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
+  void StartFramePacerThreadLocked();
+  void StopFramePacerThread();
+  void SetFramePacerActive(bool active);
+  void FramePacerLoop();
+
   flutter::DartProject project_;
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> drop_channel_;
@@ -50,6 +59,14 @@ class FlutterWindow : public Win32Window {
   bool key_subclass_installed_ = false;
   HANDLE net_notify_handle_ = nullptr;
   ULONGLONG last_net_notify_tick_ = 0;
+
+  std::thread pacer_thread_;
+  std::mutex pacer_mutex_;
+  std::condition_variable pacer_cv_;
+  bool pacer_active_ = false;
+  bool pacer_stop_ = false;
+  std::atomic<bool> pacer_tick_pending_{false};
+  std::atomic<int64_t> pacer_tick_us_{0};
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

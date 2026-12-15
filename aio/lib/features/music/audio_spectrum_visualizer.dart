@@ -1,8 +1,8 @@
 import 'dart:math' as math;
 
-import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'package:aio/core/theme/frame_pacer.dart';
 import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/src/rust/api/models.dart';
@@ -10,15 +10,15 @@ import 'package:aio/src/rust/api/models.dart';
 /// Audio-reactive dynamic bar spectrum visualizer driven by real FFT envelopes
 /// precomputed in Rust (`AudioSpectrumData`, 24 log-spaced bands @ 50ms/frame).
 ///
-/// Performance-engineered for smooth 60/120/240Hz rendering with minimal GPU load:
-/// - Driven by a VSync-synchronized [Ticker] (zero Windows timer-quantization judder)
-///   with an integer-cadence 60 FPS gate (15.5ms threshold -> exact every 4th VSync on
-///   240Hz, every 2nd on 120Hz, every VSync on 60Hz) for rock-solid, silky frame pacing.
+/// Performance-engineered for silky 60 FPS across 60/120/240Hz multi-monitor setups:
+/// - Driven by unified [AioFramePacer] (native Windows `DwmFlush()` VBlank lock at
+///   exact 60.000 FPS with ZERO 120/240Hz empty Flutter frames & ZERO OS timer judder).
 /// - Auto-sleeps completely (0% CPU/GPU) when paused & settled, covered by another
 ///   route (`TickerMode`), or when minimized / hidden to tray.
-/// - Precomputes bar colors & edge attenuation once per layout and paints solid
-///   rounded bars with ZERO per-bar `LinearGradient.createShader()` GPU allocations,
-///   so Skia batches all bars into a single GPU draw call.
+/// - Precomputes rainbow colors & edge attenuation once per layout and paints solid
+///   rounded bars (ZERO per-bar `LinearGradient` shader allocations) wrapped in a
+///   single tiny strip-sized vertical alpha fade (`BlendMode.dstIn`) so bar tips glow
+///   vibrantly while the base fades cleanly behind transport buttons and lyrics.
 class AudioSpectrumVisualizer extends StatefulWidget {
   final MusicController music;
   final Color barColor;
@@ -34,14 +34,14 @@ class AudioSpectrumVisualizer extends StatefulWidget {
   const AudioSpectrumVisualizer({
     super.key,
     required this.music,
-    this.barColor = const Color(0xFF4F8DFF),
-    this.rainbow = false,
+    this.barColor = const Color(0xFF0A84FF),
+    this.rainbow = true,
     this.height = 68,
-    this.barPitch = 7.5,
-    this.barFillRatio = 0.56,
-    this.maxOpacity = 0.34,
-    this.minBarHeight = 2.5,
-    this.horizontalPadding = 12,
+    this.barPitch = 8.5,
+    this.barFillRatio = 0.60,
+    this.maxOpacity = 0.80,
+    this.minBarHeight = 3.0,
+    this.horizontalPadding = 0.0,
     this.isDark = true,
   });
 
@@ -121,19 +121,27 @@ class AudioSpectrumVisualizer extends StatefulWidget {
       _AudioSpectrumVisualizerState();
 }
 
-class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer>
-    with SingleTickerProviderStateMixin {
-  // 15.5ms VSync gate locks cleanly to exact 60 FPS on 60/120/240Hz monitors with zero phase jitter
-  static const int _minFrameUs = 15500;
+class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer> {
+  static const _verticalFadeGradient = LinearGradient(
+    begin: Alignment.topCenter,
+    end: Alignment.bottomCenter,
+    colors: [
+      Color(0xFFFFFFFF), // 100% vibrant glowing tip
+      Color(0xDCFFFFFF), // 86% upper body
+      Color(0x6BFFFFFF), // 42% gentle fade at base so transport buttons stay crisp
+    ],
+    stops: [0.0, 0.42, 1.0],
+  );
 
-  late final Ticker _ticker;
-  Duration? _lastPaintElapsed;
+  bool _tickerModeEnabled = true;
+  bool _pacerSubscribed = false;
+  int? _lastTickUs;
 
   final ValueNotifier<int> _paintTick = ValueNotifier<int>(0);
   List<double> _levels = List<double>.filled(48, 0.0);
   double _fallbackPhase = 0.0;
 
-  // Cached per-bar palette & edge factors so paint() allocates zero HSL/Gradient objects
+  // Cached per-bar palette & edge factors so paint() allocates ZERO HSL/Gradient objects
   List<Color> _cachedColors = const [];
   List<double> _cachedEdges = const [];
   int _paletteCount = -1;
@@ -144,37 +152,46 @@ class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer>
   @override
   void initState() {
     super.initState();
-    _ticker = createTicker(_onTick);
-    widget.music.isPlayingNotifier.addListener(_syncTickerState);
-    widget.music.spectrumRevision.addListener(_syncTickerState);
-    WindowChrome.isRenderActiveNotifier.addListener(_syncTickerState);
-    _syncTickerState();
+    widget.music.isPlayingNotifier.addListener(_syncPacerState);
+    widget.music.spectrumRevision.addListener(_syncPacerState);
+    WindowChrome.isRenderActiveNotifier.addListener(_syncPacerState);
+    _syncPacerState();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final enabled = TickerMode.valuesOf(context).enabled;
+    if (enabled != _tickerModeEnabled) {
+      _tickerModeEnabled = enabled;
+      _syncPacerState();
+    }
   }
 
   @override
   void didUpdateWidget(covariant AudioSpectrumVisualizer oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.music != widget.music) {
-      oldWidget.music.isPlayingNotifier.removeListener(_syncTickerState);
-      oldWidget.music.spectrumRevision.removeListener(_syncTickerState);
-      widget.music.isPlayingNotifier.addListener(_syncTickerState);
-      widget.music.spectrumRevision.addListener(_syncTickerState);
+      oldWidget.music.isPlayingNotifier.removeListener(_syncPacerState);
+      oldWidget.music.spectrumRevision.removeListener(_syncPacerState);
+      widget.music.isPlayingNotifier.addListener(_syncPacerState);
+      widget.music.spectrumRevision.addListener(_syncPacerState);
     }
-    _syncTickerState();
+    _syncPacerState();
   }
 
   @override
   void dispose() {
-    widget.music.isPlayingNotifier.removeListener(_syncTickerState);
-    widget.music.spectrumRevision.removeListener(_syncTickerState);
-    WindowChrome.isRenderActiveNotifier.removeListener(_syncTickerState);
-    _ticker.dispose();
+    widget.music.isPlayingNotifier.removeListener(_syncPacerState);
+    widget.music.spectrumRevision.removeListener(_syncPacerState);
+    WindowChrome.isRenderActiveNotifier.removeListener(_syncPacerState);
+    _setPacerSubscribed(false);
     _paintTick.dispose();
     super.dispose();
   }
 
   void _resizeLevelsIfNeeded(int desiredCount) {
-    final targetCount = desiredCount.clamp(24, 96);
+    final targetCount = desiredCount.clamp(24, 160);
     if (_levels.length == targetCount) return;
     final next = List<double>.filled(targetCount, 0.0);
     final oldLen = _levels.length;
@@ -210,16 +227,16 @@ class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer>
 
       if (widget.rainbow) {
         final hue = (pos * 315.0) % 360.0;
-        final c = HSLColor.fromAHSL(
+        final base = HSLColor.fromAHSL(
           1.0,
           hue,
           widget.isDark ? 0.88 : 0.82,
-          widget.isDark ? 0.62 : 0.47,
+          widget.isDark ? 0.60 : 0.47,
         ).toColor();
-        colors[i] = widget.isDark ? Color.lerp(c, Colors.white, 0.14)! : c;
+        colors[i] = widget.isDark ? Color.lerp(base, Colors.white, 0.22)! : base;
       } else {
         colors[i] = widget.isDark
-            ? Color.lerp(widget.barColor, Colors.white, 0.14)!
+            ? Color.lerp(widget.barColor, Colors.white, 0.22)!
             : widget.barColor;
       }
     }
@@ -234,34 +251,35 @@ class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer>
     return false;
   }
 
-  void _syncTickerState() {
-    final shouldRun = WindowChrome.isRenderActiveNotifier.value &&
-        (widget.music.isPlaying || _hasResidualEnergy);
-    if (shouldRun && !_ticker.isActive) {
-      _lastPaintElapsed = null;
-      _ticker.start();
-    } else if (!shouldRun && _ticker.isActive) {
-      _ticker.stop();
-      _lastPaintElapsed = null;
+  void _setPacerSubscribed(bool active) {
+    if (active == _pacerSubscribed) return;
+    _pacerSubscribed = active;
+    if (active) {
+      _lastTickUs = null;
+      AioFramePacer.instance.addListener(_onPacerTick);
+    } else {
+      AioFramePacer.instance.removeListener(_onPacerTick);
+      _lastTickUs = null;
     }
   }
 
-  void _onTick(Duration elapsed) {
-    if (!WindowChrome.isRenderActiveNotifier.value) {
-      _ticker.stop();
-      _lastPaintElapsed = null;
+  void _syncPacerState() {
+    final shouldRun = _tickerModeEnabled &&
+        WindowChrome.isRenderActiveNotifier.value &&
+        (widget.music.isPlaying || _hasResidualEnergy);
+    _setPacerSubscribed(shouldRun);
+  }
+
+  void _onPacerTick(int timestampUs) {
+    if (!_tickerModeEnabled || !WindowChrome.isRenderActiveNotifier.value) {
+      _setPacerSubscribed(false);
       return;
     }
-    if (_lastPaintElapsed != null) {
-      final deltaUs = (elapsed - _lastPaintElapsed!).inMicroseconds;
-      if (deltaUs < _minFrameUs) return;
-    }
 
-    final dtSec = _lastPaintElapsed == null
+    final dtSec = _lastTickUs == null
         ? (1.0 / 60.0)
-        : ((elapsed - _lastPaintElapsed!).inMicroseconds / 1e6)
-            .clamp(0.004, 0.05);
-    _lastPaintElapsed = elapsed;
+        : ((timestampUs - _lastTickUs!) / 1e6).clamp(0.004, 0.05);
+    _lastTickUs = timestampUs;
 
     final playing = widget.music.isPlaying;
     final spec = widget.music.spectrum;
@@ -307,10 +325,9 @@ class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer>
 
     _paintTick.value = _paintTick.value + 1;
 
-    // Auto-sleep Ticker once smoothly settled to zero on pause (0% idle CPU/GPU)
+    // Auto-sleep once smoothly settled to zero on pause (0% idle CPU/GPU)
     if (!playing && maxLevel <= 0.004) {
-      _ticker.stop();
-      _lastPaintElapsed = null;
+      _setPacerSubscribed(false);
     }
   }
 
@@ -329,22 +346,27 @@ class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer>
                     ? constraints.maxWidth
                     : 480.0;
                 final desiredBars =
-                    (availW / widget.barPitch).round().clamp(24, 96);
+                    (availW / widget.barPitch).round().clamp(24, 160);
                 _resizeLevelsIfNeeded(desiredBars);
                 _ensurePaletteCached(_levels.length);
 
-                return CustomPaint(
-                  painter: _SpectrumBarsPainter(
-                    levels: _levels,
-                    colors: _cachedColors,
-                    edgeFactors: _cachedEdges,
-                    barFillRatio: widget.barFillRatio,
-                    maxOpacity: widget.maxOpacity,
-                    minBarHeight: widget.minBarHeight,
-                    repaint: _paintTick,
+                return ShaderMask(
+                  shaderCallback: (rect) =>
+                      _verticalFadeGradient.createShader(rect),
+                  blendMode: BlendMode.dstIn,
+                  child: CustomPaint(
+                    painter: _SpectrumBarsPainter(
+                      levels: _levels,
+                      colors: _cachedColors,
+                      edgeFactors: _cachedEdges,
+                      barFillRatio: widget.barFillRatio,
+                      maxOpacity: widget.maxOpacity,
+                      minBarHeight: widget.minBarHeight,
+                      repaint: _paintTick,
+                    ),
+                    isComplex: false,
+                    willChange: true,
                   ),
-                  isComplex: false,
-                  willChange: true,
                 );
               },
             ),
@@ -400,7 +422,7 @@ class _SpectrumBarsPainter extends CustomPainter {
       final top = size.height - barH;
       final rect = Rect.fromLTWH(left, top, barW, barH);
 
-      final alpha = (maxOpacity * (0.56 + 0.44 * level) * edgeFactors[i])
+      final alpha = (maxOpacity * (0.64 + 0.36 * level) * edgeFactors[i])
           .clamp(0.0, 1.0);
       paint.color = colors[i].withValues(alpha: alpha);
 

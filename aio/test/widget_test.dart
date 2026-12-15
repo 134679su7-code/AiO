@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
+import 'package:aio/core/theme/frame_pacer.dart';
 import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/stable_safe_area.dart';
@@ -1631,5 +1632,58 @@ void main() {
     expect(highlightedCount(), 0);
 
     WindowChrome.isFocusedNotifier.value = true;
+  });
+
+  testWidgets('AioFramePacer ref-counts listeners, supports self-removal, and pauses when render-inactive',
+      (tester) async {
+    AioFramePacer.instance.resetForTest();
+    WindowChrome.isRenderActiveNotifier.value = true;
+
+    final ticksA = <int>[];
+    final ticksB = <int>[];
+    late final AioFrameTickCallback cbA;
+    cbA = (ts) {
+      ticksA.add(ts);
+      // Verify re-entrant self-removal during tick dispatch never throws
+      if (ticksA.length == 2) {
+        AioFramePacer.instance.removeListener(cbA);
+      }
+    };
+    void cbB(int ts) => ticksB.add(ts);
+
+    expect(AioFramePacer.instance.listenerCountForTest, 0);
+    AioFramePacer.instance.addListener(cbA);
+    AioFramePacer.instance.addListener(cbB);
+    expect(AioFramePacer.instance.listenerCountForTest, 2);
+
+    // Flush async fallback check cleanly
+    await tester.pump();
+
+    AioFramePacer.instance.dispatchTickForTest(16667);
+    expect(ticksA, [16667]);
+    expect(ticksB, [16667]);
+
+    AioFramePacer.instance.dispatchTickForTest(33334);
+    expect(ticksA, [16667, 33334]);
+    expect(ticksB, [16667, 33334]);
+    expect(AioFramePacer.instance.listenerCountForTest, 1);
+
+    // Pausing window render (minimized / hidden in tray) must suppress all ticks
+    WindowChrome.isRenderActiveNotifier.value = false;
+    AioFramePacer.instance.dispatchTickForTest(50001);
+    expect(ticksB, [16667, 33334]);
+    expect(AioFramePacer.instance.isFallbackTickerActiveForTest, false);
+
+    // Resuming restores ticking cleanly
+    WindowChrome.isRenderActiveNotifier.value = true;
+    await tester.pump();
+    AioFramePacer.instance.dispatchTickForTest(66668);
+    expect(ticksB, [16667, 33334, 66668]);
+
+    AioFramePacer.instance.removeListener(cbB);
+    expect(AioFramePacer.instance.listenerCountForTest, 0);
+    expect(AioFramePacer.instance.isFallbackTickerActiveForTest, false);
+
+    AioFramePacer.instance.resetForTest();
   });
 }

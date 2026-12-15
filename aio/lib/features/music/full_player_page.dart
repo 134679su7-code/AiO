@@ -1,13 +1,13 @@
 import 'dart:io';
 import 'dart:math' as math;
-import 'dart:ui' show lerpDouble;
+import 'dart:ui' show LineMetrics, lerpDouble;
 
-import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
+import 'package:aio/core/theme/frame_pacer.dart';
 import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/async_cover.dart';
@@ -56,8 +56,6 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
   // Cover ambient tint
   String? _ambientCoverKey;
   Color? _ambientSeedColor;
-  Color _activeFadeTopColor = const Color(0xFF0F1013);
-  Color _activeFadeBottomColor = const Color(0xFF0F1013);
 
   @override
   void initState() {
@@ -1103,106 +1101,74 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
                 return false;
               },
               child: RepaintBoundary(
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    ScrollConfiguration(
-                      behavior: ScrollConfiguration.of(context).copyWith(
-                        scrollbars: false,
-                      ),
-                      child: SingleChildScrollView(
-                        key: _lyricViewportKey,
-                        controller: _lyricScroll,
-                        physics: const BouncingScrollPhysics(
-                          parent: AlwaysScrollableScrollPhysics(),
-                        ),
-                        padding:
-                            EdgeInsets.symmetric(vertical: padY, horizontal: 16),
-                        child: Column(
-                          crossAxisAlignment: alignLeft
-                              ? CrossAxisAlignment.start
-                              : CrossAxisAlignment.stretch,
-                          children: [
-                            for (var i = 0; i < lines.length; i++)
-                              Builder(
-                                builder: (_) {
-                                  final startMs = lines[i].timeMs.toInt();
-                                  final nextStartMs = (i + 1 < lines.length)
-                                      ? lines[i + 1].timeMs.toInt()
-                                      : widget.music.duration.inMilliseconds;
-                                  final lineDurMs = (nextStartMs > startMs
-                                          ? nextStartMs - startMs
-                                          : 4500)
-                                      .clamp(650, 12000);
-                                  return _LyricLineBlock(
-                                    key: _lineKeys[i],
-                                    line: lines[i],
-                                    music: widget.music,
-                                    startMs: startMs,
-                                    durationMs: lineDurMs,
-                                    isActive: i == active,
-                                    alignLeft: alignLeft,
-                                    onTap: () {
-                                      _pauseAutoScrollUntil = null;
-                                      widget.music.seek(
-                                        Duration(milliseconds: startMs),
-                                      );
-                                      WidgetsBinding.instance
-                                          .addPostFrameCallback((_) {
-                                        if (mounted) {
-                                          _scrollToActiveLine(jump: false);
-                                        }
-                                      });
-                                    },
-                                  );
-                                },
-                              ),
-                          ],
-                        ),
-                      ),
+                child: ShaderMask(
+                  shaderCallback: (rect) => const LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      Colors.transparent,
+                      Colors.black,
+                      Colors.black,
+                      Colors.transparent,
+                    ],
+                    stops: [0.0, 0.12, 0.88, 1.0],
+                  ).createShader(rect),
+                  blendMode: BlendMode.dstIn,
+                  child: ScrollConfiguration(
+                    behavior: ScrollConfiguration.of(context).copyWith(
+                      scrollbars: false,
                     ),
-                    // Zero-saveLayer top/bottom fade masks (eliminates heavy ShaderMask dstIn offscreen blit)
-                    Positioned(
-                      top: 0,
-                      left: 0,
-                      right: 0,
-                      height: 44,
-                      child: IgnorePointer(
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            gradient: LinearGradient(
-                              begin: Alignment.topCenter,
-                              end: Alignment.bottomCenter,
-                              colors: [
-                                _activeFadeTopColor,
-                                _activeFadeTopColor.withValues(alpha: 0.0),
-                              ],
+                    child: SingleChildScrollView(
+                      key: _lyricViewportKey,
+                      controller: _lyricScroll,
+                      physics: const BouncingScrollPhysics(
+                        parent: AlwaysScrollableScrollPhysics(),
+                      ),
+                      padding:
+                          EdgeInsets.symmetric(vertical: padY, horizontal: 16),
+                      child: Column(
+                        crossAxisAlignment: alignLeft
+                            ? CrossAxisAlignment.start
+                            : CrossAxisAlignment.stretch,
+                        children: [
+                          for (var i = 0; i < lines.length; i++)
+                            Builder(
+                              builder: (_) {
+                                final startMs = lines[i].timeMs.toInt();
+                                final nextStartMs = (i + 1 < lines.length)
+                                    ? lines[i + 1].timeMs.toInt()
+                                    : widget.music.duration.inMilliseconds;
+                                final lineDurMs = (nextStartMs > startMs
+                                        ? nextStartMs - startMs
+                                        : 4500)
+                                    .clamp(650, 12000);
+                                return _LyricLineBlock(
+                                  key: _lineKeys[i],
+                                  line: lines[i],
+                                  music: widget.music,
+                                  startMs: startMs,
+                                  durationMs: lineDurMs,
+                                  isActive: i == active,
+                                  alignLeft: alignLeft,
+                                  onTap: () {
+                                    _pauseAutoScrollUntil = null;
+                                    widget.music.seek(
+                                      Duration(milliseconds: startMs),
+                                    );
+                                    WidgetsBinding.instance
+                                        .addPostFrameCallback((_) {
+                                      if (mounted) {
+                                        _scrollToActiveLine(jump: false);
+                                      }
+                                    });
+                                  },
+                                );
+                              },
                             ),
-                          ),
-                        ),
+                        ],
                       ),
                     ),
-                    Positioned(
-                      bottom: 0,
-                      left: 0,
-                      right: 0,
-                      height: 44,
-                      child: IgnorePointer(
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            gradient: LinearGradient(
-                              begin: Alignment.bottomCenter,
-                              end: Alignment.topCenter,
-                              colors: [
-                                _activeFadeBottomColor,
-                                _activeFadeBottomColor.withValues(alpha: 0.0),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
               ),
             );
@@ -1450,8 +1416,6 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
           baseSurface: theme.scaffoldBackgroundColor,
           brightness: theme.brightness,
         );
-        _activeFadeTopColor = bgColors.first;
-        _activeFadeBottomColor = bgColors.last;
 
         final isDark = theme.brightness == Brightness.dark;
         final spectrumEnabled = widget.appState.global.musicSpectrumEnabled;
@@ -1644,20 +1608,27 @@ class _LyricLineBlock extends StatefulWidget {
   State<_LyricLineBlock> createState() => _LyricLineBlockState();
 }
 
-class _LyricLineBlockState extends State<_LyricLineBlock>
-    with SingleTickerProviderStateMixin {
-  static const int _minFrameUs = 15500; // VSync-aligned 60 FPS cap (zero jitter)
-
-  Ticker? _ticker;
-  Duration? _lastPaintElapsed;
+class _LyricLineBlockState extends State<_LyricLineBlock> {
   final ValueNotifier<double> _progress = ValueNotifier<double>(0.0);
+  bool _tickerModeEnabled = true;
+  bool _pacerSubscribed = false;
   bool _listening = false;
 
   @override
   void initState() {
     super.initState();
-    WindowChrome.isRenderActiveNotifier.addListener(_syncTicker);
+    WindowChrome.isRenderActiveNotifier.addListener(_syncPacer);
     _syncActiveState();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final enabled = TickerMode.valuesOf(context).enabled;
+    if (enabled != _tickerModeEnabled) {
+      _tickerModeEnabled = enabled;
+      _syncPacer();
+    }
   }
 
   @override
@@ -1676,9 +1647,9 @@ class _LyricLineBlockState extends State<_LyricLineBlock>
 
   @override
   void dispose() {
-    WindowChrome.isRenderActiveNotifier.removeListener(_syncTicker);
+    WindowChrome.isRenderActiveNotifier.removeListener(_syncPacer);
     _detachListeners(widget.music);
-    _ticker?.dispose();
+    _setPacerSubscribed(false);
     _progress.dispose();
     super.dispose();
   }
@@ -1709,14 +1680,13 @@ class _LyricLineBlockState extends State<_LyricLineBlock>
   void _onMusicEvent() {
     if (!widget.isActive) return;
     _progress.value = _computeProgress();
-    _syncTicker();
+    _syncPacer();
   }
 
   void _syncActiveState() {
     if (!widget.isActive) {
       _detachListeners(widget.music);
-      _ticker?.stop();
-      _lastPaintElapsed = null;
+      _setPacerSubscribed(false);
       if (_progress.value != 0.0) {
         _progress.value = 0.0;
       }
@@ -1724,46 +1694,42 @@ class _LyricLineBlockState extends State<_LyricLineBlock>
     }
     _attachListeners();
     _progress.value = _computeProgress();
-    _syncTicker();
+    _syncPacer();
   }
 
-  void _syncTicker() {
-    final shouldRun = WindowChrome.isRenderActiveNotifier.value &&
+  void _setPacerSubscribed(bool active) {
+    if (active == _pacerSubscribed) return;
+    _pacerSubscribed = active;
+    if (active) {
+      AioFramePacer.instance.addListener(_onPacerTick);
+    } else {
+      AioFramePacer.instance.removeListener(_onPacerTick);
+    }
+  }
+
+  void _syncPacer() {
+    final shouldRun = _tickerModeEnabled &&
+        WindowChrome.isRenderActiveNotifier.value &&
         widget.isActive &&
         widget.music.isPlaying &&
         _progress.value < 0.999;
-    if (shouldRun) {
-      _ticker ??= createTicker(_onTick);
-      if (!_ticker!.isActive) {
-        _lastPaintElapsed = null;
-        _ticker!.start();
-      }
-    } else {
-      _ticker?.stop();
-      _lastPaintElapsed = null;
-    }
+    _setPacerSubscribed(shouldRun);
   }
 
-  void _onTick(Duration elapsed) {
-    if (!widget.isActive ||
+  void _onPacerTick(int _) {
+    if (!_tickerModeEnabled ||
+        !widget.isActive ||
         !widget.music.isPlaying ||
         !WindowChrome.isRenderActiveNotifier.value) {
-      _ticker?.stop();
-      _lastPaintElapsed = null;
+      _setPacerSubscribed(false);
       return;
     }
-    if (_lastPaintElapsed != null &&
-        (elapsed - _lastPaintElapsed!).inMicroseconds < _minFrameUs) {
-      return;
-    }
-    _lastPaintElapsed = elapsed;
     final next = _computeProgress();
     if ((next - _progress.value).abs() > 0.0015 || next >= 1.0) {
       _progress.value = next;
     }
     if (next >= 0.999) {
-      _ticker?.stop();
-      _lastPaintElapsed = null;
+      _setPacerSubscribed(false);
     }
   }
 
@@ -1914,6 +1880,8 @@ class _KaraokeWrappedText extends StatefulWidget {
 class _KaraokeWrappedTextState extends State<_KaraokeWrappedText> {
   TextPainter? _basePainter;
   TextPainter? _hiPainter;
+  List<LineMetrics> _cachedMetrics = const [];
+  double _cachedTotalW = 0.0;
   String? _cacheSig;
 
   void _ensurePainters({
@@ -1950,6 +1918,13 @@ class _KaraokeWrappedTextState extends State<_KaraokeWrappedText> {
       textDirection: dir,
       textScaler: textScaler,
     )..layout(minWidth: maxW, maxWidth: maxW);
+
+    _cachedMetrics = _basePainter!.computeLineMetrics();
+    var totalW = 0.0;
+    for (final m in _cachedMetrics) {
+      totalW += m.width;
+    }
+    _cachedTotalW = totalW;
   }
 
   @override
@@ -1978,6 +1953,8 @@ class _KaraokeWrappedTextState extends State<_KaraokeWrappedText> {
             painter: _KaraokeWrappedPainter(
               basePainter: _basePainter!,
               hiPainter: _hiPainter!,
+              lineMetrics: _cachedMetrics,
+              totalWidth: _cachedTotalW,
               progress: widget.progressListenable,
             ),
             willChange: true,
@@ -1991,11 +1968,15 @@ class _KaraokeWrappedTextState extends State<_KaraokeWrappedText> {
 class _KaraokeWrappedPainter extends CustomPainter {
   final TextPainter basePainter;
   final TextPainter hiPainter;
+  final List<LineMetrics> lineMetrics;
+  final double totalWidth;
   final ValueNotifier<double> progress;
 
   _KaraokeWrappedPainter({
     required this.basePainter,
     required this.hiPainter,
+    required this.lineMetrics,
+    required this.totalWidth,
     required this.progress,
   }) : super(repaint: progress);
 
@@ -2004,19 +1985,10 @@ class _KaraokeWrappedPainter extends CustomPainter {
     basePainter.paint(canvas, Offset.zero);
 
     final p = progress.value.clamp(0.0, 1.0);
-    if (p <= 0.002) return;
+    if (p <= 0.002 || lineMetrics.isEmpty || totalWidth <= 0.5) return;
 
-    final metrics = basePainter.computeLineMetrics();
-    if (metrics.isEmpty) return;
-
-    var totalW = 0.0;
-    for (final m in metrics) {
-      totalW += m.width;
-    }
-    if (totalW <= 0.5) return;
-
-    var remainingW = totalW * p;
-    for (final m in metrics) {
+    var remainingW = totalWidth * p;
+    for (final m in lineMetrics) {
       if (remainingW <= 0.5) break;
       final clipW = remainingW.clamp(0.0, m.width);
       remainingW -= m.width;
@@ -2039,6 +2011,7 @@ class _KaraokeWrappedPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _KaraokeWrappedPainter oldDelegate) {
     return oldDelegate.basePainter != basePainter ||
-        oldDelegate.hiPainter != hiPainter;
+        oldDelegate.hiPainter != hiPainter ||
+        !identical(oldDelegate.lineMetrics, lineMetrics);
   }
 }

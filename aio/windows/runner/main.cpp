@@ -58,13 +58,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   flutter::DartProject project(L"data");
 
-  // Flutter 3.47-3.50 Windows Impeller suffers from high GPU usage on simple animations
-  // (#194723) and elevated RAM/VRAM on hybrid-GPU laptops (#191050). Use mature Skia
-  // + integrated-GPU preference to keep animations silky at 60 FPS with minimal GPU/RAM
-  // and without waking/loading ~200 MB discrete NVIDIA driver modules.
-  project.set_impeller_switch(flutter::ImpellerSwitch::Disabled);
-  project.set_gpu_preference(flutter::GpuPreference::LowPowerPreference);
-
   std::vector<std::string> command_line_arguments =
       GetCommandLineArguments();
   bool start_minimized = false;

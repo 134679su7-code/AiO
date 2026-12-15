@@ -10,6 +10,7 @@
 #include "pdf_bridge.h"
 
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <flutter/standard_method_codec.h>
 #include <shellapi.h>
 #include <windowsx.h>
@@ -114,6 +115,7 @@ namespace {
 constexpr UINT_PTR kAioKeySubclassId = 0xA105;
 constexpr UINT kWmNetworkChanged = WM_APP + 109;
 constexpr UINT kWmPdfResult = WM_APP + 110;
+constexpr UINT kWmFramePacerTick = WM_APP + 111;
 
 void WINAPI OnIpInterfaceChanged(PVOID caller_context,
                                  PMIB_IPINTERFACE_ROW row,
@@ -330,7 +332,138 @@ class AioDropTarget : public IDropTarget {
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
-FlutterWindow::~FlutterWindow() {}
+FlutterWindow::~FlutterWindow() {
+  StopFramePacerThread();
+}
+
+void FlutterWindow::StartFramePacerThreadLocked() {
+  if (pacer_thread_.joinable() || pacer_stop_) return;
+  pacer_thread_ = std::thread([this]() { FramePacerLoop(); });
+}
+
+void FlutterWindow::StopFramePacerThread() {
+  {
+    std::lock_guard<std::mutex> lock(pacer_mutex_);
+    pacer_stop_ = true;
+    pacer_active_ = false;
+  }
+  pacer_cv_.notify_all();
+  if (pacer_thread_.joinable()) {
+    pacer_thread_.join();
+  }
+  pacer_tick_pending_.store(false, std::memory_order_relaxed);
+}
+
+void FlutterWindow::SetFramePacerActive(bool active) {
+  {
+    std::lock_guard<std::mutex> lock(pacer_mutex_);
+    if (pacer_stop_) return;
+    pacer_active_ = active;
+    if (active) {
+      StartFramePacerThreadLocked();
+    }
+  }
+  pacer_cv_.notify_one();
+}
+
+void FlutterWindow::FramePacerLoop() {
+  LARGE_INTEGER freq_li{};
+  ::QueryPerformanceFrequency(&freq_li);
+  const double us_per_tick =
+      freq_li.QuadPart > 0 ? (1000000.0 / static_cast<double>(freq_li.QuadPart))
+                           : 0.0;
+
+  // 14.5ms threshold locks cleanly to exact 60.000 FPS across 60/120/240Hz displays:
+  // - 240Hz (4.17ms): skips 3 VBlanks (12.50ms), fires on #4 (16.67ms)
+  // - 120Hz (8.33ms): skips 1 VBlank  ( 8.33ms), fires on #2 (16.67ms)
+  // -  60Hz (16.67ms): fires on every VBlank (16.67ms)
+  constexpr int64_t kTargetIntervalUs = 14500;
+
+  LARGE_INTEGER last_fire{};
+  bool has_fired = false;
+  int consecutive_fast_flushes = 0;
+
+  for (;;) {
+    {
+      std::unique_lock<std::mutex> lock(pacer_mutex_);
+      pacer_cv_.wait(lock, [this]() { return pacer_stop_ || pacer_active_; });
+      if (pacer_stop_) {
+        break;
+      }
+    }
+
+    LARGE_INTEGER before_flush{};
+    ::QueryPerformanceCounter(&before_flush);
+    HRESULT hr = ::DwmFlush();
+    LARGE_INTEGER now{};
+    ::QueryPerformanceCounter(&now);
+
+    const int64_t flush_dur_us =
+        us_per_tick > 0.0
+            ? static_cast<int64_t>(
+                  static_cast<double>(now.QuadPart - before_flush.QuadPart) *
+                  us_per_tick)
+            : 16000;
+
+    if (FAILED(hr)) {
+      consecutive_fast_flushes = 0;
+      ::Sleep(16);
+      ::QueryPerformanceCounter(&now);
+    } else if (flush_dur_us < 500) {
+      // Guard against DwmFlush returning immediately when display sleeps / session locks.
+      if (++consecutive_fast_flushes >= 3) {
+        consecutive_fast_flushes = 0;
+        ::Sleep(16);
+        ::QueryPerformanceCounter(&now);
+      }
+    } else {
+      consecutive_fast_flushes = 0;
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(pacer_mutex_);
+      if (pacer_stop_) break;
+      if (!pacer_active_) {
+        has_fired = false;
+        consecutive_fast_flushes = 0;
+        continue;
+      }
+    }
+
+    if (has_fired && us_per_tick > 0.0) {
+      const int64_t elapsed_us = static_cast<int64_t>(
+          static_cast<double>(now.QuadPart - last_fire.QuadPart) * us_per_tick);
+      if (elapsed_us < kTargetIntervalUs) {
+        continue;
+      }
+    }
+
+    HWND hwnd = GetHandle();
+    if (!hwnd || !::IsWindow(hwnd) || !::IsWindowVisible(hwnd) ||
+        ::IsIconic(hwnd)) {
+      has_fired = false;
+      ::Sleep(40);
+      continue;
+    }
+
+    last_fire = now;
+    has_fired = true;
+
+    bool expected = false;
+    if (pacer_tick_pending_.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel)) {
+      const int64_t now_us =
+          us_per_tick > 0.0
+              ? static_cast<int64_t>(static_cast<double>(now.QuadPart) *
+                                     us_per_tick)
+              : static_cast<int64_t>(::GetTickCount64()) * 1000;
+      pacer_tick_us_.store(now_us, std::memory_order_release);
+      if (!::PostMessageW(hwnd, kWmFramePacerTick, 0, 0)) {
+        pacer_tick_pending_.store(false, std::memory_order_release);
+      }
+    }
+  }
+}
 
 bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
@@ -510,6 +643,13 @@ bool FlutterWindow::OnCreate() {
             }
           }
           result->Success(flutter::EncodableValue(ok));
+        } else if (call.method_name() == "setFramePacerActive") {
+          bool active = false;
+          if (const auto* b = std::get_if<bool>(call.arguments())) {
+            active = *b;
+          }
+          this->SetFramePacerActive(active);
+          result->Success(flutter::EncodableValue(true));
         } else {
           result->NotImplemented();
         }
@@ -616,6 +756,13 @@ bool FlutterWindow::OnCreate() {
                                    staggered_align, progress, duration_ms);
           }
           result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "setFramePacerActive") {
+          bool active = false;
+          if (const auto* b = std::get_if<bool>(call.arguments())) {
+            active = *b;
+          }
+          this->SetFramePacerActive(active);
+          result->Success(flutter::EncodableValue(true));
         } else {
           result->NotImplemented();
         }
@@ -680,6 +827,7 @@ void FlutterWindow::OnTrayUnlockLyrics() {
 }
 
 void FlutterWindow::OnDestroy() {
+  StopFramePacerThread();
   ::SetThreadExecutionState(ES_CONTINUOUS);
   if (net_notify_handle_) {
     ::CancelMibChangeNotify2(net_notify_handle_);
@@ -801,6 +949,23 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     case kWmPdfResult: {
       if (pdf_bridge_) {
         pdf_bridge_->DrainUiCallbacks();
+      }
+      return 0;
+    }
+    case kWmFramePacerTick: {
+      pacer_tick_pending_.store(false, std::memory_order_release);
+      if (chrome_channel_ && ::IsWindowVisible(hwnd) && !::IsIconic(hwnd)) {
+        bool active = false;
+        {
+          std::lock_guard<std::mutex> lock(pacer_mutex_);
+          active = pacer_active_;
+        }
+        if (active) {
+          const int64_t now_us = pacer_tick_us_.load(std::memory_order_acquire);
+          chrome_channel_->InvokeMethod(
+              "framePacerTick",
+              std::make_unique<flutter::EncodableValue>(now_us));
+        }
       }
       return 0;
     }
