@@ -127,4 +127,10 @@ class NovelSessionCache {
       _inFlightPrewarm.remove(token);
     }
   }
+
+  void invalidate(String absPath) {
+    final prefix = '$absPath|';
+    _entries.removeWhere((e) => e.key.startsWith(prefix));
+    _inFlightPrewarm.removeWhere((k) => k.startsWith(prefix));
+  }
 }

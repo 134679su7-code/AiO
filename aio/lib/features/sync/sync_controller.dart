@@ -829,6 +829,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       _lastLibrarySeq = next.libraryChangedSeq;
       _suppressScanTrigger = true;
       try {
+        appState.clearCoverMemoryCache();
         await appState.scanLibrary();
       } catch (_) {
       } finally {

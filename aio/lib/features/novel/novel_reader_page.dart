@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart'
+    show PointerDeviceKind, kPrimaryMouseButton, kSecondaryMouseButton;
 import 'package:flutter/rendering.dart' show RenderSliver, SelectedContent;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -11,6 +13,7 @@ import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
+import 'package:aio/core/widgets/desktop_edge_turn_arrows.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/music/reader_music_strip.dart';
 import 'package:aio/features/novel/novel_detail_page.dart';
@@ -127,10 +130,12 @@ class _NovelReaderPageState extends State<NovelReaderPage>
   double _coverAnimEndPx = 0.0;
   int _coverPendingDelta = 0; // -1 = prev, +1 = next, 0 = cancel
 
-  // SelectionArea + 9-grid tap disambiguation
+  // SelectionArea + 9-grid / desktop mouse tap disambiguation
   String _selectedText = '';
   Offset? _tapDownPos;
   DateTime? _tapDownTime;
+  PointerDeviceKind _tapDownKind = PointerDeviceKind.touch;
+  int _tapDownButtons = 0;
   bool _hadSelectionOnDown = false;
   DateTime _suppressTapUntil = DateTime.fromMillisecondsSinceEpoch(0);
 
@@ -1410,7 +1415,18 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     _turningChapter = false;
   }
 
-  /// 9-Grid 4-4-1 tap zones:
+  void _toggleHudFromDesktopClick() {
+    if (_autoReading && !_autoReadPaused) {
+      _toggleAutoReadPause();
+      return;
+    }
+    setState(() {
+      _showHud = !_showHud;
+      _panel = _FloatingPanel.main;
+    });
+  }
+
+  /// 9-Grid 4-4-1 tap zones (touch / stylus only):
   /// - Center 1 cell (row 1, col 1): Toggle floating HUD
   /// - Prev 4 cells (top 3 + middle-left): Previous page
   /// - Next 4 cells (bottom 3 + middle-right): Next page
@@ -4025,13 +4041,18 @@ class _NovelReaderPageState extends State<NovelReaderPage>
                           onPointerDown: (ev) {
                             _tapDownPos = ev.localPosition;
                             _tapDownTime = DateTime.now();
+                            _tapDownKind = ev.kind;
+                            _tapDownButtons = ev.buttons;
                             _hadSelectionOnDown = _selectedText.isNotEmpty;
                           },
                           onPointerUp: (ev) {
                             final downPos = _tapDownPos;
                             final downTime = _tapDownTime;
+                            final downKind = _tapDownKind;
+                            final downButtons = _tapDownButtons;
                             _tapDownPos = null;
                             _tapDownTime = null;
+                            _tapDownButtons = 0;
                             if (downPos == null || downTime == null) return;
                             if (DateTime.now().isBefore(_suppressTapUntil)) {
                               return;
@@ -4043,7 +4064,22 @@ class _NovelReaderPageState extends State<NovelReaderPage>
                             final elapsed =
                                 DateTime.now().difference(downTime).inMilliseconds;
                             if (moved < 10.0 && elapsed < 280) {
-                              _handleNineGridTap(ev.localPosition, box.biggest);
+                              final isDesktopPointer =
+                                  downKind == PointerDeviceKind.mouse ||
+                                      downKind == PointerDeviceKind.trackpad;
+                              if ((downButtons & kSecondaryMouseButton) != 0) {
+                                _toggleHudFromDesktopClick();
+                              } else if (isDesktopPointer) {
+                                if ((downButtons & kPrimaryMouseButton) != 0 ||
+                                    downButtons == 0) {
+                                  _toggleHudFromDesktopClick();
+                                }
+                              } else {
+                                _handleNineGridTap(
+                                  ev.localPosition,
+                                  box.biggest,
+                                );
+                              }
                             }
                           },
                           child: Column(
@@ -4104,6 +4140,18 @@ class _NovelReaderPageState extends State<NovelReaderPage>
                         );
                       },
                     ),
+                  ),
+
+                  // 2b. Desktop hover edge arrows for horizontal paged mode
+                  DesktopEdgeTurnArrows(
+                    enabled: usePaged &&
+                        !_showHud &&
+                        !_loading &&
+                        _error == null &&
+                        _chapter != null,
+                    isDark: pal.isDark,
+                    onLeftTap: _turnPageBackward,
+                    onRightTap: _turnPageForward,
                   ),
 
                   // 3. Eye-care warm filter & software dimming scrim (non-interactive)

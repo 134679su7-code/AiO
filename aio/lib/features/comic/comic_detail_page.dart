@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/async_cover.dart';
+import 'package:aio/core/widgets/media_metadata_editor.dart';
 import 'package:aio/core/widgets/stable_safe_area.dart';
 import 'package:aio/features/comic/comic_category_dialogs.dart';
 import 'package:aio/features/comic/comic_reader_page.dart';
@@ -309,6 +310,15 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                   color: scheme.onSurface,
                 ),
               ),
+              actions: [
+                IconButton(
+                  tooltip: '编辑信息与封面',
+                  icon: const Icon(Icons.edit_outlined, size: 20),
+                  onPressed: () =>
+                      MediaMetadataEditor.editComic(context, widget.appState, s),
+                ),
+                const SizedBox(width: 4),
+              ],
             ),
             body: Center(
               child: ConstrainedBox(

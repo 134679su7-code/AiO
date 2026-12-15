@@ -34,6 +34,80 @@ Future<List<LrcLine>> loadTrackLyrics({
   lrcPath: lrcPath,
 );
 
+Future<String> readTrackRawLyrics({required String absPath, String? lrcPath}) =>
+    RustLib.instance.api.crateApiMediaReadTrackRawLyrics(
+      absPath: absPath,
+      lrcPath: lrcPath,
+    );
+
+Future<bool> updateMusicMetadata({
+  required String rootPath,
+  required String absPath,
+  required String title,
+  required String artist,
+  required String album,
+  int? trackNumber,
+  Uint8List? coverBytes,
+  required bool clearCover,
+  String? lyricsText,
+}) => RustLib.instance.api.crateApiMediaUpdateMusicMetadata(
+  rootPath: rootPath,
+  absPath: absPath,
+  title: title,
+  artist: artist,
+  album: album,
+  trackNumber: trackNumber,
+  coverBytes: coverBytes,
+  clearCover: clearCover,
+  lyricsText: lyricsText,
+);
+
+Future<bool> updateEpubMetadata({
+  required String rootPath,
+  required String absPath,
+  required String title,
+  required String author,
+  required String description,
+  required List<String> tags,
+  Uint8List? coverBytes,
+  String? coverExt,
+}) => RustLib.instance.api.crateApiMediaUpdateEpubMetadata(
+  rootPath: rootPath,
+  absPath: absPath,
+  title: title,
+  author: author,
+  description: description,
+  tags: tags,
+  coverBytes: coverBytes,
+  coverExt: coverExt,
+);
+
+Future<bool> updateComicSeriesMetadata({
+  required String rootPath,
+  required String seriesRelPath,
+  required String title,
+  required String author,
+  required String summary,
+  required List<String> tags,
+  required bool mangaRtl,
+  required bool webtoon,
+  Uint8List? coverBytes,
+  String? coverExt,
+  required bool clearCover,
+}) => RustLib.instance.api.crateApiMediaUpdateComicSeriesMetadata(
+  rootPath: rootPath,
+  seriesRelPath: seriesRelPath,
+  title: title,
+  author: author,
+  summary: summary,
+  tags: tags,
+  mangaRtl: mangaRtl,
+  webtoon: webtoon,
+  coverBytes: coverBytes,
+  coverExt: coverExt,
+  clearCover: clearCover,
+);
+
 Future<AudioSpectrumData> extractTrackSpectrum({
   required String absPath,
   required PlatformInt64 modifiedMs,

@@ -94,6 +94,10 @@ struct PullRequest {
     /// Optional byte resume offset for single-file transfers (backward compatible).
     #[serde(default)]
     start_offset: u64,
+    /// When true, stream ONLY `sidecars` (e.g. updated cover.* / ComicInfo.xml / .lrc)
+    /// without retransmitting the main file or directory.
+    #[serde(default)]
+    sidecars_only: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -495,31 +499,42 @@ async fn handle_pull_stream(
     }
 
     let mut files_to_send: Vec<(PathBuf, String, u64)> = Vec::new();
-    if req.is_dir && target.is_dir() {
-        for entry in WalkDir::new(&target).into_iter().flatten() {
-            if entry.file_type().is_file() {
-                let p = entry.path().to_path_buf();
-                if let Ok(m) = std::fs::metadata(&p) {
-                    let rel = crate::core::util::normalize_rel_path(library_root, &p);
-                    files_to_send.push((p, rel, m.len()));
+    let mut seen_rels: HashSet<String> = HashSet::new();
+    if !req.sidecars_only {
+        if req.is_dir && target.is_dir() {
+            for entry in WalkDir::new(&target).into_iter().flatten() {
+                if entry.file_type().is_file() {
+                    let p = entry.path().to_path_buf();
+                    if let Ok(m) = std::fs::metadata(&p) {
+                        let rel = crate::core::util::normalize_rel_path(library_root, &p);
+                        if seen_rels.insert(rel.clone()) {
+                            files_to_send.push((p, rel, m.len()));
+                        }
+                    }
                 }
             }
+        } else if target.is_file() {
+            let m = std::fs::metadata(&target)?;
+            seen_rels.insert(req.rel_path.clone());
+            files_to_send.push((target.clone(), req.rel_path.clone(), m.len()));
         }
-    } else if target.is_file() {
-        let m = std::fs::metadata(&target)?;
-        files_to_send.push((target.clone(), req.rel_path.clone(), m.len()));
-        for sc_rel in &req.sidecars {
-            if let Ok(sc_path) = safe_join_rel(library_root, sc_rel) {
-                if sc_path.is_file() && is_inside_root(library_root, &sc_path) {
-                    if let Ok(sm) = std::fs::metadata(&sc_path) {
-                        files_to_send.push((sc_path, sc_rel.clone(), sm.len()));
-                    }
+    }
+    for sc_rel in &req.sidecars {
+        if seen_rels.contains(sc_rel) {
+            continue;
+        }
+        if let Ok(sc_path) = safe_join_rel(library_root, sc_rel) {
+            if sc_path.is_file() && is_inside_root(library_root, &sc_path) {
+                if let Ok(sm) = std::fs::metadata(&sc_path) {
+                    seen_rels.insert(sc_rel.clone());
+                    files_to_send.push((sc_path, sc_rel.clone(), sm.len()));
                 }
             }
         }
     }
 
     let resumed_offset = if !req.is_dir
+        && !req.sidecars_only
         && !files_to_send.is_empty()
         && req.start_offset > 0
         && req.start_offset < files_to_send[0].2
@@ -722,6 +737,7 @@ where
         is_dir,
         sidecars,
         start_offset: existing_part_len,
+        sidecars_only: false,
     };
 
     // Reuse pooled live P2P connection, transparently evicting half-open zombie connections on failure
@@ -954,6 +970,136 @@ where
     Ok(route_kind)
 }
 
+/// Incrementally pulls ONLY updated sidecar files (`cover.*`, `ComicInfo.xml`, `.lrc`) from a peer
+/// without retransmitting the large primary `.cbz` / `.epub` / `.flac` file, verifying the combined
+/// sidecar BLAKE3 digest before atomically placing them on disk.
+#[allow(clippy::too_many_arguments)]
+pub async fn pull_sidecars_from_peer<F>(
+    endpoint: &Endpoint,
+    conn_pool: &PeerConnPool,
+    peer_addr_json: &str,
+    fallback_relay_url: Option<&str>,
+    library_root: &Path,
+    rel_path: &str,
+    sidecars: Vec<String>,
+    expected_sidecars_hash: &str,
+    mut on_progress: F,
+) -> Result<String>
+where
+    F: FnMut(u64, u64, u64, &str),
+{
+    if sidecars.is_empty() {
+        return Ok(String::new());
+    }
+    let parsed_addr: EndpointAddr = serde_json::from_str(peer_addr_json)
+        .map_err(|e| anyhow!("解析对端 iroh 地址失败: {}", e))?;
+    let peer_addr = ensure_relay_url(parsed_addr, fallback_relay_url);
+    let peer_id = peer_addr.id;
+
+    let tmp_root = library_root.join(".aio_tmp");
+    fs::create_dir_all(&tmp_root).await?;
+    let stage_key = make_stage_key(rel_path, expected_sidecars_hash);
+
+    let pull_req = PullRequest {
+        rel_path: rel_path.to_string(),
+        is_dir: false,
+        sidecars: sidecars.clone(),
+        start_offset: 0,
+        sidecars_only: true,
+    };
+
+    let (conn, mut recv, resp) =
+        open_pull_stream_with_retry(endpoint, conn_pool, peer_addr, &pull_req).await?;
+    if !resp.ok || resp.files.is_empty() {
+        return Err(anyhow!(
+            "对端未提供附属文件: {}",
+            resp.error.unwrap_or_else(|| "空文件列表".to_string())
+        ));
+    }
+
+    let total_bytes: u64 = resp.files.iter().map(|f| f.size).sum();
+    let mut transferred_bytes: u64 = 0;
+    let started_at = Instant::now();
+    let mut route_kind = detect_route_kind(&conn);
+    on_progress(0, total_bytes, 0, &route_kind);
+
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut staged: Vec<(String, PathBuf, PathBuf)> = Vec::with_capacity(resp.files.len());
+
+    let stream_res: Result<()> = async {
+        for (idx, meta) in resp.files.iter().enumerate() {
+            let dest = safe_join_rel(library_root, &meta.rel_path)?;
+            let tmp = tmp_root.join(format!("{}_inc_sc_{}.part", stage_key, idx));
+            let mut out_file = File::create(&tmp).await?;
+            let mut remaining = meta.size;
+            while remaining > 0 {
+                let to_read = (remaining as usize).min(buf.len());
+                let read_res = tokio::time::timeout(
+                    STREAM_IDLE_TIMEOUT,
+                    recv.read(&mut buf[..to_read]),
+                )
+                .await
+                .map_err(|_| anyhow!("发送端断开或响应超时"))?;
+                let n = read_res?.ok_or_else(|| anyhow!("发送端中断连接"))?;
+                if n == 0 {
+                    return Err(anyhow!("发送端提前中断"));
+                }
+                out_file.write_all(&buf[..n]).await?;
+                remaining -= n as u64;
+                transferred_bytes += n as u64;
+            }
+            out_file.flush().await?;
+            drop(out_file);
+            staged.push((meta.rel_path.replace('\\', "/"), tmp, dest));
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(e) = stream_res {
+        for (_, tmp, _) in &staged {
+            let _ = fs::remove_file(tmp).await;
+        }
+        evict_peer_conn(conn_pool, &peer_id).await;
+        return Err(e);
+    }
+
+    // Verify combined sidecar BLAKE3 so stale peers NEVER overwrite newer local covers/metadata
+    if !expected_sidecars_hash.is_empty() {
+        let mut sorted: Vec<(String, PathBuf)> = staged
+            .iter()
+            .map(|(rel, tmp, _)| (rel.clone(), tmp.clone()))
+            .collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut hasher = blake3::Hasher::new();
+        for (rel, tmp) in &sorted {
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\0");
+            if let Ok(data) = std::fs::read(tmp) {
+                hasher.update(&data);
+            }
+            hasher.update(b"\n");
+        }
+        let actual = hasher.finalize().to_hex().to_string();
+        if actual != expected_sidecars_hash {
+            for (_, tmp, _) in &staged {
+                let _ = fs::remove_file(tmp).await;
+            }
+            return Err(anyhow!("BLAKE3 附属文件校验不匹配（对端版本较旧）"));
+        }
+    }
+
+    for (_, tmp, dest) in staged {
+        atomic_place_file(&tmp, &dest).await?;
+    }
+
+    let elapsed_ms = started_at.elapsed().as_millis().max(1) as u64;
+    let final_bps = transferred_bytes.saturating_mul(1000) / elapsed_ms;
+    route_kind = detect_route_kind(&conn);
+    on_progress(total_bytes, total_bytes, final_bps, &route_kind);
+    Ok(route_kind)
+}
+
 /// Pulls a single file (`remote_rel_path` inside peer's library root, e.g. `.aio-transfer/outbox/<id>.blob`)
 /// directly to an explicit local `final_dest` path (e.g. `Library/Inbox/<safe_name>`),
 /// reusing pooled P2P Direct / Relay QUIC connections, byte-range resume, and BLAKE3 verification.
@@ -995,6 +1141,7 @@ where
         is_dir: false,
         sidecars: Vec::new(),
         start_offset: existing_part_len,
+        sidecars_only: false,
     };
     let (conn, mut recv, resp) =
         open_pull_stream_with_retry(endpoint, conn_pool, peer_addr, &pull_req).await?;

@@ -184,3 +184,88 @@ pub fn find_sibling_cover(path: &Path) -> Option<String> {
         .find(|p| p.is_file())
         .map(|p| p.to_string_lossy().to_string())
 }
+
+/// Detects canonical `(extension, mime_type)` from raw image magic bytes, falling back
+/// to `fallback_ext` or JPEG if unrecognized.
+pub fn detect_image_format(bytes: &[u8], fallback_ext: Option<&str>) -> (&'static str, &'static str) {
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return ("jpg", "image/jpeg");
+    }
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1A\n" {
+        return ("png", "image/png");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return ("webp", "image/webp");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if brand == b"avif" || brand == b"avis" || brand == b"mif1" {
+            return ("avif", "image/avif");
+        }
+    }
+    if bytes.len() >= 4 && (&bytes[0..4] == b"GIF8") {
+        return ("gif", "image/gif");
+    }
+    if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        return ("bmp", "image/bmp");
+    }
+    match fallback_ext
+        .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => ("png", "image/png"),
+        Some("webp") => ("webp", "image/webp"),
+        Some("avif") => ("avif", "image/avif"),
+        Some("gif") => ("gif", "image/gif"),
+        Some("bmp") => ("bmp", "image/bmp"),
+        _ => ("jpg", "image/jpeg"),
+    }
+}
+
+pub fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn atomic_replace_file(tmp_src: &Path, dest: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    for attempt in 0..5 {
+        if dest.exists() {
+            let _ = std::fs::remove_file(dest);
+        }
+        if std::fs::rename(tmp_src, dest).is_ok() {
+            return Ok(());
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    std::fs::copy(tmp_src, dest)?;
+    let _ = std::fs::remove_file(tmp_src);
+    Ok(())
+}
+
+pub fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let fname = dest
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp = dest.with_file_name(format!(".{}.aio_tmp_{}", fname, now_ms()));
+    std::fs::write(&tmp, bytes)?;
+    atomic_replace_file(&tmp, dest)
+}

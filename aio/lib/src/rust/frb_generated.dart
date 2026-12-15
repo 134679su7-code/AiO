@@ -71,7 +71,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -1810090022;
+  int get rustContentHash => 2087574866;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -180,6 +180,11 @@ abstract class RustLibApi extends BaseApi {
     required int pageIndex,
   });
 
+  Future<String> crateApiMediaReadTrackRawLyrics({
+    required String absPath,
+    String? lrcPath,
+  });
+
   Future<bool> crateApiMediaRestoreTrashItem({
     required String rootPath,
     required String trashName,
@@ -268,6 +273,43 @@ abstract class RustLibApi extends BaseApi {
   bool crateApiSyncSyncTriggerNow();
 
   Future<bool> crateApiSyncSyncUpdateDeviceName({required String name});
+
+  Future<bool> crateApiMediaUpdateComicSeriesMetadata({
+    required String rootPath,
+    required String seriesRelPath,
+    required String title,
+    required String author,
+    required String summary,
+    required List<String> tags,
+    required bool mangaRtl,
+    required bool webtoon,
+    Uint8List? coverBytes,
+    String? coverExt,
+    required bool clearCover,
+  });
+
+  Future<bool> crateApiMediaUpdateEpubMetadata({
+    required String rootPath,
+    required String absPath,
+    required String title,
+    required String author,
+    required String description,
+    required List<String> tags,
+    Uint8List? coverBytes,
+    String? coverExt,
+  });
+
+  Future<bool> crateApiMediaUpdateMusicMetadata({
+    required String rootPath,
+    required String absPath,
+    required String title,
+    required String artist,
+    required String album,
+    int? trackNumber,
+    Uint8List? coverBytes,
+    required bool clearCover,
+    String? lyricsText,
+  });
 }
 
 class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
@@ -1018,6 +1060,41 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   );
 
   @override
+  Future<String> crateApiMediaReadTrackRawLyrics({
+    required String absPath,
+    String? lrcPath,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(absPath, serializer);
+          sse_encode_opt_String(lrcPath, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 23,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiMediaReadTrackRawLyricsConstMeta,
+        argValues: [absPath, lrcPath],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiMediaReadTrackRawLyricsConstMeta =>
+      const TaskConstMeta(
+        debugName: "read_track_raw_lyrics",
+        argNames: ["absPath", "lrcPath"],
+      );
+
+  @override
   Future<bool> crateApiMediaRestoreTrashItem({
     required String rootPath,
     required String trashName,
@@ -1031,7 +1108,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 23,
+            funcId: 24,
             port: port_,
           );
         },
@@ -1064,7 +1141,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 24,
+            funcId: 25,
             port: port_,
           );
         },
@@ -1102,7 +1179,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 25,
+            funcId: 26,
             port: port_,
           );
         },
@@ -1141,7 +1218,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 26,
+            funcId: 27,
             port: port_,
           );
         },
@@ -1175,7 +1252,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_String(serverUrl, serializer);
           sse_encode_String(relayUrl, serializer);
           sse_encode_String(familyKey, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 27)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 28)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_String,
@@ -1200,7 +1277,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 28)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 29)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -1223,7 +1300,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(familyKey, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 29)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 30)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_String,
@@ -1252,7 +1329,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 30,
+            funcId: 31,
             port: port_,
           );
         },
@@ -1281,7 +1358,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(configDir, serializer);
           sse_encode_opt_String(dropId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 31)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 32)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -1314,7 +1391,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 32,
+            funcId: 33,
             port: port_,
           );
         },
@@ -1349,7 +1426,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 33,
+            funcId: 34,
             port: port_,
           );
         },
@@ -1380,7 +1457,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 34,
+            funcId: 35,
             port: port_,
           );
         },
@@ -1406,7 +1483,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 35)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 36)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_String,
@@ -1428,7 +1505,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 36)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 37)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_sync_status_snapshot,
@@ -1453,7 +1530,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(configDir, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 37)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 38)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_drop_transfer_item,
@@ -1478,7 +1555,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 38)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 39)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -1501,7 +1578,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(uri, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 39)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 40)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_pairing_bundle,
@@ -1534,7 +1611,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 40,
+            funcId: 41,
             port: port_,
           );
         },
@@ -1565,7 +1642,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 41,
+            funcId: 42,
             port: port_,
           );
         },
@@ -1598,7 +1675,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 42,
+            funcId: 43,
             port: port_,
           );
         },
@@ -1625,7 +1702,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 43,
+            funcId: 44,
             port: port_,
           );
         },
@@ -1655,7 +1732,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 44,
+            funcId: 45,
             port: port_,
           );
         },
@@ -1687,7 +1764,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 45,
+            funcId: 46,
             port: port_,
           );
         },
@@ -1713,7 +1790,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 46)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 47)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -1739,7 +1816,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 47,
+            funcId: 48,
             port: port_,
           );
         },
@@ -1758,6 +1835,217 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(
         debugName: "sync_update_device_name",
         argNames: ["name"],
+      );
+
+  @override
+  Future<bool> crateApiMediaUpdateComicSeriesMetadata({
+    required String rootPath,
+    required String seriesRelPath,
+    required String title,
+    required String author,
+    required String summary,
+    required List<String> tags,
+    required bool mangaRtl,
+    required bool webtoon,
+    Uint8List? coverBytes,
+    String? coverExt,
+    required bool clearCover,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(rootPath, serializer);
+          sse_encode_String(seriesRelPath, serializer);
+          sse_encode_String(title, serializer);
+          sse_encode_String(author, serializer);
+          sse_encode_String(summary, serializer);
+          sse_encode_list_String(tags, serializer);
+          sse_encode_bool(mangaRtl, serializer);
+          sse_encode_bool(webtoon, serializer);
+          sse_encode_opt_list_prim_u_8_strict(coverBytes, serializer);
+          sse_encode_opt_String(coverExt, serializer);
+          sse_encode_bool(clearCover, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 49,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiMediaUpdateComicSeriesMetadataConstMeta,
+        argValues: [
+          rootPath,
+          seriesRelPath,
+          title,
+          author,
+          summary,
+          tags,
+          mangaRtl,
+          webtoon,
+          coverBytes,
+          coverExt,
+          clearCover,
+        ],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiMediaUpdateComicSeriesMetadataConstMeta =>
+      const TaskConstMeta(
+        debugName: "update_comic_series_metadata",
+        argNames: [
+          "rootPath",
+          "seriesRelPath",
+          "title",
+          "author",
+          "summary",
+          "tags",
+          "mangaRtl",
+          "webtoon",
+          "coverBytes",
+          "coverExt",
+          "clearCover",
+        ],
+      );
+
+  @override
+  Future<bool> crateApiMediaUpdateEpubMetadata({
+    required String rootPath,
+    required String absPath,
+    required String title,
+    required String author,
+    required String description,
+    required List<String> tags,
+    Uint8List? coverBytes,
+    String? coverExt,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(rootPath, serializer);
+          sse_encode_String(absPath, serializer);
+          sse_encode_String(title, serializer);
+          sse_encode_String(author, serializer);
+          sse_encode_String(description, serializer);
+          sse_encode_list_String(tags, serializer);
+          sse_encode_opt_list_prim_u_8_strict(coverBytes, serializer);
+          sse_encode_opt_String(coverExt, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 50,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiMediaUpdateEpubMetadataConstMeta,
+        argValues: [
+          rootPath,
+          absPath,
+          title,
+          author,
+          description,
+          tags,
+          coverBytes,
+          coverExt,
+        ],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiMediaUpdateEpubMetadataConstMeta =>
+      const TaskConstMeta(
+        debugName: "update_epub_metadata",
+        argNames: [
+          "rootPath",
+          "absPath",
+          "title",
+          "author",
+          "description",
+          "tags",
+          "coverBytes",
+          "coverExt",
+        ],
+      );
+
+  @override
+  Future<bool> crateApiMediaUpdateMusicMetadata({
+    required String rootPath,
+    required String absPath,
+    required String title,
+    required String artist,
+    required String album,
+    int? trackNumber,
+    Uint8List? coverBytes,
+    required bool clearCover,
+    String? lyricsText,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(rootPath, serializer);
+          sse_encode_String(absPath, serializer);
+          sse_encode_String(title, serializer);
+          sse_encode_String(artist, serializer);
+          sse_encode_String(album, serializer);
+          sse_encode_opt_box_autoadd_u_32(trackNumber, serializer);
+          sse_encode_opt_list_prim_u_8_strict(coverBytes, serializer);
+          sse_encode_bool(clearCover, serializer);
+          sse_encode_opt_String(lyricsText, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 51,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiMediaUpdateMusicMetadataConstMeta,
+        argValues: [
+          rootPath,
+          absPath,
+          title,
+          artist,
+          album,
+          trackNumber,
+          coverBytes,
+          clearCover,
+          lyricsText,
+        ],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiMediaUpdateMusicMetadataConstMeta =>
+      const TaskConstMeta(
+        debugName: "update_music_metadata",
+        argNames: [
+          "rootPath",
+          "absPath",
+          "title",
+          "artist",
+          "album",
+          "trackNumber",
+          "coverBytes",
+          "clearCover",
+          "lyricsText",
+        ],
       );
 
   @protected

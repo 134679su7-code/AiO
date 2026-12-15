@@ -3,8 +3,9 @@ use crate::api::models::{
     NovelTocResult,
 };
 use crate::core::util::{
-    decode_text_bytes, find_sibling_cover, is_hidden_or_junk, is_library_transfer_dir,
-    is_novel_ext, make_stable_id, modified_ms, natural_cmp, normalize_rel_path,
+    atomic_replace_file, decode_text_bytes, detect_image_format, find_sibling_cover,
+    is_hidden_or_junk, is_inside_root, is_library_transfer_dir, is_novel_ext, make_stable_id,
+    modified_ms, natural_cmp, normalize_rel_path, now_ms, xml_escape,
 };
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
@@ -13,11 +14,12 @@ use quick_xml::Reader;
 use regex::Regex;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use walkdir::WalkDir;
-use zip::ZipArchive;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 pub fn scan_novels_dir(library_root: &Path, novels_root: &Path) -> Vec<NovelItem> {
     let mut novels = Vec::new();
@@ -108,6 +110,17 @@ fn parse_novel_item(library_root: &Path, novels_root: &Path, path: &Path, fmt: &
     }
 
     let cover_path = find_sibling_cover(path);
+    let mut mod_ms = modified_ms(&meta);
+    if sidecar.is_file() {
+        if let Ok(sm) = fs::metadata(&sidecar) {
+            mod_ms = mod_ms.max(modified_ms(&sm));
+        }
+    }
+    if let Some(ref cp) = cover_path {
+        if let Ok(cm) = fs::metadata(cp) {
+            mod_ms = mod_ms.max(modified_ms(&cm));
+        }
+    }
 
     Ok(NovelItem {
         id: make_stable_id("nvl", &rel_path),
@@ -120,7 +133,7 @@ fn parse_novel_item(library_root: &Path, novels_root: &Path, path: &Path, fmt: &
         cover_path,
         has_embedded_cover,
         size_bytes: meta.len(),
-        modified_ms: modified_ms(&meta),
+        modified_ms: mod_ms,
     })
 }
 
@@ -1216,6 +1229,285 @@ pub fn convert_chinese_script(text: &str, mode: &str) -> String {
     }
 }
 
+fn strip_xml_elements(section: &str, tag_local_names: &[&str]) -> String {
+    let mut out = section.to_string();
+    for local in tag_local_names {
+        let pair_pat = format!(
+            r"(?is)<(?:[a-zA-Z0-9_-]+:)?{}\b[^>]*>.*?</(?:[a-zA-Z0-9_-]+:)?{}\s*>\s*",
+            regex::escape(local),
+            regex::escape(local)
+        );
+        if let Ok(re) = Regex::new(&pair_pat) {
+            out = re.replace_all(&out, "").into_owned();
+        }
+        let self_pat = format!(
+            r"(?is)<(?:[a-zA-Z0-9_-]+:)?{}\b[^>]*/\s*>\s*",
+            regex::escape(local)
+        );
+        if let Ok(re) = Regex::new(&self_pat) {
+            out = re.replace_all(&out, "").into_owned();
+        }
+    }
+    out
+}
+
+fn rewrite_epub_opf_xml(
+    opf_xml: &str,
+    title: &str,
+    author: &str,
+    description: &str,
+    tags: &[String],
+    new_cover_rel_href: Option<(&str, &str)>, // (relative_href_from_opf, mime)
+) -> Result<String> {
+    let meta_open_re = Regex::new(r"(?is)<(?:[a-zA-Z0-9_-]+:)?metadata\b[^>]*>")?;
+    let meta_close_re = Regex::new(r"(?is)</(?:[a-zA-Z0-9_-]+:)?metadata\s*>")?;
+    let open_m = meta_open_re
+        .find(opf_xml)
+        .ok_or_else(|| anyhow!("OPF 缺少 <metadata> 节点"))?;
+    let close_m = meta_close_re
+        .find(&opf_xml[open_m.end()..])
+        .ok_or_else(|| anyhow!("OPF 缺少 </metadata> 结束标签"))?;
+    let meta_end_abs = open_m.end() + close_m.start();
+
+    let mut meta_open_tag = opf_xml[open_m.start()..open_m.end()].to_string();
+    if !meta_open_tag.contains("xmlns:dc=") && !opf_xml.contains("xmlns:dc=") {
+        meta_open_tag.insert_str(
+            meta_open_tag.len() - 1,
+            " xmlns:dc=\"http://purl.org/dc/elements/1.1/\"",
+        );
+    }
+
+    let orig_inner = &opf_xml[open_m.end()..meta_end_abs];
+    let mut cleaned_inner =
+        strip_xml_elements(orig_inner, &["title", "creator", "description", "subject"]);
+    if new_cover_rel_href.is_some() {
+        let cover_meta_re =
+            Regex::new(r#"(?is)<meta\b[^>]*\bname\s*=\s*["']cover["'][^>]*/?\s*>(?:</meta\s*>)?\s*"#)?;
+        cleaned_inner = cover_meta_re.replace_all(&cleaned_inner, "").into_owned();
+    }
+
+    let mut injected = String::new();
+    if !title.trim().is_empty() {
+        injected.push_str(&format!("\n    <dc:title>{}</dc:title>", xml_escape(title.trim())));
+    }
+    if !author.trim().is_empty() {
+        injected.push_str(&format!(
+            "\n    <dc:creator>{}</dc:creator>",
+            xml_escape(author.trim())
+        ));
+    }
+    if !description.trim().is_empty() {
+        injected.push_str(&format!(
+            "\n    <dc:description>{}</dc:description>",
+            xml_escape(description.trim())
+        ));
+    }
+    for t in tags {
+        let clean = t.trim();
+        if !clean.is_empty() {
+            injected.push_str(&format!(
+                "\n    <dc:subject>{}</dc:subject>",
+                xml_escape(clean)
+            ));
+        }
+    }
+    if new_cover_rel_href.is_some() {
+        injected.push_str("\n    <meta name=\"cover\" content=\"aio-cover-image\"/>");
+    }
+
+    let mut rebuilt = String::with_capacity(opf_xml.len() + injected.len() + 256);
+    rebuilt.push_str(&opf_xml[..open_m.start()]);
+    rebuilt.push_str(&meta_open_tag);
+    rebuilt.push_str(&cleaned_inner.trim_end());
+    rebuilt.push_str(&injected);
+    rebuilt.push('\n');
+    rebuilt.push_str(&opf_xml[meta_end_abs..]);
+
+    // Update <manifest> cover-image item when replacing cover
+    if let Some((rel_href, mime)) = new_cover_rel_href {
+        let man_open_re = Regex::new(r"(?is)<(?:[a-zA-Z0-9_-]+:)?manifest\b[^>]*>")?;
+        let man_close_re = Regex::new(r"(?is)</(?:[a-zA-Z0-9_-]+:)?manifest\s*>")?;
+        if let Some(mo) = man_open_re.find(&rebuilt) {
+            if let Some(mc) = man_close_re.find(&rebuilt[mo.end()..]) {
+                let man_end = mo.end() + mc.start();
+                let mut man_inner = rebuilt[mo.end()..man_end].to_string();
+
+                // Remove any previous `aio-cover-image` item or duplicate item pointing at same href
+                let prev_aio_re = Regex::new(
+                    r#"(?is)<(?:[a-zA-Z0-9_-]+:)?item\b[^>]*\bid\s*=\s*["']aio-cover-image["'][^>]*/\s*>\s*"#,
+                )?;
+                man_inner = prev_aio_re.replace_all(&man_inner, "").into_owned();
+
+                let same_href_re = Regex::new(&format!(
+                    r#"(?is)<(?:[a-zA-Z0-9_-]+:)?item\b[^>]*\bhref\s*=\s*["']{}["'][^>]*/\s*>\s*"#,
+                    regex::escape(rel_href)
+                ))?;
+                man_inner = same_href_re.replace_all(&man_inner, "").into_owned();
+
+                // Strip `cover-image` from any older manifest item's properties attribute
+                let old_cov_prop_re =
+                    Regex::new(r#"(?i)\s*properties\s*=\s*["']\s*cover-image\s*["']"#)?;
+                man_inner = old_cov_prop_re.replace_all(&man_inner, "").into_owned();
+
+                let item_xml = format!(
+                    "\n    <item id=\"aio-cover-image\" href=\"{}\" media-type=\"{}\" properties=\"cover-image\"/>\n  ",
+                    xml_escape(rel_href),
+                    xml_escape(mime)
+                );
+                let mut final_opf = String::with_capacity(rebuilt.len() + item_xml.len());
+                final_opf.push_str(&rebuilt[..mo.end()]);
+                final_opf.push_str(&man_inner);
+                final_opf.push_str(&item_xml);
+                final_opf.push_str(&rebuilt[man_end..]);
+                rebuilt = final_opf;
+            }
+        }
+    }
+
+    Ok(rebuilt)
+}
+
+/// Losslessly writes updated Dublin Core metadata & optional embedded cover directly back into
+/// a standard EPUB archive (`mimetype` stored uncompressed first, untouched entries raw-copied).
+#[allow(clippy::too_many_arguments)]
+pub fn update_epub_metadata(
+    library_root: &Path,
+    abs_path: &str,
+    title: String,
+    author: String,
+    description: String,
+    tags: Vec<String>,
+    cover_bytes: Option<Vec<u8>>,
+    cover_ext: Option<String>,
+) -> Result<bool> {
+    let path = Path::new(abs_path);
+    if !path.is_file() || !is_inside_root(library_root, path) {
+        return Err(anyhow!("安全拦截：目标图书不在当前媒体库内"));
+    }
+    if is_novel_ext(path) != Some("epub") {
+        return Err(anyhow!("仅 EPUB 电子书支持直接写回内嵌信息与封面"));
+    }
+
+    // 1. Locate OPF inside archive
+    let (opf_path, opf_xml) = {
+        let f = File::open(path)?;
+        let mut archive = ZipArchive::new(f)?;
+        let container_xml = read_zip_string(&mut archive, "META-INF/container.xml")
+            .ok_or_else(|| anyhow!("EPUB 缺少 META-INF/container.xml"))?;
+        let mut opf_p = String::new();
+        let mut reader = Reader::from_str(&container_xml);
+        let mut buf = Vec::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Empty(e)) | Ok(Event::Start(e)) => {
+                    if e.local_name().as_ref() == b"rootfile" {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"full-path" {
+                                opf_p = attr.unescape_value().unwrap_or_default().to_string();
+                            }
+                        }
+                    }
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+        if opf_p.is_empty() {
+            return Err(anyhow!("无法定位 EPUB OPF 路径"));
+        }
+        let xml = read_zip_string(&mut archive, &opf_p)
+            .ok_or_else(|| anyhow!("EPUB 缺少 OPF 文件: {}", opf_p))?;
+        (opf_p, xml)
+    };
+
+    let opf_dir = opf_path
+        .rsplit_once('/')
+        .map(|(d, _)| d.to_string())
+        .unwrap_or_default();
+
+    let cover_plan: Option<(String, String, &'static str, Vec<u8>)> = match cover_bytes {
+        Some(bytes) if !bytes.is_empty() => {
+            let (ext, mime) = detect_image_format(&bytes, cover_ext.as_deref());
+            let rel_href = format!("images/aio_cover.{}", ext);
+            let full_zip_path = resolve_zip_path(&opf_dir, &rel_href);
+            Some((rel_href, full_zip_path, mime, bytes))
+        }
+        _ => None,
+    };
+
+    let new_opf = rewrite_epub_opf_xml(
+        &opf_xml,
+        &title,
+        &author,
+        &description,
+        &tags,
+        cover_plan
+            .as_ref()
+            .map(|(rel, _, mime, _)| (rel.as_str(), *mime)),
+    )?;
+
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "book.epub".to_string());
+    let tmp_path = path.with_file_name(format!(".{}.aio_edit_{}", fname, now_ms()));
+
+    {
+        let src_file = File::open(path)?;
+        let mut archive = ZipArchive::new(src_file)?;
+        let dst_file = File::create(&tmp_path)?;
+        let mut writer = ZipWriter::new(dst_file);
+
+        // EPUB spec requires `mimetype` as the very first uncompressed entry
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        writer.start_file("mimetype", stored)?;
+        writer.write_all(b"application/epub+zip")?;
+
+        let new_cover_zip_lower = cover_plan
+            .as_ref()
+            .map(|(_, full, _, _)| full.to_ascii_lowercase());
+        let opf_lower = opf_path.to_ascii_lowercase();
+
+        for i in 0..archive.len() {
+            let entry = archive.by_index(i)?;
+            let name_lower = entry.name().to_ascii_lowercase();
+            if name_lower == "mimetype" || name_lower == opf_lower {
+                continue;
+            }
+            if let Some(ref cov_low) = new_cover_zip_lower {
+                if &name_lower == cov_low {
+                    continue;
+                }
+            }
+            writer.raw_copy_file(entry)?;
+        }
+
+        writer.start_file(&opf_path, deflated)?;
+        writer.write_all(new_opf.as_bytes())?;
+
+        if let Some((_, full_zip_path, _, bytes)) = cover_plan {
+            writer.start_file(&full_zip_path, stored)?;
+            writer.write_all(&bytes)?;
+        }
+
+        writer.finish()?;
+    }
+
+    atomic_replace_file(&tmp_path, path)?;
+
+    // Invalidate in-memory EPUB structure cache so immediate rescan picks up new title/author/cover
+    if let Some(cache) = EPUB_STRUCT_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            let key = path.to_string_lossy().to_string();
+            guard.retain(|b| b.path != key);
+        }
+    }
+
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1344,6 +1636,48 @@ mod tests {
         assert_eq!(book_hits.len(), 1);
         assert_eq!(book_hits[0].chapter_index, 1);
 
+        // Verify direct EPUB metadata & cover write-back preserves mimetype first & all chapters
+        let tmp_root = std::env::temp_dir().join(format!("aio_epub_edit_test_{}", now_ms()));
+        let novels_dir = tmp_root.join("Novels");
+        fs::create_dir_all(&novels_dir).unwrap();
+        let book_path = novels_dir.join("lighthouse.epub");
+        fs::copy(&tmp, &book_path).unwrap();
+
+        let tiny_jpg: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0xFF, 0xD9];
+        update_epub_metadata(
+            &tmp_root,
+            book_path.to_str().unwrap(),
+            "新云端灯塔".to_string(),
+            "林澈修订".to_string(),
+            "新的故事简介内容".to_string(),
+            vec!["软科幻".to_string(), "中篇".to_string()],
+            Some(tiny_jpg.to_vec()),
+            Some("jpg".to_string()),
+        )
+        .unwrap();
+
+        // Confirm entry #0 is still uncompressed mimetype
+        {
+            let zf = File::open(&book_path).unwrap();
+            let mut za = ZipArchive::new(zf).unwrap();
+            let e0 = za.by_index(0).unwrap();
+            assert_eq!(e0.name(), "mimetype");
+            assert_eq!(e0.compression(), CompressionMethod::Stored);
+        }
+
+        let toc2 = get_toc(book_path.to_str().unwrap(), "epub").unwrap();
+        assert_eq!(toc2.title, "新云端灯塔");
+        assert_eq!(toc2.author, "林澈修订");
+        assert_eq!(toc2.description, "新的故事简介内容");
+        assert_eq!(toc2.tags, vec!["软科幻", "中篇"]);
+        assert_eq!(toc2.chapters.len(), 2);
+
+        let cover2 = get_novel_cover_bytes(book_path.to_str().unwrap(), "epub", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cover2, tiny_jpg);
+
+        let _ = fs::remove_dir_all(&tmp_root);
         let _ = fs::remove_file(&tmp);
     }
 }

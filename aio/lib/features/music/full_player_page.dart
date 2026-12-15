@@ -11,6 +11,7 @@ import 'package:aio/core/theme/frame_pacer.dart';
 import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/async_cover.dart';
+import 'package:aio/core/widgets/media_metadata_editor.dart';
 import 'package:aio/core/widgets/stable_safe_area.dart';
 import 'package:aio/features/music/audio_spectrum_visualizer.dart';
 import 'package:aio/features/music/cover_ambient_color.dart';
@@ -515,6 +516,29 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
                   const Divider(height: 1),
 
                   // 3. Track metadata & file reveal
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    leading: const Icon(Icons.edit_outlined, size: 20),
+                    title: const Text('编辑信息与封面'),
+                    subtitle: Text(
+                      '修改歌名、歌手、专辑、封面或 LRC 歌词',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    trailing: const Icon(Icons.chevron_right_rounded, size: 18),
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      MediaMetadataEditor.editMusic(
+                        context,
+                        widget.appState,
+                        widget.music,
+                        track,
+                      );
+                    },
+                  ),
                   ListTile(
                     contentPadding: EdgeInsets.zero,
                     dense: true,

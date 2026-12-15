@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1810090022;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 2087574866;
 
 // Section: executor
 
@@ -862,6 +862,43 @@ fn wire__crate__api__media__read_comic_page_impl(
                             api_kind,
                             api_page_index,
                         )?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__media__read_track_raw_lyrics_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "read_track_raw_lyrics",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_abs_path = <String>::sse_decode(&mut deserializer);
+            let api_lrc_path = <Option<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok =
+                            crate::api::media::read_track_raw_lyrics(api_abs_path, api_lrc_path)?;
                         std::result::Result::Ok(output_ok)
                     })(),
                 )
@@ -1725,6 +1762,167 @@ fn wire__crate__api__sync__sync_update_device_name_impl(
                 transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
                     (move || {
                         let output_ok = crate::api::sync::sync_update_device_name(api_name)?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__media__update_comic_series_metadata_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "update_comic_series_metadata",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_root_path = <String>::sse_decode(&mut deserializer);
+            let api_series_rel_path = <String>::sse_decode(&mut deserializer);
+            let api_title = <String>::sse_decode(&mut deserializer);
+            let api_author = <String>::sse_decode(&mut deserializer);
+            let api_summary = <String>::sse_decode(&mut deserializer);
+            let api_tags = <Vec<String>>::sse_decode(&mut deserializer);
+            let api_manga_rtl = <bool>::sse_decode(&mut deserializer);
+            let api_webtoon = <bool>::sse_decode(&mut deserializer);
+            let api_cover_bytes = <Option<Vec<u8>>>::sse_decode(&mut deserializer);
+            let api_cover_ext = <Option<String>>::sse_decode(&mut deserializer);
+            let api_clear_cover = <bool>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok = crate::api::media::update_comic_series_metadata(
+                            api_root_path,
+                            api_series_rel_path,
+                            api_title,
+                            api_author,
+                            api_summary,
+                            api_tags,
+                            api_manga_rtl,
+                            api_webtoon,
+                            api_cover_bytes,
+                            api_cover_ext,
+                            api_clear_cover,
+                        )?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__media__update_epub_metadata_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "update_epub_metadata",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_root_path = <String>::sse_decode(&mut deserializer);
+            let api_abs_path = <String>::sse_decode(&mut deserializer);
+            let api_title = <String>::sse_decode(&mut deserializer);
+            let api_author = <String>::sse_decode(&mut deserializer);
+            let api_description = <String>::sse_decode(&mut deserializer);
+            let api_tags = <Vec<String>>::sse_decode(&mut deserializer);
+            let api_cover_bytes = <Option<Vec<u8>>>::sse_decode(&mut deserializer);
+            let api_cover_ext = <Option<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok = crate::api::media::update_epub_metadata(
+                            api_root_path,
+                            api_abs_path,
+                            api_title,
+                            api_author,
+                            api_description,
+                            api_tags,
+                            api_cover_bytes,
+                            api_cover_ext,
+                        )?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__media__update_music_metadata_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "update_music_metadata",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_root_path = <String>::sse_decode(&mut deserializer);
+            let api_abs_path = <String>::sse_decode(&mut deserializer);
+            let api_title = <String>::sse_decode(&mut deserializer);
+            let api_artist = <String>::sse_decode(&mut deserializer);
+            let api_album = <String>::sse_decode(&mut deserializer);
+            let api_track_number = <Option<u32>>::sse_decode(&mut deserializer);
+            let api_cover_bytes = <Option<Vec<u8>>>::sse_decode(&mut deserializer);
+            let api_clear_cover = <bool>::sse_decode(&mut deserializer);
+            let api_lyrics_text = <Option<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok = crate::api::media::update_music_metadata(
+                            api_root_path,
+                            api_abs_path,
+                            api_title,
+                            api_artist,
+                            api_album,
+                            api_track_number,
+                            api_cover_bytes,
+                            api_clear_cover,
+                            api_lyrics_text,
+                        )?;
                         std::result::Result::Ok(output_ok)
                     })(),
                 )
@@ -2719,29 +2917,42 @@ fn pde_ffi_dispatcher_primary_impl(
         20 => wire__crate__api__media__load_track_lyrics_impl(port, ptr, rust_vec_len, data_len),
         21 => wire__crate__api__media__read_comic_cover_impl(port, ptr, rust_vec_len, data_len),
         22 => wire__crate__api__media__read_comic_page_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__media__restore_trash_item_impl(port, ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__media__scan_library_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__media__search_novel_chapter_impl(port, ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__media__search_novel_text_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__sync__sync_drop_cancel_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__sync__sync_drop_send_files_impl(port, ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__sync__sync_drop_send_text_impl(port, ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__sync__sync_emit_delete_impl(port, ptr, rust_vec_len, data_len),
-        40 => {
+        23 => {
+            wire__crate__api__media__read_track_raw_lyrics_impl(port, ptr, rust_vec_len, data_len)
+        }
+        24 => wire__crate__api__media__restore_trash_item_impl(port, ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__media__scan_library_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__media__search_novel_chapter_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__media__search_novel_text_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__sync__sync_drop_cancel_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__sync__sync_drop_send_files_impl(port, ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__sync__sync_drop_send_text_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__sync__sync_emit_delete_impl(port, ptr, rust_vec_len, data_len),
+        41 => {
             wire__crate__api__sync__sync_push_global_state_impl(port, ptr, rust_vec_len, data_len)
         }
-        41 => wire__crate__api__sync__sync_remove_device_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__sync__sync_start_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__sync__sync_status_snapshot_default_impl(
+        42 => wire__crate__api__sync__sync_remove_device_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__sync__sync_start_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__sync__sync_status_snapshot_default_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        44 => wire__crate__api__sync__sync_stop_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__sync__sync_test_server_impl(port, ptr, rust_vec_len, data_len),
-        47 => {
+        45 => wire__crate__api__sync__sync_stop_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__sync__sync_test_server_impl(port, ptr, rust_vec_len, data_len),
+        48 => {
             wire__crate__api__sync__sync_update_device_name_impl(port, ptr, rust_vec_len, data_len)
+        }
+        49 => wire__crate__api__media__update_comic_series_metadata_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        50 => wire__crate__api__media__update_epub_metadata_impl(port, ptr, rust_vec_len, data_len),
+        51 => {
+            wire__crate__api__media__update_music_metadata_impl(port, ptr, rust_vec_len, data_len)
         }
         _ => unreachable!(),
     }
@@ -2756,16 +2967,16 @@ fn pde_ffi_dispatcher_sync_impl(
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
         4 => wire__crate__api__media__convert_chinese_script_impl(ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__sync__sync_build_pairing_uri_impl(ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__sync__sync_clear_completed_impl(ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__sync__sync_derive_auth_token_impl(ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__sync__sync_drop_clear_history_impl(ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__sync__sync_generate_family_key_impl(ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__sync__sync_get_status_impl(ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__sync__sync_load_drop_history_impl(ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__sync__sync_network_changed_impl(ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__sync__sync_parse_pairing_uri_impl(ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__sync__sync_trigger_now_impl(ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__sync__sync_build_pairing_uri_impl(ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__sync__sync_clear_completed_impl(ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__sync__sync_derive_auth_token_impl(ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__sync__sync_drop_clear_history_impl(ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__sync__sync_generate_family_key_impl(ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__sync__sync_get_status_impl(ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__sync__sync_load_drop_history_impl(ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__sync__sync_network_changed_impl(ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__sync__sync_parse_pairing_uri_impl(ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__sync__sync_trigger_now_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }

@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:aio/core/services/native_pdf_service.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/widgets/async_cover.dart';
+import 'package:aio/core/widgets/media_metadata_editor.dart';
 import 'package:aio/core/widgets/stable_safe_area.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/novel/novel_category_dialogs.dart';
@@ -48,6 +49,25 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
   bool _expandDesc = false;
 
   bool get _isPdf => widget.novel.format == 'pdf';
+
+  NovelItem _resolveLatest() {
+    for (final n in widget.appState.novels) {
+      if (n.id == widget.novel.id) return n;
+    }
+    return widget.novel;
+  }
+
+  Future<void> _reloadTocFor(NovelItem novel) async {
+    try {
+      final toc = await NovelSessionCache.instance.getOrLoadToc(novel);
+      if (mounted) {
+        setState(() {
+          _toc = toc;
+          _loading = false;
+        });
+      }
+    } catch (_) {}
+  }
 
   @override
   void initState() {
@@ -391,7 +411,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
       listenable: widget.appState,
       builder: (context, _) {
         final scheme = Theme.of(context).colorScheme;
-        final novel = widget.novel;
+        final novel = _resolveLatest();
         final progress = widget.appState.novelProgress[novel.id];
         final bookmarks = widget.appState.novelBookmarks[novel.id] ?? const [];
         final toc = _toc;
@@ -443,6 +463,24 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                 color: scheme.onSurface,
               ),
             ),
+            actions: [
+              if (!_isPdf && novel.format == 'epub')
+                IconButton(
+                  tooltip: '编辑信息与封面',
+                  icon: const Icon(Icons.edit_outlined, size: 20),
+                  onPressed: () async {
+                    final ok = await MediaMetadataEditor.editEpub(
+                      context,
+                      widget.appState,
+                      novel,
+                    );
+                    if (ok && mounted) {
+                      await _reloadTocFor(_resolveLatest());
+                    }
+                  },
+                ),
+              const SizedBox(width: 4),
+            ],
           ),
           body: Center(
             child: ConstrainedBox(

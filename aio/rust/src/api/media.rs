@@ -93,6 +93,87 @@ pub fn load_track_lyrics(abs_path: String, lrc_path: Option<String>) -> Result<V
     music::load_lyrics(&abs_path, lrc_path)
 }
 
+pub fn read_track_raw_lyrics(abs_path: String, lrc_path: Option<String>) -> Result<String> {
+    music::read_raw_lyrics_text(&abs_path, lrc_path)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn update_music_metadata(
+    root_path: String,
+    abs_path: String,
+    title: String,
+    artist: String,
+    album: String,
+    track_number: Option<u32>,
+    cover_bytes: Option<Vec<u8>>,
+    clear_cover: bool,
+    lyrics_text: Option<String>,
+) -> Result<bool> {
+    music::update_music_metadata(
+        Path::new(&root_path),
+        &abs_path,
+        title,
+        artist,
+        album,
+        track_number,
+        cover_bytes,
+        clear_cover,
+        lyrics_text,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn update_epub_metadata(
+    root_path: String,
+    abs_path: String,
+    title: String,
+    author: String,
+    description: String,
+    tags: Vec<String>,
+    cover_bytes: Option<Vec<u8>>,
+    cover_ext: Option<String>,
+) -> Result<bool> {
+    novel::update_epub_metadata(
+        Path::new(&root_path),
+        &abs_path,
+        title,
+        author,
+        description,
+        tags,
+        cover_bytes,
+        cover_ext,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn update_comic_series_metadata(
+    root_path: String,
+    series_rel_path: String,
+    title: String,
+    author: String,
+    summary: String,
+    tags: Vec<String>,
+    manga_rtl: bool,
+    webtoon: bool,
+    cover_bytes: Option<Vec<u8>>,
+    cover_ext: Option<String>,
+    clear_cover: bool,
+) -> Result<bool> {
+    comic::update_comic_series_metadata(
+        Path::new(&root_path),
+        &series_rel_path,
+        title,
+        author,
+        summary,
+        tags,
+        manga_rtl,
+        webtoon,
+        cover_bytes,
+        cover_ext,
+        clear_cover,
+    )
+}
+
 pub fn extract_track_spectrum(
     abs_path: String,
     modified_ms: i64,

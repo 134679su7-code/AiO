@@ -1,12 +1,15 @@
 use crate::api::models::{LrcLine, MusicTrack};
 use crate::core::util::{
-    decode_text_bytes, find_sibling_cover, is_audio_ext, is_hidden_or_junk,
-    is_library_transfer_dir, make_stable_id, modified_ms, natural_cmp, normalize_rel_path,
+    atomic_write_bytes, decode_text_bytes, detect_image_format, find_sibling_cover, is_audio_ext,
+    is_hidden_or_junk, is_inside_root, is_library_transfer_dir, make_stable_id, modified_ms,
+    natural_cmp, normalize_rel_path,
 };
-use anyhow::Result;
+use anyhow::{anyhow, Result};
+use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::probe::Probe;
-use lofty::tag::{Accessor, ItemKey};
+use lofty::tag::{Accessor, ItemKey, Tag};
 use regex::Regex;
 use std::fs;
 use std::path::Path;
@@ -236,6 +239,17 @@ fn parse_track(library_root: &Path, music_root: &Path, path: &Path) -> Result<Mu
 
     let folder_cover_path = find_sibling_cover(path);
     let lrc_path = find_sibling_lrc(path);
+    let mut mod_ms = modified_ms(&meta);
+    if let Some(ref cov) = folder_cover_path {
+        if let Ok(cm) = fs::metadata(cov) {
+            mod_ms = mod_ms.max(modified_ms(&cm));
+        }
+    }
+    if let Some(ref lrc) = lrc_path {
+        if let Ok(lm) = fs::metadata(lrc) {
+            mod_ms = mod_ms.max(modified_ms(&lm));
+        }
+    }
 
     Ok(MusicTrack {
         id: make_stable_id("trk", &rel_path),
@@ -248,7 +262,7 @@ fn parse_track(library_root: &Path, music_root: &Path, path: &Path) -> Result<Mu
         track_number,
         duration_ms,
         size_bytes: meta.len(),
-        modified_ms: modified_ms(&meta),
+        modified_ms: mod_ms,
         has_embedded_cover,
         folder_cover_path,
         lrc_path,
@@ -266,7 +280,8 @@ pub fn get_track_cover_bytes(abs_path: &str, folder_cover_path: Option<String>) 
         if let Ok(tagged) = probe.read() {
             for tag in tagged.tags() {
                 if let Some(pic) = tag.pictures().first() {
-                    return Ok(Some(pic.data().to_vec()));
+                    let bytes = pic.data().to_vec();
+                    return Ok(Some(crate::core::avif::decode_avif_to_bmp_if_needed(bytes)?));
                 }
             }
         }
@@ -274,7 +289,8 @@ pub fn get_track_cover_bytes(abs_path: &str, folder_cover_path: Option<String>) 
     if let Some(cover) = folder_cover_path {
         let p = Path::new(&cover);
         if p.is_file() {
-            return Ok(Some(fs::read(p)?));
+            let bytes = fs::read(p)?;
+            return Ok(Some(crate::core::avif::decode_avif_to_bmp_if_needed(bytes)?));
         }
     }
     Ok(None)
@@ -449,6 +465,138 @@ pub fn parse_lrc_text(raw: &str) -> Vec<LrcLine> {
     merged
 }
 
+pub fn read_raw_lyrics_text(abs_path: &str, lrc_path: Option<String>) -> Result<String> {
+    if let Some(lrc) = lrc_path {
+        let p = Path::new(&lrc);
+        if p.is_file() {
+            let bytes = fs::read(p)?;
+            return Ok(decode_text_bytes(&bytes));
+        }
+    }
+    let path = Path::new(abs_path);
+    if let Some(live_lrc) = find_sibling_lrc(path) {
+        let p = Path::new(&live_lrc);
+        if p.is_file() {
+            let bytes = fs::read(p)?;
+            return Ok(decode_text_bytes(&bytes));
+        }
+    }
+    if let Ok(probe) = Probe::open(path) {
+        if let Ok(tagged) = probe.read() {
+            for tag in tagged.tags() {
+                if let Some(item) = tag.get_string(&ItemKey::Lyrics) {
+                    return Ok(item.to_string());
+                }
+            }
+        }
+    }
+    Ok(String::new())
+}
+
+/// Directly writes edited audio metadata & embedded cover back into the audio file via `lofty`
+/// (supports FLAC, MP3, M4A, OGG, Opus, WAV, etc.) and optionally updates sibling `.lrc` lyrics.
+#[allow(clippy::too_many_arguments)]
+pub fn update_music_metadata(
+    library_root: &Path,
+    abs_path: &str,
+    title: String,
+    artist: String,
+    album: String,
+    track_number: Option<u32>,
+    cover_bytes: Option<Vec<u8>>,
+    clear_cover: bool,
+    lyrics_text: Option<String>,
+) -> Result<bool> {
+    let path = Path::new(abs_path);
+    if !path.is_file() || !is_inside_root(library_root, path) {
+        return Err(anyhow!("安全拦截：目标音频不在当前媒体库内"));
+    }
+    if !is_audio_ext(path) {
+        return Err(anyhow!("不支持的音频格式"));
+    }
+
+    let mut tagged = Probe::open(path)
+        .map_err(|e| anyhow!("无法打开音频文件: {}", e))?
+        .read()
+        .map_err(|e| anyhow!("无法解析音频标签: {}", e))?;
+
+    let primary_type = tagged.primary_tag_type();
+    if tagged.tag(primary_type).is_none() {
+        tagged.insert_tag(Tag::new(primary_type));
+    }
+
+    // Clear old pictures across ALL tags when replacing or clearing cover so stale art never wins
+    let replacing_cover = cover_bytes.as_ref().map(|b| !b.is_empty()).unwrap_or(false);
+    if clear_cover || replacing_cover {
+        let tag_types: Vec<_> = tagged.tags().iter().map(|t| t.tag_type()).collect();
+        for tt in tag_types {
+            if let Some(tag) = tagged.tag_mut(tt) {
+                while !tag.pictures().is_empty() {
+                    tag.remove_picture(0);
+                }
+            }
+        }
+    }
+
+    let tag = tagged
+        .tag_mut(primary_type)
+        .ok_or_else(|| anyhow!("无法创建音频主标签"))?;
+
+    if title.trim().is_empty() {
+        tag.remove_title();
+    } else {
+        tag.set_title(title.trim().to_string());
+    }
+    if artist.trim().is_empty() {
+        tag.remove_artist();
+    } else {
+        tag.set_artist(artist.trim().to_string());
+    }
+    if album.trim().is_empty() {
+        tag.remove_album();
+    } else {
+        tag.set_album(album.trim().to_string());
+    }
+    match track_number {
+        Some(n) if n > 0 => tag.set_track(n),
+        _ => tag.remove_track(),
+    }
+
+    if let Some(bytes) = cover_bytes {
+        if !bytes.is_empty() {
+            let (_, mime_str) = detect_image_format(&bytes, None);
+            let mime = match mime_str {
+                "image/png" => MimeType::Png,
+                "image/gif" => MimeType::Gif,
+                "image/bmp" => MimeType::Bmp,
+                "image/jpeg" => MimeType::Jpeg,
+                other => MimeType::Unknown(other.to_string()),
+            };
+            let pic = Picture::new_unchecked(PictureType::CoverFront, Some(mime), None, bytes);
+            tag.push_picture(pic);
+        }
+    }
+
+    tagged
+        .save_to_path(path, WriteOptions::default())
+        .map_err(|e| anyhow!("写入音频标签失败（若正在播放请稍候重试）: {}", e))?;
+
+    if let Some(raw_lrc) = lyrics_text {
+        let target_lrc = find_sibling_lrc(path)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| path.with_extension("lrc"));
+        if raw_lrc.trim().is_empty() {
+            if target_lrc.is_file() {
+                let _ = fs::remove_file(&target_lrc);
+            }
+        } else {
+            atomic_write_bytes(&target_lrc, raw_lrc.as_bytes())?;
+        }
+    }
+
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,5 +641,71 @@ mod tests {
             parse_filename_fallback("07. Night Drive"),
             (Some(7), "Night Drive".to_string(), None)
         );
+    }
+
+    #[test]
+    fn updates_wav_embedded_tags_cover_and_sibling_lrc_roundtrip() {
+        let root = std::env::temp_dir().join(format!(
+            "aio_music_edit_test_{}",
+            crate::core::util::now_ms()
+        ));
+        let music_dir = root.join("Music");
+        fs::create_dir_all(&music_dir).unwrap();
+
+        // Minimal valid 16-bit mono 8kHz PCM WAV (44-byte header + 16 zero bytes)
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36u32 + 16u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&[0u8; 16]);
+
+        let audio_path = music_dir.join("demo.wav");
+        fs::write(&audio_path, &wav).unwrap();
+
+        let tiny_png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE,
+        ];
+
+        update_music_metadata(
+            &root,
+            audio_path.to_str().unwrap(),
+            "篝火旁".to_string(),
+            "吕大叶".to_string(),
+            "Label 313".to_string(),
+            Some(3),
+            Some(tiny_png.to_vec()),
+            false,
+            Some("[00:01.00]第一句歌词\n[00:05.00]第二句歌词".to_string()),
+        )
+        .unwrap();
+
+        let tracks = scan_music_dir(&root, &music_dir);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].title, "篝火旁");
+        assert_eq!(tracks[0].artist, "吕大叶");
+        assert_eq!(tracks[0].album, "Label 313");
+        assert_eq!(tracks[0].track_number, Some(3));
+        assert!(tracks[0].has_embedded_cover);
+        assert!(tracks[0].lrc_path.is_some());
+
+        let cov = get_track_cover_bytes(&tracks[0].abs_path, None).unwrap().unwrap();
+        assert_eq!(cov, tiny_png);
+
+        let raw_lrc = read_raw_lyrics_text(&tracks[0].abs_path, tracks[0].lrc_path.clone()).unwrap();
+        assert!(raw_lrc.contains("第一句歌词"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

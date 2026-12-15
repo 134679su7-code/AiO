@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -10,6 +11,7 @@ import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
+import 'package:aio/core/widgets/desktop_edge_turn_arrows.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/music/reader_music_strip.dart';
 import 'package:aio/src/rust/api/models.dart';
@@ -968,7 +970,14 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                           child: ClipRect(
                             child: GestureDetector(
                               behavior: HitTestBehavior.translucent,
+                              onSecondaryTapUp: (_) =>
+                                  setState(() => _showHud = !_showHud),
                               onTapUp: (details) {
+                                if (details.kind == PointerDeviceKind.mouse ||
+                                    details.kind == PointerDeviceKind.trackpad) {
+                                  setState(() => _showHud = !_showHud);
+                                  return;
+                                }
                                 final box =
                                     context.findRenderObject() as RenderBox?;
                                 if (box == null) {
@@ -1030,6 +1039,16 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                           ),
                         ),
                       ],
+                    ),
+                    DesktopEdgeTurnArrows(
+                      enabled: g.pdfViewMode != 'scroll' &&
+                          !_showHud &&
+                          !_loading &&
+                          _error == null &&
+                          _info != null,
+                      isDark: isDark,
+                      onLeftTap: _turnBackward,
+                      onRightTap: _turnForward,
                     ),
                     _buildTopHudBar(surface, ink, nightInvert),
                     ReaderMusicStrip(

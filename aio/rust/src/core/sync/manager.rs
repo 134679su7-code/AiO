@@ -172,6 +172,13 @@ struct DecryptedItemMeta {
     rel_path: String,
     title: String,
     sidecars: Vec<String>,
+    /// Combined BLAKE3 digest of `sidecars` (cover.* / ComicInfo.xml / .lrc) so cover & metadata
+    /// edits trigger lightweight sidecar-only sync without retransmitting large main files.
+    #[serde(default)]
+    sidecars_hash: String,
+    /// Device ID that produced the latest `sidecars_hash` (preferred holder during sidecar pulls).
+    #[serde(default)]
+    sidecars_holder_id: String,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -189,6 +196,14 @@ struct LocalManifestEntry {
     modified_ms: i64,
     is_dir: bool,
     sidecars: Vec<String>,
+    #[serde(default)]
+    sidecars_hash: String,
+    #[serde(default)]
+    sidecars_holder_id: String,
+    #[serde(default)]
+    sidecars_size_bytes: u64,
+    #[serde(default)]
+    sidecars_mtime_ms: i64,
     revision: u64,
     deleted: bool,
     /// True ONLY when this device initiated a deletion that has not yet been confirmed pushed.
@@ -2640,12 +2655,14 @@ async fn perform_sync_cycle(
     let missing_strikes_scan = session.missing_strikes.clone();
     let sync_delete_enabled = cfg.sync_delete_enabled;
     let config_dir_scan = cfg.config_dir.clone();
+    let self_id_scan = cfg.device_id.clone();
 
     let (present_ids, mutations, pushed_delete_ids, warning_msg) =
         tokio::task::spawn_blocking(move || {
             scan_and_diff_local(
                 &lib_root_scan,
                 &config_dir_scan,
+                &self_id_scan,
                 &subscribed_scan,
                 sync_delete_enabled,
                 &manifest_lock_scan,
@@ -2669,6 +2686,8 @@ async fn perform_sync_cycle(
             rel_path: entry.rel_path,
             title: entry.title,
             sidecars: entry.sidecars,
+            sidecars_hash: entry.sidecars_hash,
+            sidecars_holder_id: entry.sidecars_holder_id,
         };
         let enc_meta = crypto::encrypt_json(&cfg.family_key, &meta)?;
         wire_mutations.push(IncomingManifestItemReq {
@@ -2856,9 +2875,11 @@ async fn perform_sync_cycle(
     struct PullJob {
         item: CatalogItemWire,
         meta: DecryptedItemMeta,
-        /// (device_id, device_name, addr_json) sorted with desktop PCs first
+        /// (device_id, device_name, addr_json) sorted with preferred holder / desktop PCs first
         online_holders: Vec<(String, String, String)>,
         holder_names: Vec<String>,
+        sidecars_only: bool,
+        prev_sidecars: Vec<String>,
     }
 
     let mut pull_jobs: Vec<PullJob> = Vec::new();
@@ -2905,6 +2926,10 @@ async fn perform_sync_cycle(
                                 modified_ms: util::now_ms(),
                                 is_dir: item.is_dir,
                                 sidecars: meta.sidecars.clone(),
+                                sidecars_hash: String::new(),
+                                sidecars_holder_id: String::new(),
+                                sidecars_size_bytes: 0,
+                                sidecars_mtime_ms: 0,
                                 revision: item.revision,
                                 deleted: true,
                                 pending_delete_push: false,
@@ -2945,9 +2970,9 @@ async fn perform_sync_cycle(
             }
         }
 
-        // 5b. Check if we already have this exact version locally
+        // 5b. Check if we already have this exact version (both main content AND sidecars) locally
         let target_abs = lib_root.join(&meta.rel_path);
-        let already_have = match &local_entry_opt {
+        let have_main = match &local_entry_opt {
             Some(local) => {
                 !local.deleted
                     && local.content_hash == item.content_hash
@@ -2955,7 +2980,32 @@ async fn perform_sync_cycle(
             }
             None => false,
         };
-        if already_have {
+        let prev_sidecars = local_entry_opt
+            .as_ref()
+            .map(|l| l.sidecars.clone())
+            .unwrap_or_default();
+        let any_remote_sidecar_missing = meta
+            .sidecars
+            .iter()
+            .any(|sc| !lib_root.join(sc).is_file());
+        let sidecars_need_update = if have_main {
+            if !meta.sidecars_hash.is_empty() {
+                let local_sc_hash = local_entry_opt
+                    .as_ref()
+                    .map(|l| l.sidecars_hash.as_str())
+                    .unwrap_or("");
+                local_sc_hash != meta.sidecars_hash
+                    || prev_sidecars != meta.sidecars
+                    || any_remote_sidecar_missing
+            } else {
+                let local_rev = local_entry_opt.as_ref().map(|l| l.revision).unwrap_or(0);
+                item.revision > local_rev && !prev_sidecars.is_empty() && meta.sidecars.is_empty()
+            }
+        } else {
+            false
+        };
+
+        if have_main && !sidecars_need_update {
             // Sync local revision upward if coordinator bumped revision (e.g. resurrection over old tombstone)
             if let Some(local) = &local_entry_opt {
                 if item.revision > local.revision {
@@ -2970,7 +3020,27 @@ async fn perform_sync_cycle(
             continue;
         }
 
-        // 5c. Find online holders vs offline holders (prefer desktop PC holders first)
+        // Fast path: remote cleared all sidecars while main file is identical -> clean local obsolete sidecars immediately
+        if have_main && sidecars_need_update && meta.sidecars.is_empty() {
+            remove_obsolete_sidecars(&lib_root, &prev_sidecars, &meta.sidecars);
+            tombstone_mutated = true;
+            if let Ok(mut mf) = session.manifest_lock.lock() {
+                if let Some(e) = mf.entries.get_mut(&item.item_id) {
+                    e.sidecars.clear();
+                    e.sidecars_hash.clear();
+                    e.sidecars_holder_id = meta.sidecars_holder_id.clone();
+                    e.sidecars_size_bytes = 0;
+                    e.sidecars_mtime_ms = 0;
+                    e.revision = item.revision.max(e.revision);
+                }
+                save_local_manifest(&cfg.config_dir, &mf);
+            }
+            continue;
+        }
+
+        let sidecars_only = have_main && sidecars_need_update && !meta.sidecars.is_empty();
+
+        // 5c. Find online holders vs offline holders (prefer sidecar author / desktop PC holders first)
         let mut online_holders: Vec<(String, String, String)> = Vec::new();
         let mut holder_names: Vec<String> = Vec::new();
         for h_id in &item.holders {
@@ -2988,11 +3058,31 @@ async fn perform_sync_cycle(
                 online_holders.push((h_id.clone(), h_name, addr_json.clone()));
             }
         }
-        // Prefer desktop Windows PC holders over background-prone mobile devices
+        if sidecars_only
+            && !meta.sidecars_holder_id.is_empty()
+            && meta.sidecars_holder_id != cfg.device_id
+            && !online_holders.iter().any(|h| h.0 == meta.sidecars_holder_id)
+        {
+            if let Some(addr_json) = online_peer_addrs.get(&meta.sidecars_holder_id) {
+                let h_name = device_name_map
+                    .get(&meta.sidecars_holder_id)
+                    .cloned()
+                    .unwrap_or_else(|| "其他设备".to_string());
+                if !holder_names.contains(&h_name) {
+                    holder_names.insert(0, h_name.clone());
+                }
+                online_holders.insert(0, (meta.sidecars_holder_id.clone(), h_name, addr_json.clone()));
+            }
+        }
+        let preferred_sc_holder = meta.sidecars_holder_id.clone();
         online_holders.sort_by(|a, b| {
-            let a_win = a.0.starts_with("win_");
-            let b_win = b.0.starts_with("win_");
-            b_win.cmp(&a_win)
+            let a_pref = sidecars_only && !preferred_sc_holder.is_empty() && a.0 == preferred_sc_holder;
+            let b_pref = sidecars_only && !preferred_sc_holder.is_empty() && b.0 == preferred_sc_holder;
+            b_pref.cmp(&a_pref).then_with(|| {
+                let a_win = a.0.starts_with("win_");
+                let b_win = b.0.starts_with("win_");
+                b_win.cmp(&a_win)
+            })
         });
 
         if online_holders.is_empty() {
@@ -3001,10 +3091,13 @@ async fn perform_sync_cycle(
                 category: item.category.clone(),
                 title: meta.title.clone(),
                 rel_path: meta.rel_path.clone(),
-                size_bytes: item.size_bytes,
+                size_bytes: if sidecars_only { 0 } else { item.size_bytes },
                 holder_names,
             });
-        } else if cfg.max_auto_pull_bytes > 0 && item.size_bytes > cfg.max_auto_pull_bytes {
+        } else if !sidecars_only
+            && cfg.max_auto_pull_bytes > 0
+            && item.size_bytes > cfg.max_auto_pull_bytes
+        {
             let primary_source = online_holders
                 .first()
                 .map(|h| h.1.clone())
@@ -3030,6 +3123,8 @@ async fn perform_sync_cycle(
                 meta,
                 online_holders,
                 holder_names,
+                sidecars_only,
+                prev_sidecars,
             });
         }
     }
@@ -3131,6 +3226,8 @@ async fn perform_sync_cycle(
         }
         let item = job.item;
         let meta = job.meta;
+        let sidecars_only = job.sidecars_only;
+        let prev_sidecars = job.prev_sidecars;
         let target_abs = lib_root.join(&meta.rel_path);
 
         let healthy_holders: Vec<&(String, String, String)> = job
@@ -3200,49 +3297,89 @@ async fn perform_sync_cycle(
                 }
             });
 
-            match p2p::pull_item_from_peer(
-                &session.endpoint,
-                &session.conn_pool,
-                peer_addr_json,
-                Some(cfg.relay_url.as_str()),
-                &lib_root,
-                &meta.rel_path,
-                &item.content_hash,
-                item.is_dir,
-                meta.sidecars.clone(),
-                |done_bytes, total_bytes, speed_bps, route_kind| {
-                    let effective_item_total = if total_bytes > 0 { total_bytes } else { orig_item_size };
-                    let adjusted_batch_total = base_total
-                        .saturating_sub(orig_item_size)
-                        .saturating_add(effective_item_total);
-                    let agg_done = base_done.saturating_add(done_bytes);
-                    if let Ok(mut tr) = session.download_tracker.lock() {
-                        tr.lib_done_bytes = agg_done;
-                        tr.lib_total_bytes = adjusted_batch_total.max(agg_done);
-                        if !route_kind.is_empty() {
-                            tr.lib_route_kind = route_kind.to_string();
-                        }
-                    }
-                    apply_download_tracker_to_status(&session.download_tracker);
-                    update_status(|s| {
-                        if let Some(t) =
-                            s.transfer_tasks.iter_mut().find(|t| t.item_id == item_id_cb)
-                        {
-                            t.transferred_bytes = done_bytes;
-                            if total_bytes > 0 {
-                                t.total_bytes = total_bytes;
-                            }
-                            t.speed_bps = speed_bps;
+            let pull_res = if sidecars_only {
+                p2p::pull_sidecars_from_peer(
+                    &session.endpoint,
+                    &session.conn_pool,
+                    peer_addr_json,
+                    Some(cfg.relay_url.as_str()),
+                    &lib_root,
+                    &meta.rel_path,
+                    meta.sidecars.clone(),
+                    &meta.sidecars_hash,
+                    |done_bytes, total_bytes, speed_bps, route_kind| {
+                        let agg_done = base_done.saturating_add(done_bytes);
+                        if let Ok(mut tr) = session.download_tracker.lock() {
+                            tr.lib_done_bytes = agg_done;
+                            tr.lib_total_bytes = base_total.max(agg_done);
                             if !route_kind.is_empty() {
-                                t.route_kind = route_kind.to_string();
+                                tr.lib_route_kind = route_kind.to_string();
                             }
-                            t.updated_at_ms = util::now_ms();
                         }
-                    });
-                },
-            )
-            .await
-            {
+                        apply_download_tracker_to_status(&session.download_tracker);
+                        update_status(|s| {
+                            if let Some(t) =
+                                s.transfer_tasks.iter_mut().find(|t| t.item_id == item_id_cb)
+                            {
+                                t.transferred_bytes = done_bytes;
+                                if total_bytes > 0 {
+                                    t.total_bytes = total_bytes;
+                                }
+                                t.speed_bps = speed_bps;
+                                if !route_kind.is_empty() {
+                                    t.route_kind = route_kind.to_string();
+                                }
+                                t.updated_at_ms = util::now_ms();
+                            }
+                        });
+                    },
+                )
+                .await
+            } else {
+                p2p::pull_item_from_peer(
+                    &session.endpoint,
+                    &session.conn_pool,
+                    peer_addr_json,
+                    Some(cfg.relay_url.as_str()),
+                    &lib_root,
+                    &meta.rel_path,
+                    &item.content_hash,
+                    item.is_dir,
+                    meta.sidecars.clone(),
+                    |done_bytes, total_bytes, speed_bps, route_kind| {
+                        let effective_item_total = if total_bytes > 0 { total_bytes } else { orig_item_size };
+                        let adjusted_batch_total = base_total
+                            .saturating_sub(orig_item_size)
+                            .saturating_add(effective_item_total);
+                        let agg_done = base_done.saturating_add(done_bytes);
+                        if let Ok(mut tr) = session.download_tracker.lock() {
+                            tr.lib_done_bytes = agg_done;
+                            tr.lib_total_bytes = adjusted_batch_total.max(agg_done);
+                            if !route_kind.is_empty() {
+                                tr.lib_route_kind = route_kind.to_string();
+                            }
+                        }
+                        apply_download_tracker_to_status(&session.download_tracker);
+                        update_status(|s| {
+                            if let Some(t) =
+                                s.transfer_tasks.iter_mut().find(|t| t.item_id == item_id_cb)
+                            {
+                                t.transferred_bytes = done_bytes;
+                                if total_bytes > 0 {
+                                    t.total_bytes = total_bytes;
+                                }
+                                t.speed_bps = speed_bps;
+                                if !route_kind.is_empty() {
+                                    t.route_kind = route_kind.to_string();
+                                }
+                                t.updated_at_ms = util::now_ms();
+                            }
+                        });
+                    },
+                )
+                .await
+            };
+            match pull_res {
                 Ok(rt) => {
                     pulled = true;
                     final_route = rt;
@@ -3251,7 +3388,7 @@ async fn perform_sync_cycle(
                 Err(e) => {
                     let msg = e.to_string();
                     // If peer disconnected / timed out mid-transfer, mark it dead for the rest of this batch
-                    if !msg.contains("BLAKE3") && !msg.contains("未找到文件") {
+                    if !msg.contains("BLAKE3") && !msg.contains("未找到文件") && !msg.contains("附属文件") {
                         dead_peers.insert((*holder_id).clone());
                     }
                     last_err_msg = Some(msg);
@@ -3273,6 +3410,14 @@ async fn perform_sync_cycle(
             return Ok(());
         }
         if placed_on_disk {
+            remove_obsolete_sidecars(&lib_root, &prev_sidecars, &meta.sidecars);
+            let (sc_size, sc_mtime) = sidecars_stats(&lib_root, &meta.sidecars);
+            let actual_sc_hash = if !meta.sidecars_hash.is_empty() {
+                meta.sidecars_hash.clone()
+            } else {
+                hash_sidecars_blake3(&lib_root, &meta.sidecars)
+            };
+
             batch_download_completed = batch_download_completed.saturating_add(item.size_bytes);
             let now_ts_pulled = util::now_ms();
             let mod_ms = fs::metadata(&target_abs)
@@ -3295,6 +3440,10 @@ async fn perform_sync_cycle(
                         modified_ms: mod_ms,
                         is_dir: item.is_dir,
                         sidecars: meta.sidecars.clone(),
+                        sidecars_hash: actual_sc_hash,
+                        sidecars_holder_id: meta.sidecars_holder_id.clone(),
+                        sidecars_size_bytes: sc_size,
+                        sidecars_mtime_ms: sc_mtime,
                         revision: item.revision,
                         deleted: false,
                         pending_delete_push: false,
@@ -3422,6 +3571,74 @@ struct ScannedItem {
     modified_ms: i64,
     is_dir: bool,
     sidecars: Vec<String>,
+    sidecars_size_bytes: u64,
+    sidecars_mtime_ms: i64,
+}
+
+fn sidecars_stats(library_root: &Path, sidecars: &[String]) -> (u64, i64) {
+    let mut total_size = 0u64;
+    let mut max_mtime = 0i64;
+    for rel in sidecars {
+        let p = library_root.join(rel);
+        if let Ok(m) = fs::metadata(&p) {
+            total_size = total_size.saturating_add(m.len());
+            max_mtime = max_mtime.max(util::modified_ms(&m));
+        }
+    }
+    (total_size, max_mtime)
+}
+
+fn hash_sidecars_blake3(library_root: &Path, sidecars: &[String]) -> String {
+    if sidecars.is_empty() {
+        return String::new();
+    }
+    let mut sorted: Vec<String> = sidecars.iter().map(|s| s.replace('\\', "/")).collect();
+    sorted.sort();
+    sorted.dedup();
+    let mut hasher = blake3::Hasher::new();
+    let mut any_file = false;
+    for rel in &sorted {
+        let p = library_root.join(rel);
+        if let Ok(bytes) = fs::read(&p) {
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(&bytes);
+            hasher.update(b"\n");
+            any_file = true;
+        }
+    }
+    if !any_file {
+        return String::new();
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Removes obsolete sidecar files that existed in `prev_sidecars` but were removed or replaced
+/// in `next_sidecars` (e.g., `cover.jpg` replaced by `cover.avif`, or deleted `.lrc`).
+fn remove_obsolete_sidecars(
+    library_root: &Path,
+    prev_sidecars: &[String],
+    next_sidecars: &[String],
+) {
+    for old_rel in prev_sidecars {
+        if next_sidecars.iter().any(|n| n.eq_ignore_ascii_case(old_rel)) {
+            continue;
+        }
+        let p = library_root.join(old_rel);
+        if p.is_file() && util::is_inside_root(library_root, &p) {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    for new_rel in next_sidecars {
+        let p = library_root.join(new_rel);
+        if let (Some(parent), Some(fname)) = (p.parent(), p.file_name()) {
+            let fname_str = fname.to_string_lossy();
+            let lower = fname_str.to_ascii_lowercase();
+            if lower.starts_with("cover.") || lower.starts_with("folder.") {
+                comic::remove_existing_series_covers(parent, Some(&fname_str));
+            }
+        }
+    }
 }
 
 fn reconcile_manifest_after_push(
@@ -3523,6 +3740,8 @@ fn scan_local_sync_items(
                                     sidecars.push(cov_rel);
                                 }
                             }
+                            sidecars.sort();
+                            let (sc_sz, sc_mt) = sidecars_stats(library_root, &sidecars);
                             out.push(ScannedItem {
                                 item_id: util::make_stable_id("sync_m", &rel),
                                 category: "music".to_string(),
@@ -3533,6 +3752,8 @@ fn scan_local_sync_items(
                                 modified_ms: util::modified_ms(&m),
                                 is_dir: false,
                                 sidecars,
+                                sidecars_size_bytes: sc_sz,
+                                sidecars_mtime_ms: sc_mt,
                             });
                         }
                         Err(_) => {
@@ -3579,6 +3800,8 @@ fn scan_local_sync_items(
                                 sidecars
                                     .push(util::normalize_rel_path(library_root, Path::new(&cov)));
                             }
+                            sidecars.sort();
+                            let (sc_sz, sc_mt) = sidecars_stats(library_root, &sidecars);
                             out.push(ScannedItem {
                                 item_id: util::make_stable_id("sync_n", &rel),
                                 category: "novel".to_string(),
@@ -3589,6 +3812,8 @@ fn scan_local_sync_items(
                                 modified_ms: util::modified_ms(&m),
                                 is_dir: false,
                                 sidecars,
+                                sidecars_size_bytes: sc_sz,
+                                sidecars_mtime_ms: sc_mt,
                             });
                         }
                         Err(_) => {
@@ -3641,6 +3866,14 @@ fn scan_local_sync_items(
                         } else {
                             series.title.clone()
                         };
+                        let vol_sidecars = if vol_idx == 0 {
+                            let mut sc = series_sidecars.clone();
+                            sc.sort();
+                            sc
+                        } else {
+                            Vec::new()
+                        };
+                        let (sc_sz, sc_mt) = sidecars_stats(library_root, &vol_sidecars);
                         out.push(ScannedItem {
                             item_id: util::make_stable_id("sync_c", &vol.rel_path),
                             category: "comic".to_string(),
@@ -3650,11 +3883,9 @@ fn scan_local_sync_items(
                             size_bytes,
                             modified_ms: mod_ms,
                             is_dir,
-                            sidecars: if vol_idx == 0 {
-                                series_sidecars.clone()
-                            } else {
-                                Vec::new()
-                            },
+                            sidecars: vol_sidecars,
+                            sidecars_size_bytes: sc_sz,
+                            sidecars_mtime_ms: sc_mt,
                         });
                     }
                 }
@@ -3725,6 +3956,7 @@ fn hash_dir_blake3(dir: &Path) -> Result<String> {
 fn scan_and_diff_local(
     library_root: &Path,
     config_dir: &str,
+    self_device_id: &str,
     subscribed: &HashSet<String>,
     sync_delete_enabled: bool,
     manifest_lock: &Arc<Mutex<LocalManifestFile>>,
@@ -3733,6 +3965,7 @@ fn scan_and_diff_local(
     scan_and_diff_local_with_policy(
         library_root,
         config_dir,
+        self_device_id,
         subscribed,
         sync_delete_enabled,
         manifest_lock,
@@ -3747,6 +3980,7 @@ fn scan_and_diff_local(
 fn scan_and_diff_local_with_policy(
     library_root: &Path,
     config_dir: &str,
+    self_device_id: &str,
     subscribed: &HashSet<String>,
     sync_delete_enabled: bool,
     manifest_lock: &Arc<Mutex<LocalManifestFile>>,
@@ -3770,40 +4004,73 @@ fn scan_and_diff_local_with_policy(
     let mut present_ids: Vec<String> = Vec::with_capacity(scanned_map.len());
     let mut dirty = false;
 
-    // 1. Check present items: compute BLAKE3 only when new or modified
+    // 1. Check present items: compute BLAKE3 only when main content OR sidecars changed
     for (id, item) in &scanned_map {
         present_ids.push(id.clone());
         if let Ok(mut strikes) = missing_strikes.lock() {
             strikes.remove(id);
         }
-        let needs_rehash = match mf.entries.get(id) {
+        let (main_changed, sidecars_changed) = match mf.entries.get(id) {
             Some(prev) => {
-                prev.deleted
+                let mc = prev.deleted
+                    || prev.content_hash.is_empty()
                     || prev.size_bytes != item.size_bytes
-                    || prev.modified_ms != item.modified_ms
+                    || prev.modified_ms != item.modified_ms;
+                let sc = prev.deleted
                     || prev.sidecars != item.sidecars
+                    || prev.sidecars_size_bytes != item.sidecars_size_bytes
+                    || prev.sidecars_mtime_ms != item.sidecars_mtime_ms
+                    || (!item.sidecars.is_empty() && prev.sidecars_hash.is_empty());
+                (mc, sc)
             }
-            None => true,
+            None => (true, !item.sidecars.is_empty()),
         };
 
-        if needs_rehash {
-            let hash = if item.is_dir {
-                hash_dir_blake3(&item.abs_path).unwrap_or_default()
+        if main_changed || sidecars_changed {
+            let prev_entry = mf.entries.get(id);
+            let hash = if main_changed {
+                if item.is_dir {
+                    hash_dir_blake3(&item.abs_path).unwrap_or_default()
+                } else {
+                    hash_file_blake3(&item.abs_path).unwrap_or_default()
+                }
             } else {
-                hash_file_blake3(&item.abs_path).unwrap_or_default()
+                prev_entry
+                    .map(|e| e.content_hash.clone())
+                    .unwrap_or_default()
             };
             if hash.is_empty() {
                 continue;
             }
-            let prev_entry = mf.entries.get(id);
+            let sidecars_hash = if sidecars_changed || main_changed {
+                hash_sidecars_blake3(library_root, &item.sidecars)
+            } else {
+                prev_entry
+                    .map(|e| e.sidecars_hash.clone())
+                    .unwrap_or_default()
+            };
+
             let high_water = mf.high_water_revs.get(id).copied().unwrap_or(0);
             let prev_rev = prev_entry.map(|e| e.revision).unwrap_or(0).max(high_water);
             let prev_hash = prev_entry.map(|e| e.content_hash.as_str()).unwrap_or("");
+            let prev_sc_hash = prev_entry.map(|e| e.sidecars_hash.as_str()).unwrap_or("");
+            let prev_sc_list_changed = prev_entry
+                .map(|e| e.sidecars != item.sidecars)
+                .unwrap_or(!item.sidecars.is_empty());
             let prev_deleted = prev_entry.map(|e| e.deleted).unwrap_or(true);
-            let next_rev = if prev_deleted || prev_hash != hash || prev_rev == 0 {
+            let sc_digest_changed = prev_sc_hash != sidecars_hash || prev_sc_list_changed;
+            let next_rev = if prev_deleted || prev_hash != hash || sc_digest_changed || prev_rev == 0 {
                 prev_rev + 1
             } else {
                 prev_rev
+            };
+            let sidecars_holder_id = if sc_digest_changed || prev_deleted {
+                self_device_id.to_string()
+            } else {
+                prev_entry
+                    .map(|e| e.sidecars_holder_id.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self_device_id.to_string())
             };
             let synced_at_ms = if prev_deleted || prev_entry.map(|e| e.synced_at_ms).unwrap_or(0) <= 0
             {
@@ -3822,6 +4089,10 @@ fn scan_and_diff_local_with_policy(
                 modified_ms: item.modified_ms,
                 is_dir: item.is_dir,
                 sidecars: item.sidecars.clone(),
+                sidecars_hash,
+                sidecars_holder_id,
+                sidecars_size_bytes: item.sidecars_size_bytes,
+                sidecars_mtime_ms: item.sidecars_mtime_ms,
                 revision: next_rev,
                 deleted: false,
                 pending_delete_push: false,
@@ -4172,6 +4443,8 @@ mod tests {
             rel_path: "Comics/星环快车".to_string(),
             title: "星环快车".to_string(),
             sidecars: vec![],
+            sidecars_hash: String::new(),
+            sidecars_holder_id: String::new(),
         };
         apply_remote_delete(&tmp, &legacy_dir_meta, true).unwrap();
         assert!(series_dir.join("001.cbz").is_file());
@@ -4185,6 +4458,8 @@ mod tests {
                 "Comics/星环快车/ComicInfo.xml".to_string(),
                 "Comics/星环快车/cover.png".to_string(),
             ],
+            sidecars_hash: String::new(),
+            sidecars_holder_id: String::new(),
         };
         apply_remote_delete(&tmp, &ch1_meta, true).unwrap();
         assert!(!series_dir.join("001.cbz").exists());
@@ -4209,6 +4484,10 @@ mod tests {
                 modified_ms: 1,
                 is_dir: true,
                 sidecars: vec![],
+                sidecars_hash: String::new(),
+                sidecars_holder_id: String::new(),
+                sidecars_size_bytes: 0,
+                sidecars_mtime_ms: 0,
                 revision: 1,
                 deleted: false,
                 pending_delete_push: false,
@@ -4221,6 +4500,7 @@ mod tests {
         let (_, mutations, _, _) = scan_and_diff_local(
             &tmp,
             &cfg_dir.to_string_lossy(),
+            "win_test",
             &sub,
             true,
             &mf_lock,
@@ -4256,7 +4536,7 @@ mod tests {
         // 1. Initial scan at t = 1_000_000 registers song at rev=1 with synced_at_ms = t0
         let t0 = 1_000_000i64;
         let (present, muts, pushed_dels, _) = scan_and_diff_local_with_policy(
-            &tmp, &cfg_str, &sub, true, &mf_lock, &strikes, t0, 120_000, 15_000,
+            &tmp, &cfg_str, "win_test", &sub, true, &mf_lock, &strikes, t0, 120_000, 15_000,
         )
         .unwrap();
         assert_eq!(present.len(), 1);
@@ -4269,6 +4549,7 @@ mod tests {
         let (_, muts_grace, pushed_grace, _) = scan_and_diff_local_with_policy(
             &tmp,
             &cfg_str,
+            "win_test",
             &sub,
             true,
             &mf_lock,
@@ -4286,6 +4567,7 @@ mod tests {
         let (_, muts_s1, pushed_s1, _) = scan_and_diff_local_with_policy(
             &tmp,
             &cfg_str,
+            "win_test",
             &sub,
             true,
             &mf_lock,
@@ -4302,6 +4584,7 @@ mod tests {
         let (_, muts_soon, _, _) = scan_and_diff_local_with_policy(
             &tmp,
             &cfg_str,
+            "win_test",
             &sub,
             true,
             &mf_lock,
@@ -4317,6 +4600,7 @@ mod tests {
         let (_, muts_s2, pushed_s2, _) = scan_and_diff_local_with_policy(
             &tmp,
             &cfg_str,
+            "win_test",
             &sub,
             true,
             &mf_lock,
@@ -4343,6 +4627,7 @@ mod tests {
         let (_, muts_after_ack, pushed_after_ack, _) = scan_and_diff_local_with_policy(
             &tmp,
             &cfg_str,
+            "win_test",
             &sub,
             true,
             &mf_lock,
@@ -4369,6 +4654,7 @@ mod tests {
         let (_, muts_reimport, _, _) = scan_and_diff_local_with_policy(
             &tmp,
             &cfg_str,
+            "win_test",
             &sub,
             true,
             &mf_lock,
@@ -4381,6 +4667,104 @@ mod tests {
         let revived = muts_reimport.iter().find(|m| m.item_id == song_id).unwrap();
         assert!(!revived.deleted);
         assert_eq!(revived.revision, 3, "Re-imported file must beat purged tombstone rev=2");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn updating_comic_cover_bumps_revision_and_sidecars_hash_without_changing_main_hash() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::CompressionMethod;
+
+        let tmp = std::env::temp_dir().join(format!("aio_sync_sidecar_test_{}", util::now_ms()));
+        let series_dir = tmp.join("Comics").join("蓝溪测试");
+        let cfg_dir = tmp.join("cfg");
+        fs::create_dir_all(&series_dir).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(tmp.join(".sync-root"), "ok").unwrap();
+
+        let tiny_png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE,
+        ];
+        {
+            let f = File::create(series_dir.join("001.cbz")).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            z.start_file("001.png", stored).unwrap();
+            z.write_all(tiny_png).unwrap();
+            z.finish().unwrap();
+        }
+
+        let mf_lock = Arc::new(Mutex::new(LocalManifestFile::default()));
+        let strikes = Arc::new(Mutex::new(HashMap::new()));
+        let sub: HashSet<String> = ["comic".to_string()].into_iter().collect();
+        let cfg_str = cfg_dir.to_string_lossy().to_string();
+
+        // Scan 1: no cover yet -> rev=1, sidecars_hash empty
+        let (_, m1, _, _) = scan_and_diff_local(
+            &tmp, &cfg_str, "win_pc", &sub, true, &mf_lock, &strikes,
+        )
+        .unwrap();
+        assert_eq!(m1.len(), 1);
+        assert_eq!(m1[0].revision, 1);
+        assert!(m1[0].sidecars_hash.is_empty());
+        let main_hash_1 = m1[0].content_hash.clone();
+
+        // Add cover.avif + ComicInfo.xml via official editor -> rev=2, main_hash UNCHANGED, sidecars_hash populated!
+        comic::update_comic_series_metadata(
+            &tmp,
+            "Comics/蓝溪测试",
+            "蓝溪镇".to_string(),
+            "MTJJ".to_string(),
+            "罗小黑前传".to_string(),
+            vec!["国漫".to_string(), "奇幻".to_string()],
+            false,
+            false,
+            Some(crate::core::avif::tests::SAMPLE_QUADRANT_AVIF.to_vec()),
+            Some("avif".to_string()),
+            false,
+        )
+        .unwrap();
+
+        let (_, m2, _, _) = scan_and_diff_local(
+            &tmp, &cfg_str, "win_pc", &sub, true, &mf_lock, &strikes,
+        )
+        .unwrap();
+        assert_eq!(m2.len(), 1);
+        assert_eq!(m2[0].revision, 2);
+        assert_eq!(m2[0].content_hash, main_hash_1);
+        assert!(!m2[0].sidecars_hash.is_empty());
+        assert_eq!(m2[0].sidecars_holder_id, "win_pc");
+        let sc_hash_2 = m2[0].sidecars_hash.clone();
+
+        // Replace cover.avif with cover.png -> rev=3, old cover.avif removed, sidecars_hash changes!
+        comic::update_comic_series_metadata(
+            &tmp,
+            "Comics/蓝溪测试",
+            "蓝溪镇".to_string(),
+            "MTJJ".to_string(),
+            "罗小黑前传（修订）".to_string(),
+            vec!["国漫".to_string()],
+            false,
+            false,
+            Some(tiny_png.to_vec()),
+            Some("png".to_string()),
+            false,
+        )
+        .unwrap();
+        assert!(!series_dir.join("cover.avif").exists());
+        assert!(series_dir.join("cover.png").is_file());
+
+        let (_, m3, _, _) = scan_and_diff_local(
+            &tmp, &cfg_str, "win_pc", &sub, true, &mf_lock, &strikes,
+        )
+        .unwrap();
+        assert_eq!(m3[0].revision, 3);
+        assert_eq!(m3[0].content_hash, main_hash_1);
+        assert_ne!(m3[0].sidecars_hash, sc_hash_2);
 
         let _ = fs::remove_dir_all(&tmp);
     }

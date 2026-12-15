@@ -1,17 +1,20 @@
 use crate::api::models::{ComicPageInfo, ComicSeries, ComicVolume};
 use crate::core::util::{
-    decode_text_bytes, is_comic_archive_ext, is_hidden_or_junk, is_image_ext,
+    atomic_replace_file, atomic_write_bytes, decode_text_bytes, detect_image_format,
+    is_comic_archive_ext, is_hidden_or_junk, is_image_ext, is_inside_root,
     is_library_transfer_dir, make_stable_id, modified_ms, natural_cmp, normalize_rel_path,
+    now_ms, xml_escape,
 };
 use anyhow::{anyhow, Result};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use std::cmp::Ordering;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use zip::ZipArchive;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 #[derive(Debug, Clone, Default)]
 struct ComicInfoMeta {
@@ -366,7 +369,17 @@ fn collect_series_from_dir(
                 None => (vol.abs_path.clone(), "dir".to_string()),
             };
             let pages = vol.page_count;
-            let mod_ms = vol.modified_ms;
+            let mut mod_ms = vol.modified_ms;
+            if let Some(ref cp) = explicit_cover {
+                if let Ok(m) = fs::metadata(cp) {
+                    mod_ms = mod_ms.max(modified_ms(&m));
+                }
+            }
+            if let Some(xml_p) = find_series_comic_info_xml(dir) {
+                if let Ok(m) = fs::metadata(&xml_p) {
+                    mod_ms = mod_ms.max(modified_ms(&m));
+                }
+            }
             let folder = dir
                 .parent()
                 .map(|p| normalize_rel_path(comics_root, p))
@@ -449,7 +462,17 @@ fn collect_series_from_dir(
             None => (volumes[0].abs_path.clone(), volumes[0].kind.clone()),
         };
         let total_pages_hint = volumes.iter().map(|v| v.page_count).sum();
-        let mod_ms = volumes.iter().map(|v| v.modified_ms).max().unwrap_or(0);
+        let mut mod_ms = volumes.iter().map(|v| v.modified_ms).max().unwrap_or(0);
+        if let Some(ref cp) = explicit_cover {
+            if let Ok(m) = fs::metadata(cp) {
+                mod_ms = mod_ms.max(modified_ms(&m));
+            }
+        }
+        if let Some(xml_p) = find_series_comic_info_xml(dir) {
+            if let Ok(m) = fs::metadata(&xml_p) {
+                mod_ms = mod_ms.max(modified_ms(&m));
+            }
+        }
         out.push(ComicSeries {
             id: make_stable_id("cms", &rel_path),
             title,
@@ -699,6 +722,175 @@ pub fn read_cover_bytes(abs_path: &str, kind: &str) -> Result<Option<Vec<u8>>> {
         Ok(bytes) => Ok(Some(bytes)),
         Err(_) => Ok(None),
     }
+}
+
+fn build_comic_info_xml(
+    series_title: &str,
+    author: &str,
+    summary: &str,
+    tags: &[String],
+    manga_rtl: bool,
+    webtoon: bool,
+) -> String {
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<ComicInfo>\n");
+    if !series_title.trim().is_empty() {
+        xml.push_str(&format!("  <Series>{}</Series>\n", xml_escape(series_title.trim())));
+    }
+    if !author.trim().is_empty() {
+        xml.push_str(&format!("  <Writer>{}</Writer>\n", xml_escape(author.trim())));
+    }
+    if !summary.trim().is_empty() {
+        xml.push_str(&format!("  <Summary>{}</Summary>\n", xml_escape(summary.trim())));
+    }
+    let clean_tags: Vec<String> = tags
+        .iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if !clean_tags.is_empty() {
+        let joined = xml_escape(&clean_tags.join(", "));
+        xml.push_str(&format!("  <Genre>{}</Genre>\n", joined));
+        xml.push_str(&format!("  <Tags>{}</Tags>\n", joined));
+    }
+    xml.push_str(if manga_rtl {
+        "  <Manga>YesAndRightToLeft</Manga>\n"
+    } else {
+        "  <Manga>No</Manga>\n"
+    });
+    if webtoon {
+        xml.push_str("  <Format>Webtoon</Format>\n");
+    }
+    xml.push_str("</ComicInfo>\n");
+    xml
+}
+
+pub fn remove_existing_series_covers(dir: &Path, keep_filename: Option<&str>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !is_series_cover_filename(&name) {
+            continue;
+        }
+        if let Some(keep) = keep_filename {
+            if name.eq_ignore_ascii_case(keep) {
+                continue;
+            }
+        }
+        let p = entry.path();
+        if p.is_file() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// Directly writes edited comic metadata (`ComicInfo.xml`) and optional cover image (`cover.<ext>`)
+/// into the standard AiO series folder (or standalone `.cbz` archive) so files remain 100% portable.
+#[allow(clippy::too_many_arguments)]
+pub fn update_comic_series_metadata(
+    library_root: &Path,
+    series_rel_path: &str,
+    title: String,
+    author: String,
+    summary: String,
+    tags: Vec<String>,
+    manga_rtl: bool,
+    webtoon: bool,
+    cover_bytes: Option<Vec<u8>>,
+    cover_ext: Option<String>,
+    clear_cover: bool,
+) -> Result<bool> {
+    let clean_rel = series_rel_path.trim().trim_start_matches(['/', '\\']);
+    if clean_rel.is_empty() {
+        return Err(anyhow!("无效的漫画路径"));
+    }
+    let target = library_root.join(clean_rel);
+    if !target.exists() || !is_inside_root(library_root, &target) {
+        return Err(anyhow!("安全拦截：目标漫画不在当前媒体库内"));
+    }
+
+    let xml_str = build_comic_info_xml(&title, &author, &summary, &tags, manga_rtl, webtoon);
+
+    if target.is_dir() {
+        // Remove lowercase variant if present on case-sensitive file systems
+        if let Some(existing_xml) = find_series_comic_info_xml(&target) {
+            if existing_xml
+                .file_name()
+                .map(|n| n.to_string_lossy() != "ComicInfo.xml")
+                .unwrap_or(false)
+            {
+                let _ = fs::remove_file(&existing_xml);
+            }
+        }
+        atomic_write_bytes(&target.join("ComicInfo.xml"), xml_str.as_bytes())?;
+
+        if clear_cover {
+            remove_existing_series_covers(&target, None);
+        } else if let Some(bytes) = cover_bytes {
+            if !bytes.is_empty() {
+                let (ext, _) = detect_image_format(&bytes, cover_ext.as_deref());
+                let cover_name = format!("cover.{}", ext);
+                remove_existing_series_covers(&target, Some(&cover_name));
+                atomic_write_bytes(&target.join(&cover_name), &bytes)?;
+            }
+        }
+        return Ok(true);
+    }
+
+    if target.is_file() && is_comic_archive_ext(&target) {
+        let fname = target
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "comic.cbz".to_string());
+        let tmp_path = target.with_file_name(format!(".{}.aio_edit_{}", fname, now_ms()));
+        let replacing_cover = cover_bytes.as_ref().map(|b| !b.is_empty()).unwrap_or(false);
+        {
+            let src_file = File::open(&target)?;
+            let mut archive = ZipArchive::new(src_file)?;
+            let dst_file = File::create(&tmp_path)?;
+            let mut writer = ZipWriter::new(dst_file);
+
+            let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            writer.start_file("ComicInfo.xml", deflated)?;
+            writer.write_all(xml_str.as_bytes())?;
+
+            if let Some(ref bytes) = cover_bytes {
+                if !bytes.is_empty() {
+                    let (ext, _) = detect_image_format(bytes, cover_ext.as_deref());
+                    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+                    writer.start_file(format!("000_aio_cover.{}", ext), stored)?;
+                    writer.write_all(bytes)?;
+                }
+            }
+
+            for i in 0..archive.len() {
+                let entry = archive.by_index(i)?;
+                let name = entry.name().to_string();
+                let leaf = name.rsplit('/').next().unwrap_or(&name);
+                if leaf.eq_ignore_ascii_case("ComicInfo.xml") {
+                    continue;
+                }
+                if (replacing_cover || clear_cover)
+                    && leaf.to_ascii_lowercase().starts_with("000_aio_cover.")
+                {
+                    continue;
+                }
+                writer.raw_copy_file(entry)?;
+            }
+            writer.finish()?;
+        }
+        atomic_replace_file(&tmp_path, &target)?;
+        if let Some(cache) = CBZ_INDEX_CACHE.get() {
+            if let Ok(mut guard) = cache.lock() {
+                let key = target.to_string_lossy().to_string();
+                guard.retain(|e| e.path != key);
+            }
+        }
+        return Ok(true);
+    }
+
+    Err(anyhow!("不支持的漫画文件类型"))
 }
 
 #[cfg(test)]

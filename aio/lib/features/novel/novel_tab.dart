@@ -7,6 +7,7 @@ import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/widgets/async_cover.dart';
 import 'package:aio/core/widgets/hover_card.dart';
 import 'package:aio/core/widgets/library_welcome_card.dart';
+import 'package:aio/core/widgets/media_metadata_editor.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/novel/novel_category_dialogs.dart';
 import 'package:aio/features/novel/novel_detail_page.dart';
@@ -141,6 +142,12 @@ class _NovelTabState extends State<NovelTab> {
               title: const Text('加入分类'),
               onTap: () => Navigator.pop(ctx, 'category'),
             ),
+            if (novel.format == 'epub')
+              ListTile(
+                leading: const Icon(Icons.edit_outlined),
+                title: const Text('编辑信息与封面'),
+                onTap: () => Navigator.pop(ctx, 'edit'),
+              ),
             ListTile(
               leading: const Icon(Icons.info_outline_rounded),
               title: const Text('查看详情'),
@@ -180,6 +187,8 @@ class _NovelTabState extends State<NovelTab> {
         widget.appState,
         novel,
       );
+    } else if (choice == 'edit') {
+      await MediaMetadataEditor.editEpub(context, widget.appState, novel);
     } else if (choice == 'detail') {
       _openNovelDetail(novel);
     } else if (choice == 'open') {
@@ -224,6 +233,8 @@ class _NovelTabState extends State<NovelTab> {
       position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx + 1, pos.dy + 1),
       items: [
         const PopupMenuItem(value: 'category', child: Text('加入分类')),
+        if (novel.format == 'epub')
+          const PopupMenuItem(value: 'edit', child: Text('编辑信息与封面')),
         const PopupMenuItem(value: 'detail', child: Text('查看详情')),
         const PopupMenuItem(value: 'open', child: Text('直接阅读')),
         if (Platform.isWindows)
@@ -238,6 +249,8 @@ class _NovelTabState extends State<NovelTab> {
         widget.appState,
         novel,
       );
+    } else if (choice == 'edit') {
+      await MediaMetadataEditor.editEpub(context, widget.appState, novel);
     } else if (choice == 'detail') {
       _openNovelDetail(novel);
     } else if (choice == 'open') {

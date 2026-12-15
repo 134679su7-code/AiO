@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -11,6 +12,7 @@ import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
+import 'package:aio/core/widgets/desktop_edge_turn_arrows.dart';
 import 'package:aio/features/comic/comic_detail_page.dart';
 import 'package:aio/features/comic/comic_image_header.dart';
 import 'package:aio/features/music/music_controller.dart';
@@ -1215,6 +1217,11 @@ class _ComicReaderPageState extends State<ComicReaderPage>
       _stopAutoScroll();
       return;
     }
+    if (details.kind == PointerDeviceKind.mouse ||
+        details.kind == PointerDeviceKind.trackpad) {
+      _toggleHud();
+      return;
+    }
     if (_showHud) {
       _toggleHud(false);
       return;
@@ -1723,6 +1730,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
       onTapUp: (d) => _handleReaderTap(d, contentSize),
+      onSecondaryTapUp: (_) => _toggleHud(),
       onDoubleTapDown: (d) => _doubleTapLocalPos = d.localPosition,
       onDoubleTap: () => _handleDoubleTapZoom(
         _webtoonZoomCtrl,
@@ -1832,6 +1840,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
       onTapUp: (d) => _handleReaderTap(d, contentSize),
+      onSecondaryTapUp: (_) => _toggleHud(),
       child: NotificationListener<ScrollNotification>(
         onNotification: (n) {
           if (_pagedScale > 1.03 || count == 0) return false;
@@ -2722,6 +2731,20 @@ class _ComicReaderPageState extends State<ComicReaderPage>
                             ),
                           ),
                         ],
+                      ),
+
+                      // Desktop hover edge arrows for horizontal paged / spread modes
+                      DesktopEdgeTurnArrows(
+                        enabled: mode != 'webtoon' &&
+                            !_showHud &&
+                            !_initialLoading &&
+                            _error == null &&
+                            _pagedScale <= 1.03,
+                        isDark: true,
+                        onLeftTap: _rtl ? _turnForward : _turnBackward,
+                        onRightTap: _rtl ? _turnBackward : _turnForward,
+                        leftTooltip: _rtl ? '下一页' : '上一页',
+                        rightTooltip: _rtl ? '上一页' : '下一页',
                       ),
 
                       // Remote progress sync jump pill

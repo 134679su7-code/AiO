@@ -7,6 +7,7 @@ import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/async_cover.dart';
 import 'package:aio/core/widgets/hover_card.dart';
 import 'package:aio/core/widgets/library_welcome_card.dart';
+import 'package:aio/core/widgets/media_metadata_editor.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/music/music_playlist_dialogs.dart';
 import 'package:aio/features/sync/pending_offline_section.dart';
@@ -204,6 +205,7 @@ class _MusicTabState extends State<MusicTab> {
         const PopupMenuItem(value: 'playlist', child: Text('加入歌单…')),
         if (insidePlaylistId != null)
           const PopupMenuItem(value: 'remove_pl', child: Text('从当前歌单移出')),
+        const PopupMenuItem(value: 'edit', child: Text('编辑信息与封面')),
         const PopupMenuItem(value: 'info', child: Text('音频详情')),
         if (Platform.isWindows)
           const PopupMenuItem(value: 'reveal', child: Text('在资源管理器中显示')),
@@ -265,6 +267,11 @@ class _MusicTabState extends State<MusicTab> {
                 onTap: () => Navigator.pop(ctx, 'remove_pl'),
               ),
             ListTile(
+              leading: const Icon(Icons.edit_outlined),
+              title: const Text('编辑信息与封面'),
+              onTap: () => Navigator.pop(ctx, 'edit'),
+            ),
+            ListTile(
               leading: const Icon(Icons.info_outline_rounded),
               title: const Text('音频详情'),
               onTap: () => Navigator.pop(ctx, 'info'),
@@ -316,6 +323,13 @@ class _MusicTabState extends State<MusicTab> {
       if (mounted) {
         AioToast.show(context, '已从歌单移出');
       }
+    } else if (action == 'edit') {
+      await MediaMetadataEditor.editMusic(
+        context,
+        widget.appState,
+        widget.music,
+        track,
+      );
     } else if (action == 'info') {
       await MusicPlaylistDialogs.showAudioInfoSheet(
         context,

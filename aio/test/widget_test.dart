@@ -10,6 +10,7 @@ import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/theme/frame_pacer.dart';
 import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
+import 'package:aio/core/widgets/desktop_edge_turn_arrows.dart';
 import 'package:aio/core/widgets/stable_safe_area.dart';
 import 'package:aio/core/widgets/windows_title_bar.dart';
 import 'package:aio/features/comic/comic_detail_page.dart';
@@ -1685,5 +1686,63 @@ void main() {
     expect(AioFramePacer.instance.isFallbackTickerActiveForTest, false);
 
     AioFramePacer.instance.resetForTest();
+  });
+
+  testWidgets('DesktopEdgeTurnArrows stay hidden until hovered and fire left/right turn callbacks',
+      (tester) async {
+    var leftTaps = 0;
+    var rightTaps = 0;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AioTheme.dark(),
+        home: Scaffold(
+          body: SizedBox(
+            width: 800,
+            height: 600,
+            child: Stack(
+              children: [
+                const Positioned.fill(child: ColoredBox(color: Colors.black)),
+                DesktopEdgeTurnArrows(
+                  enabled: true,
+                  isDark: true,
+                  onLeftTap: () => leftTaps++,
+                  onRightTap: () => rightTaps++,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    List<double> opacities() => tester
+        .widgetList<AnimatedOpacity>(find.byType(AnimatedOpacity))
+        .map((w) => w.opacity)
+        .toList();
+
+    // Initially both edge arrows are invisible (opacity 0.0)
+    expect(opacities(), [0.0, 0.0]);
+
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: const Offset(400, 300));
+    addTearDown(mouse.removePointer);
+
+    // Move to left edge -> left arrow fades in and handles click
+    await mouse.moveTo(const Offset(24, 300));
+    await tester.pumpAndSettle();
+    expect(opacities(), [1.0, 0.0]);
+    await tester.tap(find.byIcon(Icons.chevron_left_rounded));
+    await tester.pump();
+    expect(leftTaps, 1);
+
+    // Move to right edge -> right arrow fades in and handles click
+    await mouse.moveTo(const Offset(776, 300));
+    await tester.pumpAndSettle();
+    expect(opacities(), [0.0, 1.0]);
+    await tester.tap(find.byIcon(Icons.chevron_right_rounded));
+    await tester.pump();
+    expect(rightTaps, 1);
   });
 }

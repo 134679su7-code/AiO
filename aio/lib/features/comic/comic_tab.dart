@@ -7,6 +7,7 @@ import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/async_cover.dart';
 import 'package:aio/core/widgets/hover_card.dart';
 import 'package:aio/core/widgets/library_welcome_card.dart';
+import 'package:aio/core/widgets/media_metadata_editor.dart';
 import 'package:aio/features/comic/comic_category_dialogs.dart';
 import 'package:aio/features/comic/comic_detail_page.dart';
 import 'package:aio/features/comic/comic_reader_page.dart';
@@ -185,6 +186,11 @@ class _ComicTabState extends State<ComicTab> {
               onTap: () => Navigator.pop(ctx, 'category'),
             ),
             ListTile(
+              leading: const Icon(Icons.edit_outlined),
+              title: const Text('编辑信息与封面'),
+              onTap: () => Navigator.pop(ctx, 'edit'),
+            ),
+            ListTile(
               leading: const Icon(Icons.info_outline_rounded),
               title: const Text('查看详情'),
               onTap: () => Navigator.pop(ctx, 'detail'),
@@ -229,6 +235,8 @@ class _ComicTabState extends State<ComicTab> {
         widget.appState,
         series,
       );
+    } else if (choice == 'edit') {
+      await MediaMetadataEditor.editComic(context, widget.appState, series);
     } else if (choice == 'detail') {
       _openComicDetail(series);
     } else if (choice == 'open') {
@@ -249,6 +257,7 @@ class _ComicTabState extends State<ComicTab> {
       position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx + 1, pos.dy + 1),
       items: [
         const PopupMenuItem(value: 'category', child: Text('加入分类')),
+        const PopupMenuItem(value: 'edit', child: Text('编辑信息与封面')),
         const PopupMenuItem(value: 'detail', child: Text('查看详情')),
         const PopupMenuItem(value: 'open', child: Text('直接阅读')),
         if (Platform.isWindows)
@@ -268,6 +277,8 @@ class _ComicTabState extends State<ComicTab> {
         widget.appState,
         series,
       );
+    } else if (choice == 'edit') {
+      await MediaMetadataEditor.editComic(context, widget.appState, series);
     } else if (choice == 'detail') {
       _openComicDetail(series);
     } else if (choice == 'open') {

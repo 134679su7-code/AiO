@@ -8,6 +8,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'package:aio/core/services/native_pdf_service.dart';
+import 'package:aio/features/novel/novel_session_cache.dart';
+import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
 
@@ -1633,6 +1635,140 @@ class AioAppState extends ChangeNotifier {
   // --- Cover Memory + Disk Cache Helpers ---
 
   Uint8List? peekCover(String key) => _coverCache[key];
+
+  void clearCoverMemoryCache() {
+    _coverCache.clear();
+  }
+
+  /// Evicts both in-memory and disk thumbnail cache entries matching [prefix]
+  /// (e.g. `cms_<id>_`, `nvl_<id>_`, `trk_<id>_`, `art_<id>_`) after a cover/metadata edit.
+  Future<void> invalidateCoverCachePrefix(String prefix) async {
+    final safePrefix = prefix.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+    _coverCache.removeWhere((k, _) => k.startsWith(prefix));
+    final dir = _thumbsDir;
+    if (dir != null && await dir.exists()) {
+      try {
+        await for (final ent in dir.list()) {
+          if (ent is File) {
+            final name = ent.uri.pathSegments.isNotEmpty
+                ? ent.uri.pathSegments.last
+                : ent.path.split(Platform.pathSeparator).last;
+            if (name.startsWith(safePrefix) || name.startsWith(prefix)) {
+              await ent.delete().catchError((_) => ent);
+            }
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
+  Future<bool> updateComicMetadata({
+    required ComicSeries series,
+    required String title,
+    required String author,
+    required String summary,
+    required List<String> tags,
+    required bool mangaRtl,
+    required bool webtoon,
+    Uint8List? coverBytes,
+    String? coverExt,
+    bool clearCover = false,
+  }) async {
+    final root = resolvedLibraryRootPath;
+    if (root.isEmpty) return false;
+    final ok = await rust.updateComicSeriesMetadata(
+      rootPath: root,
+      seriesRelPath: series.relPath,
+      title: title,
+      author: author,
+      summary: summary,
+      tags: tags,
+      mangaRtl: mangaRtl,
+      webtoon: webtoon,
+      coverBytes: coverBytes,
+      coverExt: coverExt,
+      clearCover: clearCover,
+    );
+    if (ok) {
+      await invalidateCoverCachePrefix('cms_${series.id}_');
+      await scanLibrary(silent: true);
+    }
+    return ok;
+  }
+
+  Future<bool> updateEpubMetadata({
+    required NovelItem novel,
+    required String title,
+    required String author,
+    required String description,
+    required List<String> tags,
+    Uint8List? coverBytes,
+    String? coverExt,
+  }) async {
+    final root = resolvedLibraryRootPath;
+    if (root.isEmpty) return false;
+    final ok = await rust.updateEpubMetadata(
+      rootPath: root,
+      absPath: novel.absPath,
+      title: title,
+      author: author,
+      description: description,
+      tags: tags,
+      coverBytes: coverBytes,
+      coverExt: coverExt,
+    );
+    if (ok) {
+      NovelSessionCache.instance.invalidate(novel.absPath);
+      await invalidateCoverCachePrefix('nvl_${novel.id}_');
+      await scanLibrary(silent: true);
+    }
+    return ok;
+  }
+
+  Future<bool> updateMusicMetadata({
+    required MusicTrack track,
+    required String title,
+    required String artist,
+    required String album,
+    int? trackNumber,
+    Uint8List? coverBytes,
+    bool clearCover = false,
+    String? lyricsText,
+    MusicController? music,
+  }) async {
+    final root = resolvedLibraryRootPath;
+    if (root.isEmpty) return false;
+    Future<bool> writeOp() => rust.updateMusicMetadata(
+          rootPath: root,
+          absPath: track.absPath,
+          title: title,
+          artist: artist,
+          album: album,
+          trackNumber: trackNumber,
+          coverBytes: coverBytes,
+          clearCover: clearCover,
+          lyricsText: lyricsText,
+        );
+    Future<void> afterOp() async {
+      await invalidateCoverCachePrefix('trk_${track.id}_');
+      await invalidateCoverCachePrefix('art_${track.id}_');
+      await scanLibrary(silent: true);
+      music?.syncLibraryMetadata(tracks);
+    }
+
+    if (music != null) {
+      return music.runWithReleasedFileHandle(
+        track.id,
+        writeOp,
+        afterAction: afterOp,
+      );
+    }
+    final ok = await writeOp();
+    if (ok) {
+      await afterOp();
+    }
+    return ok;
+  }
 
   File? _diskThumbFile(String key) {
     final dir = _thumbsDir;

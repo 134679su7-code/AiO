@@ -339,12 +339,17 @@ class MusicController extends ChangeNotifier {
     if (_queue.isEmpty || freshTracks.isEmpty) return;
     final byId = {for (final t in freshTracks) t.id: t};
     var changed = false;
+    var activeChanged = false;
     final nextQueue = <MusicTrack>[];
-    String? activeId = currentTrack?.id;
+    final prevActive = currentTrack;
+    final activeId = prevActive?.id;
     for (final old in _queue) {
       final updated = byId[old.id];
       if (updated != null) {
-        if (updated != old) changed = true;
+        if (updated != old) {
+          changed = true;
+          if (old.id == activeId) activeChanged = true;
+        }
         nextQueue.add(updated);
       } else {
         changed = true;
@@ -358,6 +363,76 @@ class MusicController extends ChangeNotifier {
     } else if (activeId != null) {
       final newIdx = _queue.indexWhere((t) => t.id == activeId);
       _currentIndex = newIdx >= 0 ? newIdx : _currentIndex.clamp(0, _queue.length - 1);
+    }
+    if (activeChanged && currentTrack != null) {
+      _loadLyricsAsync(currentTrack!);
+    }
+    _bumpMetaRevision();
+    notifyListeners();
+  }
+
+  /// Safely runs an in-place audio file edit (`lofty` tag/cover write-back).
+  /// If [trackId] is currently loaded in the native audio player (which holds an exclusive
+  /// file lock on Windows), temporarily stops playback to release the OS handle, runs [action],
+  /// then calls [afterAction] (rescan) and seamlessly resumes at the exact prior position.
+  Future<T> runWithReleasedFileHandle<T>(
+    String trackId,
+    Future<T> Function() action, {
+    Future<void> Function()? afterAction,
+  }) async {
+    final isLoadedTarget = currentTrack?.id == trackId && !_pendingLazyLoad;
+    if (!isLoadedTarget) {
+      final res = await action();
+      if (afterAction != null) await afterAction();
+      return res;
+    }
+    final wasPlaying = _isPlaying;
+    final savedPos = _position;
+    try {
+      await _player?.stop();
+      // Give native mpv / Windows media handle a brief moment to close cleanly
+      await Future<void>.delayed(const Duration(milliseconds: 90));
+    } catch (_) {}
+    T result;
+    try {
+      result = await action();
+    } finally {
+      if (afterAction != null) {
+        await afterAction();
+      }
+      final track = currentTrack;
+      if (track != null && track.id == trackId) {
+        await _reloadTrackAtPosition(track, savedPos, autoPlay: wasPlaying);
+      }
+    }
+    return result;
+  }
+
+  Future<void> _reloadTrackAtPosition(
+    MusicTrack track,
+    Duration pos, {
+    required bool autoPlay,
+  }) async {
+    _position = pos;
+    _syncPositionAnchor(pos);
+    _pendingLazyLoad = false;
+    _loadLyricsAsync(track);
+    try {
+      await init();
+      final player = _player;
+      if (player == null) {
+        _pendingLazyLoad = true;
+      } else {
+        await player.setAudioSource(
+          AudioSource.file(track.absPath),
+          initialPosition: pos,
+        );
+        if (autoPlay) {
+          await player.play();
+        }
+      }
+    } catch (_) {
+      _pendingLazyLoad = true;
     }
     _bumpMetaRevision();
     notifyListeners();
