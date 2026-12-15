@@ -4,6 +4,7 @@ use crate::core::util::{
     is_hidden_or_junk, is_inside_root, is_library_transfer_dir, make_stable_id, modified_ms,
     natural_cmp, normalize_rel_path,
 };
+use crate::core::vault;
 use anyhow::{anyhow, Result};
 use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
@@ -12,6 +13,7 @@ use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey, Tag};
 use regex::Regex;
 use std::fs;
+use std::io::Cursor;
 use std::path::Path;
 use std::sync::OnceLock;
 use walkdir::WalkDir;
@@ -138,6 +140,10 @@ fn find_sibling_lrc(audio_path: &Path) -> Option<String> {
         }
     }
     None
+}
+
+pub fn scan_single_track_for_vault(parent: &Path, path: &Path) -> Result<MusicTrack> {
+    parse_track(parent, parent, path)
 }
 
 fn parse_track(library_root: &Path, music_root: &Path, path: &Path) -> Result<MusicTrack> {
@@ -275,6 +281,30 @@ fn parse_track(library_root: &Path, music_root: &Path, path: &Path) -> Result<Mu
 }
 
 pub fn get_track_cover_bytes(abs_path: &str, folder_cover_path: Option<String>) -> Result<Option<Vec<u8>>> {
+    if vault::is_vault_uri(abs_path) {
+        // 1. User-edited or sidecar encrypted vault cover takes priority
+        if let Some(ref cover) = folder_cover_path {
+            if vault::is_vault_uri(cover) {
+                if let Ok(bytes) = vault::read_vault_blob_bytes(cover) {
+                    return Ok(Some(crate::core::avif::decode_avif_to_bmp_if_needed(bytes)?));
+                }
+            }
+        }
+        // 2. Embedded artwork inside encrypted audio blob
+        if let Ok(raw_audio) = vault::read_vault_blob_bytes(abs_path) {
+            if let Ok(probe) = Probe::new(Cursor::new(raw_audio)).guess_file_type() {
+                if let Ok(tagged) = probe.read() {
+                    for tag in tagged.tags() {
+                        if let Some(pic) = tag.pictures().first() {
+                            let bytes = pic.data().to_vec();
+                            return Ok(Some(crate::core::avif::decode_avif_to_bmp_if_needed(bytes)?));
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(None);
+    }
     let path = Path::new(abs_path);
     if let Ok(probe) = Probe::open(path) {
         if let Ok(tagged) = probe.read() {
@@ -296,17 +326,69 @@ pub fn get_track_cover_bytes(abs_path: &str, folder_cover_path: Option<String>) 
     Ok(None)
 }
 
-pub fn load_lyrics(abs_path: &str, lrc_path: Option<String>) -> Result<Vec<LrcLine>> {
-    if let Some(lrc) = lrc_path {
-        let p = Path::new(&lrc);
-        if p.is_file() {
-            let bytes = fs::read(p)?;
-            let text = decode_text_bytes(&bytes);
-            let parsed = parse_lrc_text(&text);
+fn extract_lyrics_from_tagged_file(tagged: &lofty::file::TaggedFile) -> Option<Vec<LrcLine>> {
+    for tag in tagged.tags() {
+        if let Some(item) = tag.get_string(&ItemKey::Lyrics) {
+            let parsed = parse_lrc_text(item);
             if !parsed.is_empty() {
-                return Ok(parsed);
+                return Some(parsed);
             }
         }
+        for item in tag.items() {
+            let is_lyric_key = match item.key() {
+                ItemKey::Lyrics => true,
+                ItemKey::Unknown(k) => matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "lyrics" | "unsyncedlyrics" | "syncedlyrics" | "lyric" | "uslt" | "©lyr"
+                ),
+                _ => false,
+            };
+            if is_lyric_key {
+                if let Some(raw) = item.value().text() {
+                    let parsed = parse_lrc_text(raw);
+                    if !parsed.is_empty() {
+                        return Some(parsed);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn load_lyrics(abs_path: &str, lrc_path: Option<String>) -> Result<Vec<LrcLine>> {
+    if let Some(lrc) = lrc_path {
+        if vault::is_vault_uri(&lrc) {
+            if let Ok(bytes) = vault::read_vault_blob_bytes(&lrc) {
+                let text = decode_text_bytes(&bytes);
+                let parsed = parse_lrc_text(&text);
+                if !parsed.is_empty() {
+                    return Ok(parsed);
+                }
+            }
+        } else {
+            let p = Path::new(&lrc);
+            if p.is_file() {
+                let bytes = fs::read(p)?;
+                let text = decode_text_bytes(&bytes);
+                let parsed = parse_lrc_text(&text);
+                if !parsed.is_empty() {
+                    return Ok(parsed);
+                }
+            }
+        }
+    }
+    if vault::is_vault_uri(abs_path) {
+        if let Ok(raw_audio) = vault::read_vault_blob_bytes(abs_path) {
+            if let Ok(probe) = Probe::new(Cursor::new(raw_audio)).guess_file_type() {
+                if let Ok(tagged) = probe.read() {
+                    if let Some(parsed) = extract_lyrics_from_tagged_file(&tagged) {
+                        return Ok(parsed);
+                    }
+                }
+            }
+        }
+        return Ok(Vec::new());
     }
     // Check sibling .lrc dynamically even if added after scan
     let path = Path::new(abs_path);
@@ -324,31 +406,8 @@ pub fn load_lyrics(abs_path: &str, lrc_path: Option<String>) -> Result<Vec<LrcLi
     }
     if let Ok(probe) = Probe::open(path) {
         if let Ok(tagged) = probe.read() {
-            for tag in tagged.tags() {
-                if let Some(item) = tag.get_string(&ItemKey::Lyrics) {
-                    let parsed = parse_lrc_text(item);
-                    if !parsed.is_empty() {
-                        return Ok(parsed);
-                    }
-                }
-                for item in tag.items() {
-                    let is_lyric_key = match item.key() {
-                        ItemKey::Lyrics => true,
-                        ItemKey::Unknown(k) => matches!(
-                            k.to_ascii_lowercase().as_str(),
-                            "lyrics" | "unsyncedlyrics" | "syncedlyrics" | "lyric" | "uslt" | "©lyr"
-                        ),
-                        _ => false,
-                    };
-                    if is_lyric_key {
-                        if let Some(raw) = item.value().text() {
-                            let parsed = parse_lrc_text(raw);
-                            if !parsed.is_empty() {
-                                return Ok(parsed);
-                            }
-                        }
-                    }
-                }
+            if let Some(parsed) = extract_lyrics_from_tagged_file(&tagged) {
+                return Ok(parsed);
             }
         }
     }
@@ -467,11 +526,31 @@ pub fn parse_lrc_text(raw: &str) -> Vec<LrcLine> {
 
 pub fn read_raw_lyrics_text(abs_path: &str, lrc_path: Option<String>) -> Result<String> {
     if let Some(lrc) = lrc_path {
-        let p = Path::new(&lrc);
-        if p.is_file() {
-            let bytes = fs::read(p)?;
-            return Ok(decode_text_bytes(&bytes));
+        if vault::is_vault_uri(&lrc) {
+            if let Ok(bytes) = vault::read_vault_blob_bytes(&lrc) {
+                return Ok(decode_text_bytes(&bytes));
+            }
+        } else {
+            let p = Path::new(&lrc);
+            if p.is_file() {
+                let bytes = fs::read(p)?;
+                return Ok(decode_text_bytes(&bytes));
+            }
         }
+    }
+    if vault::is_vault_uri(abs_path) {
+        if let Ok(raw_audio) = vault::read_vault_blob_bytes(abs_path) {
+            if let Ok(probe) = Probe::new(Cursor::new(raw_audio)).guess_file_type() {
+                if let Ok(tagged) = probe.read() {
+                    for tag in tagged.tags() {
+                        if let Some(item) = tag.get_string(&ItemKey::Lyrics) {
+                            return Ok(item.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(String::new());
     }
     let path = Path::new(abs_path);
     if let Some(live_lrc) = find_sibling_lrc(path) {

@@ -9,15 +9,18 @@ import 'package:aio/core/widgets/aio_brand_icon.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/library_welcome_card.dart';
 import 'package:aio/features/music/floating_lyrics_service.dart';
+import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/sync/sync_panel.dart';
 import 'package:aio/features/update/update_banner.dart';
 import 'package:aio/features/update/update_controller.dart';
+import 'package:aio/features/vault/vault_ui.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
 
 class SettingsTab extends StatefulWidget {
   final AioAppState appState;
+  final MusicController? music;
   final SyncController sync;
   final UpdateController updater;
   final Widget? mobileStatusBadge;
@@ -25,6 +28,7 @@ class SettingsTab extends StatefulWidget {
   const SettingsTab({
     super.key,
     required this.appState,
+    this.music,
     required this.sync,
     required this.updater,
     this.mobileStatusBadge,
@@ -528,7 +532,7 @@ class _SettingsTabState extends State<SettingsTab> {
                             Text(
                               state.library == null
                                   ? 'Music · Novels · Comics'
-                                  : '${state.tracks.length} 音乐 · ${state.novels.length} 图书 · ${state.comics.length} 漫画',
+                                  : '${state.publicTracks.length} 音乐 · ${state.publicNovels.length} 图书 · ${state.publicComics.length} 漫画',
                               style: TextStyle(
                                 fontSize: 12.5,
                                 color: scheme.onSurfaceVariant,
@@ -614,6 +618,8 @@ class _SettingsTabState extends State<SettingsTab> {
                     ],
                   ),
                 ),
+                const SizedBox(height: 12),
+                VaultSettingsCard(appState: state, music: widget.music),
 
                 const SizedBox(height: 22),
 

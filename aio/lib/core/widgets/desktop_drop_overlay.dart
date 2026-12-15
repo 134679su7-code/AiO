@@ -101,6 +101,13 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
       return;
     }
 
+    // 1b. State-driven Vault Import: when Local Encrypted Vault is unlocked, ALL dropped
+    // media files/folders encrypt straight into `.aio_vault/` and NEVER touch Public Library!
+    if (widget.appState.isVaultUnlocked) {
+      await _processVaultDrop(paths);
+      return;
+    }
+
     // 2. Inspect dropped items via Rust
     DropInspectResult preview;
     try {
@@ -246,15 +253,111 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
     }
   }
 
+  Future<void> _processVaultDrop(List<String> paths) async {
+    DropInspectResult preview;
+    try {
+      preview = await rust.classifyDroppedPaths(paths: paths);
+    } catch (e) {
+      if (mounted) {
+        AioToast.show(
+          context,
+          '无法读取拖入内容：$e',
+          tone: AioToastTone.error,
+          duration: const Duration(milliseconds: 2800),
+        );
+      }
+      return;
+    }
+    if (!mounted) return;
+
+    final totalRecognized =
+        preview.musicCount + preview.novelCount + preview.comicCount;
+    if (totalRecognized == 0) {
+      AioToast.show(
+        context,
+        '未识别到可加密导入隐私空间的图书、漫画或音乐',
+        tone: AioToastTone.warning,
+      );
+      return;
+    }
+
+    final behavior = widget.appState.device.desktopDropBehavior;
+    bool moveFiles;
+    if (behavior == 'copy') {
+      moveFiles = false;
+    } else if (behavior == 'move') {
+      moveFiles = true;
+    } else {
+      final choice = await _showDropChoiceDialog(
+        preview,
+        canQuickDrop: false,
+        forVault: true,
+      );
+      if (choice == null) return;
+      moveFiles = choice.moveFiles;
+      if (choice.remember) {
+        await widget.appState.updateDevice(
+          widget.appState.device.copyWith(
+            desktopDropBehavior: moveFiles ? 'move' : 'copy',
+          ),
+        );
+      }
+    }
+
+    setState(() => _importing = true);
+    try {
+      final summary = await widget.appState.importPathsToVault(
+        paths,
+        moveFiles: moveFiles,
+      );
+      if (mounted) {
+        final parts = <String>[];
+        if (summary.importedMusic > 0) parts.add('${summary.importedMusic} 项音乐');
+        if (summary.importedNovels > 0) parts.add('${summary.importedNovels} 项图书');
+        if (summary.importedComics > 0) parts.add('${summary.importedComics} 项漫画');
+        final verb = moveFiles ? '移动并加密导入' : '加密导入';
+        AioToast.show(
+          context,
+          parts.isEmpty ? '未导入任何新项目' : '已$verb隐私空间：${parts.join(' · ')}',
+          tone: parts.isEmpty ? AioToastTone.neutral : AioToastTone.success,
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        AioToast.show(
+          context,
+          '隐私导入失败：$e',
+          tone: AioToastTone.error,
+          duration: const Duration(milliseconds: 2800),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _importing = false);
+    }
+  }
+
   Future<_DropChoice?> _showDropChoiceDialog(
     DropInspectResult preview, {
     required bool canQuickDrop,
+    bool forVault = false,
   }) async {
     bool remember = true;
     final parts = <String>[];
-    if (preview.novelCount > 0) parts.add('${preview.novelCount} 项图书 → Novels/');
-    if (preview.comicCount > 0) parts.add('${preview.comicCount} 项漫画 → Comics/');
-    if (preview.musicCount > 0) parts.add('${preview.musicCount} 项音乐 → Music/');
+    if (preview.novelCount > 0) {
+      parts.add(forVault
+          ? '${preview.novelCount} 项图书 → 隐私空间（加密）'
+          : '${preview.novelCount} 项图书 → Novels/');
+    }
+    if (preview.comicCount > 0) {
+      parts.add(forVault
+          ? '${preview.comicCount} 项漫画 → 隐私空间（加密）'
+          : '${preview.comicCount} 项漫画 → Comics/');
+    }
+    if (preview.musicCount > 0) {
+      parts.add(forVault
+          ? '${preview.musicCount} 项音乐 → 隐私空间（加密）'
+          : '${preview.musicCount} 项音乐 → Music/');
+    }
 
     return showDialog<_DropChoice>(
       context: context,
@@ -263,11 +366,17 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
           final scheme = Theme.of(ctx).colorScheme;
           return AlertDialog(
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-            title: const Row(
+            title: Row(
               children: [
-                AioBrandIcon(size: 22),
-                SizedBox(width: 10),
-                Text('导入到本地媒体库', style: TextStyle(fontSize: 18)),
+                if (forVault)
+                  const Icon(Icons.lock_open_rounded, size: 22, color: Color(0xFFFF9F0A))
+                else
+                  const AioBrandIcon(size: 22),
+                const SizedBox(width: 10),
+                Text(
+                  forVault ? '加密导入隐私空间（不同步）' : '导入到本地媒体库',
+                  style: const TextStyle(fontSize: 18),
+                ),
               ],
             ),
             content: ConstrainedBox(
@@ -384,6 +493,8 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
     if (!Platform.isWindows) return widget.child;
     final scheme = Theme.of(context).colorScheme;
     final hasRoot = widget.appState.device.libraryRootPath.isNotEmpty;
+    final inVault = widget.appState.isVaultUnlocked;
+    final accent = inVault ? const Color(0xFFFF9F0A) : const Color(0xFF0A84FF);
 
     return Stack(
       children: [
@@ -401,33 +512,39 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
                     decoration: BoxDecoration(
                       borderRadius: BorderRadius.circular(24),
                       border: Border.all(
-                        color: const Color(0xFF0A84FF),
+                        color: accent,
                         width: 2.2,
                       ),
-                      color: const Color(0xFF0A84FF).withValues(alpha: 0.06),
+                      color: accent.withValues(alpha: 0.06),
                     ),
                     child: Center(
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           if (_importing)
-                            const SizedBox(
+                            SizedBox(
                               width: 36,
                               height: 36,
                               child: CircularProgressIndicator(
                                 strokeWidth: 2.5,
-                                color: Color(0xFF0A84FF),
+                                color: accent,
                               ),
                             )
+                          else if (inVault)
+                            Icon(Icons.lock_open_rounded, size: 46, color: accent)
                           else
                             const AioBrandIcon(size: 46),
                           const SizedBox(height: 16),
                           Text(
                             _importing
-                                ? '正在整理归位到本地目录…'
-                                : (hasRoot
-                                    ? '松手导入书库或跨设备互传'
-                                    : '松手将此文件夹设为 AiO 本地目录'),
+                                ? (inVault
+                                    ? '正在加密写入本机隐私空间…'
+                                    : '正在整理归位到本地目录…')
+                                : (inVault
+                                    ? '松手加密导入本机隐私空间'
+                                    : (hasRoot
+                                        ? '松手导入书库或跨设备互传'
+                                        : '松手将此文件夹设为 AiO 本地目录')),
                             style: const TextStyle(
                               fontSize: 18,
                               fontWeight: FontWeight.w600,
@@ -436,8 +553,12 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
                           const SizedBox(height: 6),
                           Text(
                             _importing
-                                ? '原文件结构保持开放透明'
-                                : '自动识别音乐 / 图书 / 漫画入库 · 其他文件自动唤起 AiO 互传',
+                                ? (inVault
+                                    ? '不经过公开书库，绝不触发跨端同步'
+                                    : '原文件结构保持开放透明')
+                                : (inVault
+                                    ? '自动加密保存图书 / 漫画 / 音乐 · 仅本机可见，不参与同步'
+                                    : '自动识别音乐 / 图书 / 漫画入库 · 其他文件自动唤起 AiO 互传'),
                             style: TextStyle(
                               fontSize: 13.5,
                               color: scheme.onSurfaceVariant,

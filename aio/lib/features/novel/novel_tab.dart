@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/services/native_pdf_service.dart';
 import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/async_cover.dart';
 import 'package:aio/core/widgets/hover_card.dart';
 import 'package:aio/core/widgets/library_welcome_card.dart';
@@ -129,7 +130,25 @@ class _NovelTabState extends State<NovelTab> {
     }
   }
 
+  Future<void> _exportVaultNovel(NovelItem novel) async {
+    try {
+      await widget.appState.exportVaultItemToPublic('novel', novel.id);
+      if (mounted) {
+        AioToast.show(
+          context,
+          '已将《${novel.title}》移出到公开书库',
+          tone: AioToastTone.success,
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        AioToast.show(context, '移出失败：$e', tone: AioToastTone.error);
+      }
+    }
+  }
+
   Future<void> _showMobileActionSheet(NovelItem novel) async {
+    final isVault = novel.absPath.startsWith('aiov://');
     final choice = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
@@ -158,7 +177,13 @@ class _NovelTabState extends State<NovelTab> {
               title: const Text('直接阅读'),
               onTap: () => Navigator.pop(ctx, 'open'),
             ),
-            if (Platform.isWindows)
+            if (isVault)
+              ListTile(
+                leading: const Icon(Icons.drive_file_move_rtl_outlined),
+                title: const Text('移出到公开书库'),
+                onTap: () => Navigator.pop(ctx, 'export_public'),
+              ),
+            if (Platform.isWindows && !isVault)
               ListTile(
                 leading: const Icon(Icons.folder_open_rounded),
                 title: const Text('在资源管理器中显示'),
@@ -170,7 +195,7 @@ class _NovelTabState extends State<NovelTab> {
                 color: Theme.of(ctx).colorScheme.error,
               ),
               title: Text(
-                '删除本地文件',
+                isVault ? '从隐私空间删除' : '删除本地文件',
                 style: TextStyle(color: Theme.of(ctx).colorScheme.error),
               ),
               onTap: () => Navigator.pop(ctx, 'delete'),
@@ -193,6 +218,8 @@ class _NovelTabState extends State<NovelTab> {
       _openNovelDetail(novel);
     } else if (choice == 'open') {
       _openNovelReader(novel);
+    } else if (choice == 'export_public') {
+      await _exportVaultNovel(novel);
     } else if (choice == 'reveal') {
       await widget.appState.revealInExplorer(novel.absPath);
     } else if (choice == 'delete') {
@@ -201,14 +228,17 @@ class _NovelTabState extends State<NovelTab> {
   }
 
   Future<void> _confirmDelete(NovelItem novel) async {
+    final isVault = novel.absPath.startsWith('aiov://');
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('删除图书？'),
+        title: Text(isVault ? '从隐私空间删除？' : '删除图书？'),
         content: Text(
-          widget.appState.global.useLocalTrash
-              ? '将把「${novel.title}」移入本地 .trash 回收缓冲。'
-              : '将永久删除本地文件「${novel.relPath}」。',
+          isVault
+              ? '将永久删除隐私空间中的加密图书「${novel.title}」，无法恢复。'
+              : (widget.appState.global.useLocalTrash
+                  ? '将把「${novel.title}」移入本地 .trash 回收缓冲。'
+                  : '将永久删除本地文件「${novel.relPath}」。'),
         ),
         actions: [
           TextButton(
@@ -223,11 +253,16 @@ class _NovelTabState extends State<NovelTab> {
       ),
     );
     if (ok == true) {
-      await widget.appState.deleteItem(novel.absPath);
+      if (isVault) {
+        await widget.appState.deleteVaultItem('novel', novel.id);
+      } else {
+        await widget.appState.deleteItem(novel.absPath);
+      }
     }
   }
 
   Future<void> _showContextMenu(NovelItem novel, Offset pos) async {
+    final isVault = novel.absPath.startsWith('aiov://');
     final choice = await showMenu<String>(
       context: context,
       position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx + 1, pos.dy + 1),
@@ -237,9 +272,14 @@ class _NovelTabState extends State<NovelTab> {
           const PopupMenuItem(value: 'edit', child: Text('编辑信息与封面')),
         const PopupMenuItem(value: 'detail', child: Text('查看详情')),
         const PopupMenuItem(value: 'open', child: Text('直接阅读')),
-        if (Platform.isWindows)
+        if (isVault)
+          const PopupMenuItem(value: 'export_public', child: Text('移出到公开书库')),
+        if (Platform.isWindows && !isVault)
           const PopupMenuItem(value: 'reveal', child: Text('在资源管理器中显示')),
-        const PopupMenuItem(value: 'delete', child: Text('删除本地文件')),
+        PopupMenuItem(
+          value: 'delete',
+          child: Text(isVault ? '从隐私空间删除' : '删除本地文件'),
+        ),
       ],
     );
     if (!mounted) return;
@@ -255,6 +295,8 @@ class _NovelTabState extends State<NovelTab> {
       _openNovelDetail(novel);
     } else if (choice == 'open') {
       _openNovelReader(novel);
+    } else if (choice == 'export_public') {
+      await _exportVaultNovel(novel);
     } else if (choice == 'reveal') {
       await widget.appState.revealInExplorer(novel.absPath);
     } else if (choice == 'delete') {
@@ -674,7 +716,7 @@ class _NovelTabState extends State<NovelTab> {
                     ],
                   ),
                 ),
-              if (pendingOffline.isNotEmpty) ...[
+              if (pendingOffline.isNotEmpty && !widget.appState.isVaultUnlocked) ...[
                 const SizedBox(height: 8),
                 PendingOfflineBanner(
                   sync: widget.sync,
@@ -811,11 +853,12 @@ class _NovelTabState extends State<NovelTab> {
               ),
             ),
             const SizedBox(height: 4),
-            PendingOfflineBanner(
-              sync: widget.sync,
-              category: 'novel',
-              categoryLabel: '图书',
-            ),
+            if (!widget.appState.isVaultUnlocked)
+              PendingOfflineBanner(
+                sync: widget.sync,
+                category: 'novel',
+                categoryLabel: '图书',
+              ),
             Expanded(
               child: switch (_view) {
                 _NovelView.recent => _buildGrid(sortedNovels),

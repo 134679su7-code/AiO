@@ -294,6 +294,57 @@ class WindowChrome {
     }
   }
 
+  /// Seals the active 32-byte vault DataKey via OS hardware/user credential protection
+  /// (Windows DPAPI or Android Keystore AES/GCM) so an unlocked vault survives OS process kills.
+  static Future<Uint8List?> sealVaultSession(Uint8List rawKey) async {
+    try {
+      if (Platform.isWindows) {
+        ensureInitialized();
+        return await _channel.invokeMethod<Uint8List>(
+          'sealVaultSession',
+          rawKey,
+        );
+      } else if (Platform.isAndroid) {
+        return await _androidChannel.invokeMethod<Uint8List>(
+          'sealVaultSession',
+          rawKey,
+        );
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Unseals the OS-protected vault session blob back to the 32-byte DataKey on restart.
+  static Future<Uint8List?> unsealVaultSession(Uint8List sealed) async {
+    try {
+      if (Platform.isWindows) {
+        ensureInitialized();
+        return await _channel.invokeMethod<Uint8List>(
+          'unsealVaultSession',
+          sealed,
+        );
+      } else if (Platform.isAndroid) {
+        return await _androidChannel.invokeMethod<Uint8List>(
+          'unsealVaultSession',
+          sealed,
+        );
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Destroys the OS Keystore alias (Android) when the user explicitly clicks 「锁定」.
+  static Future<void> clearVaultSession() async {
+    try {
+      if (Platform.isWindows) {
+        ensureInitialized();
+        await _channel.invokeMethod<void>('clearVaultSession');
+      } else if (Platform.isAndroid) {
+        await _androidChannel.invokeMethod<void>('clearVaultSession');
+      }
+    } catch (_) {}
+  }
+
   static Future<bool> launchWindowsUpdater({
     required String scriptPath,
     required String jobFile,

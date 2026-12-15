@@ -28,6 +28,7 @@ import 'package:aio/features/sync/sync_queue_sheet.dart';
 import 'package:aio/features/sync/sync_ring_button.dart';
 import 'package:aio/features/update/update_banner.dart';
 import 'package:aio/features/update/update_controller.dart';
+import 'package:aio/features/vault/vault_ui.dart';
 import 'package:aio/src/rust/api/models.dart';
 import 'package:aio/src/rust/api/sync.dart';
 
@@ -1744,5 +1745,107 @@ void main() {
     await tester.tap(find.byIcon(Icons.chevron_right_rounded));
     await tester.pump();
     expect(rightTaps, 1);
+  });
+
+  test('VaultPassphraseParser intercepts only single-line :: commands and never Markdown # or multi-line text', () {
+    expect(VaultPassphraseParser.extractUnlockPassphrase('::mySecret123'), 'mySecret123');
+    expect(VaultPassphraseParser.extractUnlockPassphrase('  ::pass 42  '), 'pass 42');
+    expect(VaultPassphraseParser.extractUnlockPassphrase('::'), isNull);
+    expect(VaultPassphraseParser.extractUnlockPassphrase('::   '), isNull);
+    expect(VaultPassphraseParser.extractUnlockPassphrase('# Markdown Heading'), isNull);
+    expect(VaultPassphraseParser.extractUnlockPassphrase('## Subheading'), isNull);
+    expect(VaultPassphraseParser.extractUnlockPassphrase('::line1\nline2'), isNull);
+    expect(VaultPassphraseParser.extractUnlockPassphrase('::line1\r\nline2'), isNull);
+    expect(VaultPassphraseParser.extractUnlockPassphrase('https://example.com'), isNull);
+    expect(VaultPassphraseParser.extractUnlockPassphrase('hello ::world'), isNull);
+  });
+
+  test('AioAppState strictly isolates Vault items and progress from Public Library & Global Sync Bundle', () async {
+    final state = AioAppState();
+    final pubNovel = NovelItem(
+      id: 'nvl_public_1',
+      relPath: 'Novels/Public.epub',
+      absPath: '/lib/Novels/Public.epub',
+      folder: '',
+      title: 'Public Book',
+      author: 'Author A',
+      format: 'epub',
+      coverPath: null,
+      hasEmbeddedCover: false,
+      sizeBytes: BigInt.from(1024),
+      modifiedMs: 1000,
+    );
+    final vaultNovel = NovelItem(
+      id: 'vnvl_secret_1',
+      relPath: 'Vault/Novels/Secret.epub',
+      absPath: 'aiov://deadbeef1234',
+      folder: '',
+      title: 'Secret Book',
+      author: 'Author B',
+      format: 'epub',
+      coverPath: null,
+      hasEmbeddedCover: false,
+      sizeBytes: BigInt.from(2048),
+      modifiedMs: 2000,
+    );
+    state.library = LibraryScanResult(
+      rootPath: '/lib',
+      hasSentinel: true,
+      tracks: const [],
+      novels: [pubNovel],
+      comics: const [],
+      scannedAtMs: 1000,
+    );
+    state.vaultLibrary = LibraryScanResult(
+      rootPath: '/lib',
+      hasSentinel: true,
+      tracks: const [],
+      novels: [vaultNovel],
+      comics: const [],
+      scannedAtMs: 2000,
+    );
+
+    // Locked -> ONLY Public items visible
+    state.isVaultUnlocked = false;
+    expect(state.novels.map((n) => n.id).toList(), ['nvl_public_1']);
+    await state.saveNovelProgress(
+      'nvl_public_1',
+      chapterIndex: 2,
+      scrollRatio: 0.5,
+      charOffset: 100,
+      totalChapters: 10,
+    );
+
+    // Unlocked -> ONLY Vault items visible; saving progress/favorites must NEVER leak to Global Sync Bundle
+    state.isVaultUnlocked = true;
+    expect(state.novels.map((n) => n.id).toList(), ['vnvl_secret_1']);
+    expect(state.publicNovels.map((n) => n.id).toList(), ['nvl_public_1']);
+    expect(state.novelProgress.containsKey('nvl_public_1'), isFalse);
+
+    var globalSyncTriggered = false;
+    state.onGlobalStateChanged = () => globalSyncTriggered = true;
+
+    await state.saveNovelProgress(
+      'vnvl_secret_1',
+      chapterIndex: 5,
+      scrollRatio: 0.8,
+      charOffset: 400,
+      totalChapters: 12,
+    );
+    await state.toggleFavoriteTrack('vtrk_secret_track');
+    expect(globalSyncTriggered, isFalse);
+    expect(state.novelProgress['vnvl_secret_1']?.chapterIndex, 5);
+    expect(state.isFavoriteTrack('vtrk_secret_track'), isTrue);
+
+    final syncBundle = state.exportGlobalSyncBundleJson();
+    expect(syncBundle.contains('nvl_public_1'), isTrue);
+    expect(syncBundle.contains('vnvl_secret_1'), isFalse);
+    expect(syncBundle.contains('vtrk_secret_track'), isFalse);
+
+    // Switching back to Locked restores public state untouched
+    state.isVaultUnlocked = false;
+    expect(state.novels.map((n) => n.id).toList(), ['nvl_public_1']);
+    expect(state.novelProgress['nvl_public_1']?.chapterIndex, 2);
+    expect(state.isFavoriteTrack('vtrk_secret_track'), isFalse);
   });
 }

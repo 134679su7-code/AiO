@@ -11,6 +11,7 @@ use std::path::Path;
 #[flutter_rust_bridge::frb(init)]
 pub fn init_app() {
     flutter_rust_bridge::setup_default_user_utils();
+    crate::core::vault::cleanup_stale_temp_pdfs();
 }
 
 /// Ensures standard Music/, Novels/, Comics/ folders and `.sync-root` sentinel exist.

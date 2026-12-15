@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 
+import 'package:aio/src/rust/api/vault.dart' as rust_vault;
+
 class PdfDocInfo {
   final int pageCount;
   final double firstWidth;
@@ -45,8 +47,20 @@ class NativePdfService {
   final LinkedHashMap<String, PdfDocInfo> _infoCache = LinkedHashMap();
   final LinkedHashMap<String, PdfRenderedPage> _pageCache = LinkedHashMap();
   final Map<String, Future<PdfRenderedPage?>> _inFlight = {};
+  final Map<String, String> _vaultTempPaths = {};
 
   bool get isSupported => Platform.isAndroid || Platform.isWindows;
+
+  Future<String> _resolveNativePath(String absPath) async {
+    if (!absPath.startsWith('aiov://')) return absPath;
+    final cached = _vaultTempPaths[absPath];
+    if (cached != null && File(cached).existsSync()) {
+      return cached;
+    }
+    final real = await rust_vault.vaultMaterializeTempPdf(blobUri: absPath);
+    _vaultTempPaths[absPath] = real;
+    return real;
+  }
 
   int _bucketWidth(int rawWidth) {
     final clamped = rawWidth.clamp(200, 2400);
@@ -65,9 +79,10 @@ class NativePdfService {
     if (!isSupported) {
       return const PdfDocInfo(pageCount: 0, firstWidth: 595, firstHeight: 842);
     }
+    final realPath = await _resolveNativePath(absPath);
     final raw = await _channel.invokeMapMethod<String, dynamic>(
       'getInfo',
-      {'path': absPath},
+      {'path': realPath},
     );
     final info = PdfDocInfo(
       pageCount: (raw?['pageCount'] as num?)?.toInt() ?? 0,
@@ -118,10 +133,11 @@ class NativePdfService {
     String key,
   ) async {
     try {
+      final realPath = await _resolveNativePath(absPath);
       final raw = await _channel.invokeMapMethod<String, dynamic>(
         'renderPage',
         {
-          'path': absPath,
+          'path': realPath,
           'pageIndex': pageIndex,
           'width': widthPx,
         },
@@ -153,5 +169,12 @@ class NativePdfService {
   void evictDocument(String absPath) {
     _infoCache.remove(absPath);
     _pageCache.removeWhere((k, _) => k.startsWith('$absPath|'));
+    _vaultTempPaths.remove(absPath);
+  }
+
+  void clearVaultCaches() {
+    _vaultTempPaths.clear();
+    _infoCache.removeWhere((k, _) => k.startsWith('aiov://'));
+    _pageCache.removeWhere((k, _) => k.startsWith('aiov://'));
   }
 }

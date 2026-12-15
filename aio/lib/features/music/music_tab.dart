@@ -193,6 +193,7 @@ class _MusicTabState extends State<MusicTab> {
     String? insidePlaylistId,
   }) async {
     final isFav = widget.appState.isFavoriteTrack(track.id);
+    final isVault = track.absPath.startsWith('aiov://');
     final choice = await showMenu<String>(
       context: context,
       position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx + 1, pos.dy + 1),
@@ -207,9 +208,14 @@ class _MusicTabState extends State<MusicTab> {
           const PopupMenuItem(value: 'remove_pl', child: Text('从当前歌单移出')),
         const PopupMenuItem(value: 'edit', child: Text('编辑信息与封面')),
         const PopupMenuItem(value: 'info', child: Text('音频详情')),
-        if (Platform.isWindows)
+        if (isVault)
+          const PopupMenuItem(value: 'export_public', child: Text('移出到公开书库')),
+        if (Platform.isWindows && !isVault)
           const PopupMenuItem(value: 'reveal', child: Text('在资源管理器中显示')),
-        const PopupMenuItem(value: 'delete', child: Text('删除本地文件')),
+        PopupMenuItem(
+          value: 'delete',
+          child: Text(isVault ? '从隐私空间删除' : '删除本地文件'),
+        ),
       ],
     );
     if (!mounted || choice == null) return;
@@ -221,6 +227,7 @@ class _MusicTabState extends State<MusicTab> {
     String? insidePlaylistId,
   }) async {
     final isFav = widget.appState.isFavoriteTrack(track.id);
+    final isVault = track.absPath.startsWith('aiov://');
     final choice = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
@@ -276,7 +283,13 @@ class _MusicTabState extends State<MusicTab> {
               title: const Text('音频详情'),
               onTap: () => Navigator.pop(ctx, 'info'),
             ),
-            if (Platform.isWindows)
+            if (isVault)
+              ListTile(
+                leading: const Icon(Icons.drive_file_move_rtl_outlined),
+                title: const Text('移出到公开书库'),
+                onTap: () => Navigator.pop(ctx, 'export_public'),
+              ),
+            if (Platform.isWindows && !isVault)
               ListTile(
                 leading: const Icon(Icons.folder_open_outlined),
                 title: const Text('在资源管理器中显示'),
@@ -288,7 +301,7 @@ class _MusicTabState extends State<MusicTab> {
                 color: Theme.of(ctx).colorScheme.error,
               ),
               title: Text(
-                '删除本地文件',
+                isVault ? '从隐私空间删除' : '删除本地文件',
                 style: TextStyle(color: Theme.of(ctx).colorScheme.error),
               ),
               onTap: () => Navigator.pop(ctx, 'delete'),
@@ -337,6 +350,25 @@ class _MusicTabState extends State<MusicTab> {
         hasLoadedLyrics: widget.music.currentTrack?.id == track.id &&
             widget.music.lyrics.isNotEmpty,
       );
+    } else if (action == 'export_public') {
+      try {
+        await widget.appState.exportVaultItemToPublic(
+          'music',
+          track.id,
+          music: widget.music,
+        );
+        if (mounted) {
+          AioToast.show(
+            context,
+            '已将「${track.title}」移出到公开书库',
+            tone: AioToastTone.success,
+          );
+        }
+      } catch (e) {
+        if (mounted) {
+          AioToast.show(context, '移出失败：$e', tone: AioToastTone.error);
+        }
+      }
     } else if (action == 'reveal') {
       await widget.appState.revealInExplorer(track.absPath);
     } else if (action == 'delete') {
@@ -345,14 +377,17 @@ class _MusicTabState extends State<MusicTab> {
   }
 
   Future<void> _confirmDeleteTrack(MusicTrack track) async {
+    final isVault = track.absPath.startsWith('aiov://');
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('删除曲目？'),
+        title: Text(isVault ? '从隐私空间删除？' : '删除曲目？'),
         content: Text(
-          widget.appState.global.useLocalTrash
-              ? '将把「${track.title}」移入本地回收站。'
-              : '将永久删除本地文件「${track.relPath}」，此操作不可撤销。',
+          isVault
+              ? '将永久删除隐私空间中的加密曲目「${track.title}」，无法恢复。'
+              : (widget.appState.global.useLocalTrash
+                  ? '将把「${track.title}」移入本地回收站。'
+                  : '将永久删除本地文件「${track.relPath}」，此操作不可撤销。'),
         ),
         actions: [
           TextButton(
@@ -371,7 +406,13 @@ class _MusicTabState extends State<MusicTab> {
       ),
     );
     if (ok == true) {
-      final deleted = await widget.appState.deleteItem(track.absPath);
+      final deleted = isVault
+          ? await widget.appState.deleteVaultItem(
+              'music',
+              track.id,
+              music: widget.music,
+            )
+          : await widget.appState.deleteItem(track.absPath);
       if (deleted && mounted) {
         AioToast.show(context, '已删除「${track.title}」', tone: AioToastTone.success);
       }
@@ -1128,7 +1169,7 @@ class _MusicTabState extends State<MusicTab> {
                     ],
                   ),
                 ),
-              if (pendingOffline.isNotEmpty) ...[
+              if (pendingOffline.isNotEmpty && !widget.appState.isVaultUnlocked) ...[
                 const SizedBox(height: 8),
                 PendingOfflineBanner(
                   sync: widget.sync,
@@ -1303,11 +1344,12 @@ class _MusicTabState extends State<MusicTab> {
               ),
             ),
             const SizedBox(height: 4),
-            PendingOfflineBanner(
-              sync: widget.sync,
-              category: 'music',
-              categoryLabel: '音乐',
-            ),
+            if (!widget.appState.isVaultUnlocked)
+              PendingOfflineBanner(
+                sync: widget.sync,
+                category: 'music',
+                categoryLabel: '音乐',
+              ),
             Expanded(
               child: switch (_view) {
                 _MusicView.all =>

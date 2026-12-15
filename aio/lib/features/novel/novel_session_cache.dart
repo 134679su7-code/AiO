@@ -133,4 +133,9 @@ class NovelSessionCache {
     _entries.removeWhere((e) => e.key.startsWith(prefix));
     _inFlightPrewarm.removeWhere((k) => k.startsWith(prefix));
   }
+
+  void clearVaultEntries() {
+    _entries.removeWhere((e) => e.key.startsWith('aiov://'));
+    _inFlightPrewarm.removeWhere((k) => k.startsWith('aiov://'));
+  }
 }

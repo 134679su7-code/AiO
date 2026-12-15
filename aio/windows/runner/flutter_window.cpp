@@ -10,6 +10,7 @@
 #include "pdf_bridge.h"
 
 #include <commctrl.h>
+#include <dpapi.h>
 #include <dwmapi.h>
 #include <flutter/standard_method_codec.h>
 #include <shellapi.h>
@@ -57,6 +58,51 @@ std::wstring Utf8ToWide(const std::string& utf8) {
 constexpr const wchar_t kAutoStartRegKey[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr const wchar_t kAutoStartValueName[] = L"AiO";
+constexpr const char kVaultDpapiEntropy[] = "AiO-Vault-Session-DPAPI-v1";
+
+std::optional<std::vector<uint8_t>> SealWithDpapi(
+    const std::vector<uint8_t>& plain) {
+  if (plain.empty()) return std::nullopt;
+  DATA_BLOB in_blob{};
+  in_blob.cbData = static_cast<DWORD>(plain.size());
+  in_blob.pbData = const_cast<BYTE*>(plain.data());
+
+  DATA_BLOB entropy{};
+  entropy.cbData = static_cast<DWORD>(sizeof(kVaultDpapiEntropy) - 1);
+  entropy.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kVaultDpapiEntropy));
+
+  DATA_BLOB out_blob{};
+  if (!::CryptProtectData(&in_blob, L"AiO Vault Session", &entropy, nullptr,
+                          nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out_blob)) {
+    return std::nullopt;
+  }
+  std::vector<uint8_t> sealed(out_blob.pbData,
+                              out_blob.pbData + out_blob.cbData);
+  ::LocalFree(out_blob.pbData);
+  return sealed;
+}
+
+std::optional<std::vector<uint8_t>> UnsealWithDpapi(
+    const std::vector<uint8_t>& sealed) {
+  if (sealed.empty()) return std::nullopt;
+  DATA_BLOB in_blob{};
+  in_blob.cbData = static_cast<DWORD>(sealed.size());
+  in_blob.pbData = const_cast<BYTE*>(sealed.data());
+
+  DATA_BLOB entropy{};
+  entropy.cbData = static_cast<DWORD>(sizeof(kVaultDpapiEntropy) - 1);
+  entropy.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kVaultDpapiEntropy));
+
+  DATA_BLOB out_blob{};
+  if (!::CryptUnprotectData(&in_blob, nullptr, &entropy, nullptr, nullptr,
+                            CRYPTPROTECT_UI_FORBIDDEN, &out_blob)) {
+    return std::nullopt;
+  }
+  std::vector<uint8_t> plain(out_blob.pbData, out_blob.pbData + out_blob.cbData);
+  ::SecureZeroMemory(out_blob.pbData, out_blob.cbData);
+  ::LocalFree(out_blob.pbData);
+  return plain;
+}
 
 bool IsAutoStartEnabled() {
   HKEY key = nullptr;
@@ -650,6 +696,32 @@ bool FlutterWindow::OnCreate() {
           }
           this->SetFramePacerActive(active);
           result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "sealVaultSession") {
+          if (const auto* bytes =
+                  std::get_if<std::vector<uint8_t>>(call.arguments())) {
+            auto sealed = SealWithDpapi(*bytes);
+            if (sealed.has_value()) {
+              result->Success(flutter::EncodableValue(std::move(*sealed)));
+            } else {
+              result->Success();
+            }
+          } else {
+            result->Success();
+          }
+        } else if (call.method_name() == "unsealVaultSession") {
+          if (const auto* bytes =
+                  std::get_if<std::vector<uint8_t>>(call.arguments())) {
+            auto plain = UnsealWithDpapi(*bytes);
+            if (plain.has_value()) {
+              result->Success(flutter::EncodableValue(std::move(*plain)));
+            } else {
+              result->Success();
+            }
+          } else {
+            result->Success();
+          }
+        } else if (call.method_name() == "clearVaultSession") {
+          result->Success(flutter::EncodableValue(true));
         } else {
           result->NotImplemented();
         }
@@ -762,6 +834,32 @@ bool FlutterWindow::OnCreate() {
             active = *b;
           }
           this->SetFramePacerActive(active);
+          result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "sealVaultSession") {
+          if (const auto* bytes =
+                  std::get_if<std::vector<uint8_t>>(call.arguments())) {
+            auto sealed = SealWithDpapi(*bytes);
+            if (sealed.has_value()) {
+              result->Success(flutter::EncodableValue(std::move(*sealed)));
+            } else {
+              result->Success();
+            }
+          } else {
+            result->Success();
+          }
+        } else if (call.method_name() == "unsealVaultSession") {
+          if (const auto* bytes =
+                  std::get_if<std::vector<uint8_t>>(call.arguments())) {
+            auto plain = UnsealWithDpapi(*bytes);
+            if (plain.has_value()) {
+              result->Success(flutter::EncodableValue(std::move(*plain)));
+            } else {
+              result->Success();
+            }
+          } else {
+            result->Success();
+          }
+        } else if (call.method_name() == "clearVaultSession") {
           result->Success(flutter::EncodableValue(true));
         } else {
           result->NotImplemented();

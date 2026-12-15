@@ -193,14 +193,17 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
   }
 
   Future<void> _confirmDelete() async {
+    final isVault = widget.novel.absPath.startsWith('aiov://');
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('删除图书？'),
+        title: Text(isVault ? '从隐私空间删除？' : '删除图书？'),
         content: Text(
-          widget.appState.global.useLocalTrash
-              ? '将把「${widget.novel.title}」移入本地回收站。'
-              : '将永久删除本地文件「${widget.novel.relPath}」。',
+          isVault
+              ? '将永久删除隐私空间中的加密图书「${widget.novel.title}」，无法恢复。'
+              : (widget.appState.global.useLocalTrash
+                  ? '将把「${widget.novel.title}」移入本地回收站。'
+                  : '将永久删除本地文件「${widget.novel.relPath}」。'),
         ),
         actions: [
           TextButton(
@@ -215,7 +218,11 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
       ),
     );
     if (ok == true) {
-      await widget.appState.deleteItem(widget.novel.absPath);
+      if (isVault) {
+        await widget.appState.deleteVaultItem('novel', widget.novel.id);
+      } else {
+        await widget.appState.deleteItem(widget.novel.absPath);
+      }
       if (!mounted) return;
       if (widget.fromReader) {
         Navigator.of(context).popUntil((r) => r.isFirst);
@@ -965,24 +972,43 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                               color: scheme.onSurfaceVariant,
                             ),
                             onSelected: (v) async {
-                              if (v == 'reveal') {
+                              if (v == 'export_public') {
+                                await widget.appState.exportVaultItemToPublic(
+                                  'novel',
+                                  novel.id,
+                                );
+                                if (!context.mounted) return;
+                                if (widget.fromReader) {
+                                  Navigator.of(context).popUntil((r) => r.isFirst);
+                                } else {
+                                  Navigator.of(context).pop();
+                                }
+                              } else if (v == 'reveal') {
                                 await widget.appState
                                     .revealInExplorer(novel.absPath);
                               } else if (v == 'delete') {
                                 await _confirmDelete();
                               }
                             },
-                            itemBuilder: (_) => [
-                              if (Platform.isWindows)
-                                const PopupMenuItem(
-                                  value: 'reveal',
-                                  child: Text('在资源管理器中显示'),
+                            itemBuilder: (_) {
+                              final isVault = novel.absPath.startsWith('aiov://');
+                              return [
+                                if (isVault)
+                                  const PopupMenuItem(
+                                    value: 'export_public',
+                                    child: Text('移出到公开书库'),
+                                  ),
+                                if (Platform.isWindows && !isVault)
+                                  const PopupMenuItem(
+                                    value: 'reveal',
+                                    child: Text('在资源管理器中显示'),
+                                  ),
+                                PopupMenuItem(
+                                  value: 'delete',
+                                  child: Text(isVault ? '从隐私空间删除' : '删除本书'),
                                 ),
-                              const PopupMenuItem(
-                                value: 'delete',
-                                child: Text('删除本书'),
-                              ),
-                            ],
+                              ];
+                            },
                           ),
                           const Spacer(),
                           FilledButton.icon(

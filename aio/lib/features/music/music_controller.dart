@@ -9,6 +9,7 @@ import 'package:just_audio/just_audio.dart';
 import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
+import 'package:aio/src/rust/api/vault.dart' as rust_vault;
 
 enum AioPlayMode { sequence, loopOne, shuffle }
 
@@ -408,6 +409,27 @@ class MusicController extends ChangeNotifier {
     return result;
   }
 
+  Future<AudioSource> _buildAudioSource(MusicTrack track) async {
+    if (track.absPath.startsWith('aiov://')) {
+      final url = await rust_vault.vaultGetStreamUrl(
+        blobUri: track.absPath,
+        extHint: track.format,
+      );
+      return AudioSource.uri(Uri.parse(url));
+    }
+    return AudioSource.file(track.absPath);
+  }
+
+  bool get isPlayingVaultQueue =>
+      (currentTrack?.absPath.startsWith('aiov://') ?? false) ||
+      _queue.any((t) => t.absPath.startsWith('aiov://'));
+
+  Future<void> stopIfVaultTrack() async {
+    if (isPlayingVaultQueue) {
+      await stopAndClear();
+    }
+  }
+
   Future<void> _reloadTrackAtPosition(
     MusicTrack track,
     Duration pos, {
@@ -423,8 +445,9 @@ class MusicController extends ChangeNotifier {
       if (player == null) {
         _pendingLazyLoad = true;
       } else {
+        final source = await _buildAudioSource(track);
         await player.setAudioSource(
-          AudioSource.file(track.absPath),
+          source,
           initialPosition: pos,
         );
         if (autoPlay) {
@@ -440,7 +463,7 @@ class MusicController extends ChangeNotifier {
 
   void _schedulePersistSession({bool immediate = false}) {
     final cb = onSessionChanged;
-    if (cb == null) return;
+    if (cb == null || isPlayingVaultQueue) return;
     void emit() {
       cb(
         playMode: playModeToKey(_playMode),
@@ -589,10 +612,12 @@ class MusicController extends ChangeNotifier {
     notifyListeners();
 
     try {
-      await player.setFilePath(track.absPath);
-      if (startAt != null && startAt > Duration.zero) {
-        await player.seek(startAt);
-      }
+      final source = await _buildAudioSource(track);
+      await player.setAudioSource(
+        source,
+        initialPosition:
+            (startAt != null && startAt > Duration.zero) ? startAt : null,
+      );
       _androidHandler?.updateNowPlaying(track);
       onTrackPlayed?.call(track);
       _loadLyricsAsync(track);
@@ -607,7 +632,10 @@ class MusicController extends ChangeNotifier {
   }
 
   Future<void> _loadLockscreenArtAsync(MusicTrack track) async {
-    if (!Platform.isAndroid || artUriResolver == null || _androidHandler == null) {
+    if (!Platform.isAndroid ||
+        artUriResolver == null ||
+        _androidHandler == null ||
+        track.absPath.startsWith('aiov://')) {
       return;
     }
     try {

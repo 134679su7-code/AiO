@@ -1,7 +1,9 @@
 use crate::api::models::AudioSpectrumData;
+use crate::core::vault;
 use anyhow::Result;
 use std::f32::consts::PI;
 use std::fs::{self, File};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
@@ -26,6 +28,20 @@ pub fn extract_or_load_spectrum(
     modified_ms: i64,
     cache_dir: &str,
 ) -> Result<AudioSpectrumData> {
+    // Vault audio is decrypted strictly in RAM and NEVER writes plaintext spectrum caches to disk.
+    if vault::is_vault_uri(abs_path) {
+        let computed = match decode_and_analyze_vault_blob(abs_path) {
+            Ok(data) => data,
+            Err(_) => AudioSpectrumData {
+                bands: SPECTRUM_BANDS as u32,
+                frame_ms: DEFAULT_FRAME_MS,
+                frame_count: 0,
+                frames: Vec::new(),
+            },
+        };
+        return Ok(computed);
+    }
+
     let cache_path = build_cache_path(abs_path, modified_ms, cache_dir);
     if let Some(ref p) = cache_path {
         if let Some(hit) = load_cache(p) {
@@ -102,6 +118,12 @@ fn save_cache(path: &Path, data: &AudioSpectrumData) -> Result<()> {
     Ok(())
 }
 
+fn decode_and_analyze_vault_blob(uri: &str) -> Result<AudioSpectrumData> {
+    let bytes = vault::read_vault_blob_bytes(uri)?;
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+    decode_and_analyze_stream(mss, Hint::new())
+}
+
 fn decode_and_analyze_file(path: &Path) -> Result<AudioSpectrumData> {
     let file = File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -111,6 +133,13 @@ fn decode_and_analyze_file(path: &Path) -> Result<AudioSpectrumData> {
         hint.with_extension(ext);
     }
 
+    decode_and_analyze_stream(mss, hint)
+}
+
+fn decode_and_analyze_stream(
+    mss: MediaSourceStream,
+    hint: Hint,
+) -> Result<AudioSpectrumData> {
     let probed = symphonia::default::get_probe().format(
         &hint,
         mss,

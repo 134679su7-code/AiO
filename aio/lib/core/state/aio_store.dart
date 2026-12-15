@@ -8,10 +8,12 @@ import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'package:aio/core/services/native_pdf_service.dart';
+import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/features/novel/novel_session_cache.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
+import 'package:aio/src/rust/api/vault.dart' as rust_vault;
 
 String _generateDeviceId() {
   final rng = Random.secure();
@@ -773,21 +775,64 @@ class AioAppState extends ChangeNotifier {
   DeviceSettings device = const DeviceSettings();
 
   LibraryScanResult? library;
+  LibraryScanResult? vaultLibrary;
+  bool isVaultConfigured = false;
+  bool isVaultUnlocked = false;
   bool isScanning = false;
   String? lastError;
 
-  final Map<String, NovelProgress> novelProgress = {};
-  final Map<String, List<NovelBookmark>> novelBookmarks = {};
-  final List<NovelCollection> novelCollections = [];
-  final Map<String, ComicProgress> comicProgress = {};
-  final List<ComicCollection> comicCollections = [];
-  final Map<String, String> comicModeOverrides = {};
-  final Map<String, bool> comicRtlOverrides = {};
-  final Map<String, bool> comicCoverOffsetOverrides = {};
-  final Set<String> favoriteTrackIds = {};
-  final List<MusicPlaylist> playlists = [];
-  final Map<String, int> lyricOffsetsMs = {};
-  final List<String> recentTrackIds = [];
+  // Public (synced) library state
+  final Map<String, NovelProgress> _pubNovelProgress = {};
+  final Map<String, List<NovelBookmark>> _pubNovelBookmarks = {};
+  final List<NovelCollection> _pubNovelCollections = [];
+  final Map<String, ComicProgress> _pubComicProgress = {};
+  final List<ComicCollection> _pubComicCollections = [];
+  final Map<String, String> _pubComicModeOverrides = {};
+  final Map<String, bool> _pubComicRtlOverrides = {};
+  final Map<String, bool> _pubComicCoverOffsetOverrides = {};
+  final Set<String> _pubFavoriteTrackIds = {};
+  final List<MusicPlaylist> _pubPlaylists = [];
+  final Map<String, int> _pubLyricOffsetsMs = {};
+  final List<String> _pubRecentTrackIds = [];
+
+  // Vault-isolated (strictly local encrypted in state.aiov, NEVER synced) state
+  final Map<String, NovelProgress> _vaultNovelProgress = {};
+  final Map<String, List<NovelBookmark>> _vaultNovelBookmarks = {};
+  final List<NovelCollection> _vaultNovelCollections = [];
+  final Map<String, ComicProgress> _vaultComicProgress = {};
+  final List<ComicCollection> _vaultComicCollections = [];
+  final Map<String, String> _vaultComicModeOverrides = {};
+  final Map<String, bool> _vaultComicRtlOverrides = {};
+  final Map<String, bool> _vaultComicCoverOffsetOverrides = {};
+  final Set<String> _vaultFavoriteTrackIds = {};
+  final List<MusicPlaylist> _vaultPlaylists = [];
+  final Map<String, int> _vaultLyricOffsetsMs = {};
+  final List<String> _vaultRecentTrackIds = [];
+
+  Map<String, NovelProgress> get novelProgress =>
+      isVaultUnlocked ? _vaultNovelProgress : _pubNovelProgress;
+  Map<String, List<NovelBookmark>> get novelBookmarks =>
+      isVaultUnlocked ? _vaultNovelBookmarks : _pubNovelBookmarks;
+  List<NovelCollection> get novelCollections =>
+      isVaultUnlocked ? _vaultNovelCollections : _pubNovelCollections;
+  Map<String, ComicProgress> get comicProgress =>
+      isVaultUnlocked ? _vaultComicProgress : _pubComicProgress;
+  List<ComicCollection> get comicCollections =>
+      isVaultUnlocked ? _vaultComicCollections : _pubComicCollections;
+  Map<String, String> get comicModeOverrides =>
+      isVaultUnlocked ? _vaultComicModeOverrides : _pubComicModeOverrides;
+  Map<String, bool> get comicRtlOverrides =>
+      isVaultUnlocked ? _vaultComicRtlOverrides : _pubComicRtlOverrides;
+  Map<String, bool> get comicCoverOffsetOverrides =>
+      isVaultUnlocked ? _vaultComicCoverOffsetOverrides : _pubComicCoverOffsetOverrides;
+  Set<String> get favoriteTrackIds =>
+      isVaultUnlocked ? _vaultFavoriteTrackIds : _pubFavoriteTrackIds;
+  List<MusicPlaylist> get playlists =>
+      isVaultUnlocked ? _vaultPlaylists : _pubPlaylists;
+  Map<String, int> get lyricOffsetsMs =>
+      isVaultUnlocked ? _vaultLyricOffsetsMs : _pubLyricOffsetsMs;
+  List<String> get recentTrackIds =>
+      isVaultUnlocked ? _vaultRecentTrackIds : _pubRecentTrackIds;
 
   // Bounded LRU in-memory cache + persistent disk cache for thumbnails
   final LinkedHashMap<String, Uint8List?> _coverCache = LinkedHashMap();
@@ -859,9 +904,19 @@ class AioAppState extends ChangeNotifier {
     return absPath;
   }
 
-  List<MusicTrack> get tracks => library?.tracks ?? const [];
-  List<NovelItem> get novels => library?.novels ?? const [];
-  List<ComicSeries> get comics => library?.comics ?? const [];
+  List<MusicTrack> get publicTracks => library?.tracks ?? const [];
+  List<NovelItem> get publicNovels => library?.novels ?? const [];
+  List<ComicSeries> get publicComics => library?.comics ?? const [];
+
+  List<MusicTrack> get tracks => isVaultUnlocked
+      ? (vaultLibrary?.tracks ?? const [])
+      : (library?.tracks ?? const []);
+  List<NovelItem> get novels => isVaultUnlocked
+      ? (vaultLibrary?.novels ?? const [])
+      : (library?.novels ?? const []);
+  List<ComicSeries> get comics => isVaultUnlocked
+      ? (vaultLibrary?.comics ?? const [])
+      : (library?.comics ?? const []);
 
   /// Returns `<exeDir>` on Windows if writable (true portable/self-contained mode).
   Directory? _tryPortableWindowsBaseDir() {
@@ -936,6 +991,387 @@ class AioAppState extends ChangeNotifier {
       } catch (_) {}
     }
     await _loadCachedIndexFromDisk();
+    await _initVaultStatusAndRestoreSession();
+  }
+
+  File? get _vaultSessionFile => _configDir == null
+      ? null
+      : File('${_configDir!.path}${Platform.pathSeparator}vault_session.bin');
+
+  void _clearVaultMemoryState() {
+    _vaultNovelProgress.clear();
+    _vaultNovelBookmarks.clear();
+    _vaultNovelCollections.clear();
+    _vaultComicProgress.clear();
+    _vaultComicCollections.clear();
+    _vaultComicModeOverrides.clear();
+    _vaultComicRtlOverrides.clear();
+    _vaultComicCoverOffsetOverrides.clear();
+    _vaultFavoriteTrackIds.clear();
+    _vaultPlaylists.clear();
+    _vaultLyricOffsetsMs.clear();
+    _vaultRecentTrackIds.clear();
+  }
+
+  Future<void> _loadVaultStateFromDisk() async {
+    _clearVaultMemoryState();
+    try {
+      final raw = await rust_vault.vaultReadStateJson();
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      final np = map['novelProgress'] as Map<String, dynamic>?;
+      if (np != null) {
+        for (final entry in np.entries) {
+          if (entry.value is Map<String, dynamic>) {
+            _vaultNovelProgress[entry.key] =
+                NovelProgress.fromJson(entry.value as Map<String, dynamic>);
+          }
+        }
+      }
+      final nb = map['novelBookmarks'] as Map<String, dynamic>?;
+      if (nb != null) {
+        for (final entry in nb.entries) {
+          if (entry.value is List<dynamic>) {
+            _vaultNovelBookmarks[entry.key] = (entry.value as List<dynamic>)
+                .whereType<Map<String, dynamic>>()
+                .map(NovelBookmark.fromJson)
+                .toList();
+          }
+        }
+      }
+      final nc = map['novelCollections'] as List<dynamic>?;
+      if (nc != null) {
+        _vaultNovelCollections.addAll(
+          nc.whereType<Map<String, dynamic>>().map(NovelCollection.fromJson),
+        );
+      }
+      final cp = map['comicProgress'] as Map<String, dynamic>?;
+      if (cp != null) {
+        for (final entry in cp.entries) {
+          if (entry.value is Map<String, dynamic>) {
+            _vaultComicProgress[entry.key] =
+                ComicProgress.fromJson(entry.value as Map<String, dynamic>);
+          }
+        }
+      }
+      final cc = map['comicCollections'] as List<dynamic>?;
+      if (cc != null) {
+        _vaultComicCollections.addAll(
+          cc.whereType<Map<String, dynamic>>().map(ComicCollection.fromJson),
+        );
+      }
+      final cm = map['comicModeOverrides'] as Map<String, dynamic>?;
+      if (cm != null) {
+        for (final entry in cm.entries) {
+          _vaultComicModeOverrides[entry.key] = entry.value.toString();
+        }
+      }
+      final crtl = map['comicRtlOverrides'] as Map<String, dynamic>?;
+      if (crtl != null) {
+        for (final entry in crtl.entries) {
+          if (entry.value is bool) {
+            _vaultComicRtlOverrides[entry.key] = entry.value as bool;
+          }
+        }
+      }
+      final cco = map['comicCoverOffsetOverrides'] as Map<String, dynamic>?;
+      if (cco != null) {
+        for (final entry in cco.entries) {
+          if (entry.value is bool) {
+            _vaultComicCoverOffsetOverrides[entry.key] = entry.value as bool;
+          }
+        }
+      }
+      final favs = map['favoriteTrackIds'] as List<dynamic>?;
+      if (favs != null) {
+        _vaultFavoriteTrackIds.addAll(favs.map((e) => e.toString()));
+      }
+      final pls = map['playlists'] as List<dynamic>?;
+      if (pls != null) {
+        _vaultPlaylists.addAll(
+          pls.whereType<Map<String, dynamic>>().map(MusicPlaylist.fromJson),
+        );
+      }
+      final lo = map['lyricOffsetsMs'] as Map<String, dynamic>?;
+      if (lo != null) {
+        for (final entry in lo.entries) {
+          final v = (entry.value as num?)?.toInt() ?? 0;
+          if (v != 0) _vaultLyricOffsetsMs[entry.key] = v;
+        }
+      }
+      final rec = map['recentTrackIds'] as List<dynamic>?;
+      if (rec != null) {
+        _vaultRecentTrackIds.addAll(rec.map((e) => e.toString()));
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveVaultStateToDisk() async {
+    if (!isVaultUnlocked) return;
+    try {
+      final payload = {
+        'schemaVersion': 1,
+        'novelProgress':
+            _vaultNovelProgress.map((k, v) => MapEntry(k, v.toJson())),
+        'novelBookmarks': _vaultNovelBookmarks.map(
+          (k, v) => MapEntry(k, v.map((b) => b.toJson()).toList()),
+        ),
+        'novelCollections':
+            _vaultNovelCollections.map((c) => c.toJson()).toList(),
+        'comicProgress':
+            _vaultComicProgress.map((k, v) => MapEntry(k, v.toJson())),
+        'comicCollections':
+            _vaultComicCollections.map((c) => c.toJson()).toList(),
+        'comicModeOverrides': _vaultComicModeOverrides,
+        'comicRtlOverrides': _vaultComicRtlOverrides,
+        'comicCoverOffsetOverrides': _vaultComicCoverOffsetOverrides,
+        'favoriteTrackIds': _vaultFavoriteTrackIds.toList(),
+        'playlists': _vaultPlaylists.map((p) => p.toJson()).toList(),
+        'lyricOffsetsMs': _vaultLyricOffsetsMs,
+        'recentTrackIds': _vaultRecentTrackIds,
+      };
+      await rust_vault.vaultWriteStateJson(jsonStr: jsonEncode(payload));
+    } catch (_) {}
+  }
+
+  Future<void> _sealAndPersistVaultSession(Uint8List rawKey) async {
+    try {
+      final file = _vaultSessionFile;
+      if (file == null) return;
+      final sealed = await WindowChrome.sealVaultSession(rawKey);
+      if (sealed != null && sealed.isNotEmpty) {
+        final tmp = File('${file.path}.tmp');
+        await tmp.writeAsBytes(sealed, flush: true);
+        if (await file.exists()) await file.delete();
+        await tmp.rename(file.path);
+      }
+    } catch (_) {
+    } finally {
+      for (var i = 0; i < rawKey.length; i++) {
+        rawKey[i] = 0;
+      }
+    }
+  }
+
+  Future<void> _clearPersistedVaultSession() async {
+    try {
+      final file = _vaultSessionFile;
+      if (file != null && await file.exists()) {
+        await file.delete();
+      }
+    } catch (_) {}
+    await WindowChrome.clearVaultSession();
+  }
+
+  Future<void> _initVaultStatusAndRestoreSession() async {
+    final root = resolvedLibraryRootPath;
+    if (root.isEmpty) {
+      isVaultConfigured = false;
+      isVaultUnlocked = false;
+      vaultLibrary = null;
+      return;
+    }
+    try {
+      isVaultConfigured = await rust_vault.vaultIsConfigured(rootPath: root);
+      if (!isVaultConfigured) {
+        await _clearPersistedVaultSession();
+        isVaultUnlocked = false;
+        vaultLibrary = null;
+        return;
+      }
+      final sessFile = _vaultSessionFile;
+      if (sessFile != null && await sessFile.exists()) {
+        final sealed = await sessFile.readAsBytes();
+        final unsealed = await WindowChrome.unsealVaultSession(sealed);
+        if (unsealed != null && unsealed.length == 32) {
+          final ok = await rust_vault.vaultUnlockWithRawKey(
+            rootPath: root,
+            rawKey: unsealed,
+          );
+          for (var i = 0; i < unsealed.length; i++) {
+            unsealed[i] = 0;
+          }
+          if (ok) {
+            isVaultUnlocked = true;
+            await _loadVaultStateFromDisk();
+            vaultLibrary = await rust_vault.vaultScanLibrary();
+            return;
+          }
+        }
+        await _clearPersistedVaultSession();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> setupVault(String passphrase) async {
+    final root = resolvedLibraryRootPath;
+    if (root.isEmpty) {
+      throw Exception('请先设置本地媒体库目录');
+    }
+    final rawKey = await rust_vault.vaultSetup(
+      rootPath: root,
+      passphrase: passphrase,
+    );
+    await _sealAndPersistVaultSession(rawKey);
+    isVaultConfigured = true;
+    isVaultUnlocked = true;
+    _clearVaultMemoryState();
+    vaultLibrary = await rust_vault.vaultScanLibrary();
+    notifyListeners();
+  }
+
+  Future<bool> unlockVaultWithPassphrase(String passphrase) async {
+    final root = resolvedLibraryRootPath;
+    if (root.isEmpty || !isVaultConfigured) return false;
+    final rawKey = await rust_vault.vaultUnlockWithPassphrase(
+      rootPath: root,
+      passphrase: passphrase,
+    );
+    if (rawKey == null) return false;
+    await _sealAndPersistVaultSession(rawKey);
+    isVaultConfigured = true;
+    isVaultUnlocked = true;
+    await _loadVaultStateFromDisk();
+    vaultLibrary = await rust_vault.vaultScanLibrary();
+    notifyListeners();
+    return true;
+  }
+
+  Future<void> changeVaultPassphrase(
+    String oldPassphrase,
+    String newPassphrase,
+  ) async {
+    final root = resolvedLibraryRootPath;
+    if (root.isEmpty) throw Exception('媒体库目录未设置');
+    await rust_vault.vaultChangePassphrase(
+      rootPath: root,
+      oldPassphrase: oldPassphrase,
+      newPassphrase: newPassphrase,
+    );
+  }
+
+  Future<void> lockVault({MusicController? music}) async {
+    if (music != null) {
+      await music.stopIfVaultTrack();
+    }
+    try {
+      await rust_vault.vaultLock();
+    } catch (_) {}
+    await _clearPersistedVaultSession();
+    isVaultUnlocked = false;
+    vaultLibrary = null;
+    _clearVaultMemoryState();
+    _coverCache.removeWhere(
+      (k, _) => k.contains('vnvl_') || k.contains('vcms_') || k.contains('vtrk_'),
+    );
+    NovelSessionCache.instance.clearVaultEntries();
+    NativePdfService.instance.clearVaultCaches();
+    PaintingBinding.instance.imageCache.clear();
+    notifyListeners();
+  }
+
+  Future<void> destroyVault(String passphrase, {MusicController? music}) async {
+    final root = resolvedLibraryRootPath;
+    if (root.isEmpty) throw Exception('媒体库目录未设置');
+    if (music != null) {
+      await music.stopIfVaultTrack();
+    }
+    await rust_vault.vaultDestroy(rootPath: root, passphrase: passphrase);
+    await _clearPersistedVaultSession();
+    isVaultConfigured = false;
+    isVaultUnlocked = false;
+    vaultLibrary = null;
+    _clearVaultMemoryState();
+    _coverCache.removeWhere(
+      (k, _) => k.contains('vnvl_') || k.contains('vcms_') || k.contains('vtrk_'),
+    );
+    NovelSessionCache.instance.clearVaultEntries();
+    NativePdfService.instance.clearVaultCaches();
+    PaintingBinding.instance.imageCache.clear();
+    notifyListeners();
+  }
+
+  Future<void> refreshVaultLibrary() async {
+    if (!isVaultUnlocked) return;
+    vaultLibrary = await rust_vault.vaultScanLibrary();
+    notifyListeners();
+  }
+
+  Future<DropImportSummary> importPathsToVault(
+    List<String> paths, {
+    bool moveFiles = false,
+  }) async {
+    final root = resolvedLibraryRootPath;
+    final deletedRels = <String>[];
+    if (moveFiles && root.isNotEmpty) {
+      for (final p in paths) {
+        final rel = _computeRelPath(root, p);
+        if (rel != null) deletedRels.add(rel);
+      }
+    }
+    final summary = await rust_vault.vaultImportPaths(
+      paths: paths,
+      moveFiles: moveFiles,
+    );
+    await refreshVaultLibrary();
+    if (moveFiles && deletedRels.isNotEmpty) {
+      if (global.syncDeleteEnabled) {
+        await onItemsDeleted?.call(deletedRels);
+      }
+      await scanLibrary(silent: true);
+    }
+    return summary;
+  }
+
+  Future<bool> deleteVaultItem(
+    String category,
+    String itemId, {
+    MusicController? music,
+  }) async {
+    if (category == 'music' && music?.currentTrack?.id == itemId) {
+      await music?.stopAndClear();
+    }
+    final ok = await rust_vault.vaultDeleteItem(
+      category: category,
+      itemId: itemId,
+    );
+    if (ok) {
+      _coverCache.removeWhere((k, _) => k.contains(itemId));
+      await refreshVaultLibrary();
+    }
+    return ok;
+  }
+
+  Future<String> exportVaultItemToPublic(
+    String category,
+    String itemId, {
+    bool removeFromVault = true,
+    MusicController? music,
+  }) async {
+    if (removeFromVault &&
+        category == 'music' &&
+        music?.currentTrack?.id == itemId) {
+      await music?.stopAndClear();
+    }
+    final outPath = await rust_vault.vaultExportItemToPublic(
+      category: category,
+      itemId: itemId,
+      removeFromVault: removeFromVault,
+    );
+    if (removeFromVault) {
+      _coverCache.removeWhere((k, _) => k.contains(itemId));
+    }
+    await refreshVaultLibrary();
+    await scanLibrary(silent: true);
+    return outPath;
+  }
+
+  Future<void> _persistActiveState({bool syncGlobal = true}) async {
+    if (isVaultUnlocked) {
+      await _saveVaultStateToDisk();
+    } else {
+      await _saveToDisk();
+      if (syncGlobal) _emitGlobalChanged();
+    }
   }
 
   /// Dynamically loads any `.ttf` / `.otf` placed in `config/fonts/` (zero installer bloat).
@@ -1008,21 +1444,21 @@ class AioAppState extends ChangeNotifier {
       final np = map['novelProgress'] as Map<String, dynamic>?;
       if (np != null) {
         for (final entry in np.entries) {
-          novelProgress[entry.key] =
+          _pubNovelProgress[entry.key] =
               NovelProgress.fromJson(entry.value as Map<String, dynamic>);
         }
       }
       final nb = map['novelBookmarks'] as Map<String, dynamic>?;
       if (nb != null) {
         for (final entry in nb.entries) {
-          novelBookmarks[entry.key] = (entry.value as List<dynamic>)
+          _pubNovelBookmarks[entry.key] = (entry.value as List<dynamic>)
               .map((e) => NovelBookmark.fromJson(e as Map<String, dynamic>))
               .toList();
         }
       }
       final nc = map['novelCollections'] as List<dynamic>?;
       if (nc != null) {
-        novelCollections.addAll(
+        _pubNovelCollections.addAll(
           nc
               .whereType<Map<String, dynamic>>()
               .map(NovelCollection.fromJson),
@@ -1032,13 +1468,13 @@ class AioAppState extends ChangeNotifier {
       final cp = map['comicProgress'] as Map<String, dynamic>?;
       if (cp != null) {
         for (final entry in cp.entries) {
-          comicProgress[entry.key] =
+          _pubComicProgress[entry.key] =
               ComicProgress.fromJson(entry.value as Map<String, dynamic>);
         }
       }
       final cc = map['comicCollections'] as List<dynamic>?;
       if (cc != null) {
-        comicCollections.addAll(
+        _pubComicCollections.addAll(
           cc
               .whereType<Map<String, dynamic>>()
               .map(ComicCollection.fromJson),
@@ -1047,14 +1483,14 @@ class AioAppState extends ChangeNotifier {
       final cm = map['comicModeOverrides'] as Map<String, dynamic>?;
       if (cm != null) {
         for (final entry in cm.entries) {
-          comicModeOverrides[entry.key] = entry.value.toString();
+          _pubComicModeOverrides[entry.key] = entry.value.toString();
         }
       }
       final crtl = map['comicRtlOverrides'] as Map<String, dynamic>?;
       if (crtl != null) {
         for (final entry in crtl.entries) {
           if (entry.value is bool) {
-            comicRtlOverrides[entry.key] = entry.value as bool;
+            _pubComicRtlOverrides[entry.key] = entry.value as bool;
           }
         }
       }
@@ -1062,17 +1498,17 @@ class AioAppState extends ChangeNotifier {
       if (cco != null) {
         for (final entry in cco.entries) {
           if (entry.value is bool) {
-            comicCoverOffsetOverrides[entry.key] = entry.value as bool;
+            _pubComicCoverOffsetOverrides[entry.key] = entry.value as bool;
           }
         }
       }
       final favs = map['favoriteTrackIds'] as List<dynamic>?;
       if (favs != null) {
-        favoriteTrackIds.addAll(favs.map((e) => e.toString()));
+        _pubFavoriteTrackIds.addAll(favs.map((e) => e.toString()));
       }
       final pls = map['playlists'] as List<dynamic>?;
       if (pls != null) {
-        playlists.addAll(
+        _pubPlaylists.addAll(
           pls.map((e) => MusicPlaylist.fromJson(e as Map<String, dynamic>)),
         );
       }
@@ -1080,12 +1516,12 @@ class AioAppState extends ChangeNotifier {
       if (lo != null) {
         for (final entry in lo.entries) {
           final v = (entry.value as num?)?.toInt() ?? 0;
-          if (v != 0) lyricOffsetsMs[entry.key] = v;
+          if (v != 0) _pubLyricOffsetsMs[entry.key] = v;
         }
       }
       final rec = map['recentTrackIds'] as List<dynamic>?;
       if (rec != null) {
-        recentTrackIds.addAll(rec.map((e) => e.toString()));
+        _pubRecentTrackIds.addAll(rec.map((e) => e.toString()));
       }
     } catch (_) {
       device = DeviceSettings.fromJson(null);
@@ -1301,20 +1737,20 @@ class AioAppState extends ChangeNotifier {
       'lyricOffsetsUpdatedAtMs': _lyricOffsetsUpdatedAtMs,
       'recentTracksUpdatedAtMs': _recentTracksUpdatedAtMs,
       'device': device.toJson(),
-      'novelProgress': novelProgress.map((k, v) => MapEntry(k, v.toJson())),
-      'novelBookmarks': novelBookmarks.map(
+      'novelProgress': _pubNovelProgress.map((k, v) => MapEntry(k, v.toJson())),
+      'novelBookmarks': _pubNovelBookmarks.map(
         (k, v) => MapEntry(k, v.map((b) => b.toJson()).toList()),
       ),
-      'novelCollections': novelCollections.map((c) => c.toJson()).toList(),
-      'comicProgress': comicProgress.map((k, v) => MapEntry(k, v.toJson())),
-      'comicCollections': comicCollections.map((c) => c.toJson()).toList(),
-      'comicModeOverrides': comicModeOverrides,
-      'comicRtlOverrides': comicRtlOverrides,
-      'comicCoverOffsetOverrides': comicCoverOffsetOverrides,
-      'favoriteTrackIds': favoriteTrackIds.toList(),
-      'playlists': playlists.map((p) => p.toJson()).toList(),
-      'lyricOffsetsMs': lyricOffsetsMs,
-      'recentTrackIds': recentTrackIds,
+      'novelCollections': _pubNovelCollections.map((c) => c.toJson()).toList(),
+      'comicProgress': _pubComicProgress.map((k, v) => MapEntry(k, v.toJson())),
+      'comicCollections': _pubComicCollections.map((c) => c.toJson()).toList(),
+      'comicModeOverrides': _pubComicModeOverrides,
+      'comicRtlOverrides': _pubComicRtlOverrides,
+      'comicCoverOffsetOverrides': _pubComicCoverOffsetOverrides,
+      'favoriteTrackIds': _pubFavoriteTrackIds.toList(),
+      'playlists': _pubPlaylists.map((p) => p.toJson()).toList(),
+      'lyricOffsetsMs': _pubLyricOffsetsMs,
+      'recentTrackIds': _pubRecentTrackIds,
     };
     final tmp = File('${file.path}.tmp');
     await tmp.writeAsString(const JsonEncoder.withIndent('  ').convert(payload));
@@ -1341,20 +1777,20 @@ class AioAppState extends ChangeNotifier {
       'favoritesUpdatedAtMs': _favoritesUpdatedAtMs,
       'lyricOffsetsUpdatedAtMs': _lyricOffsetsUpdatedAtMs,
       'recentTracksUpdatedAtMs': _recentTracksUpdatedAtMs,
-      'novelProgress': novelProgress.map((k, v) => MapEntry(k, v.toJson())),
-      'novelBookmarks': novelBookmarks.map(
+      'novelProgress': _pubNovelProgress.map((k, v) => MapEntry(k, v.toJson())),
+      'novelBookmarks': _pubNovelBookmarks.map(
         (k, v) => MapEntry(k, v.map((b) => b.toJson()).toList()),
       ),
-      'novelCollections': novelCollections.map((c) => c.toJson()).toList(),
-      'comicProgress': comicProgress.map((k, v) => MapEntry(k, v.toJson())),
-      'comicCollections': comicCollections.map((c) => c.toJson()).toList(),
-      'comicModeOverrides': comicModeOverrides,
-      'comicRtlOverrides': comicRtlOverrides,
-      'comicCoverOffsetOverrides': comicCoverOffsetOverrides,
-      'favoriteTrackIds': favoriteTrackIds.toList(),
-      'playlists': playlists.map((p) => p.toJson()).toList(),
-      'lyricOffsetsMs': lyricOffsetsMs,
-      'recentTrackIds': recentTrackIds,
+      'novelCollections': _pubNovelCollections.map((c) => c.toJson()).toList(),
+      'comicProgress': _pubComicProgress.map((k, v) => MapEntry(k, v.toJson())),
+      'comicCollections': _pubComicCollections.map((c) => c.toJson()).toList(),
+      'comicModeOverrides': _pubComicModeOverrides,
+      'comicRtlOverrides': _pubComicRtlOverrides,
+      'comicCoverOffsetOverrides': _pubComicCoverOffsetOverrides,
+      'favoriteTrackIds': _pubFavoriteTrackIds.toList(),
+      'playlists': _pubPlaylists.map((p) => p.toJson()).toList(),
+      'lyricOffsetsMs': _pubLyricOffsetsMs,
+      'recentTrackIds': _pubRecentTrackIds,
     });
   }
 
@@ -1378,9 +1814,9 @@ class AioAppState extends ChangeNotifier {
           if (entry.value is! Map<String, dynamic>) continue;
           final incoming =
               NovelProgress.fromJson(entry.value as Map<String, dynamic>);
-          final cur = novelProgress[entry.key];
+          final cur = _pubNovelProgress[entry.key];
           if (cur == null || incoming.updatedAtMs > cur.updatedAtMs) {
-            novelProgress[entry.key] = incoming;
+            _pubNovelProgress[entry.key] = incoming;
           }
         }
       }
@@ -1393,21 +1829,21 @@ class AioAppState extends ChangeNotifier {
               .whereType<Map<String, dynamic>>()
               .map(NovelBookmark.fromJson)
               .toList();
-          final existing = novelBookmarks.putIfAbsent(entry.key, () => []);
+          final existing = _pubNovelBookmarks.putIfAbsent(entry.key, () => []);
           final byId = {for (final b in existing) b.id: b};
           for (final b in incoming) {
             byId.putIfAbsent(b.id, () => b);
           }
           final merged = byId.values.toList()
             ..sort((a, b) => b.createdAtMs.compareTo(a.createdAtMs));
-          novelBookmarks[entry.key] = merged;
+          _pubNovelBookmarks[entry.key] = merged;
         }
       }
 
       final rNcTs = (map['novelCollectionsUpdatedAtMs'] as num?)?.toInt() ?? 0;
       final rNc = map['novelCollections'] as List<dynamic>?;
       if (rNc != null && rNcTs >= _novelCollectionsUpdatedAtMs) {
-        novelCollections
+        _pubNovelCollections
           ..clear()
           ..addAll(
             rNc
@@ -1423,9 +1859,9 @@ class AioAppState extends ChangeNotifier {
           if (entry.value is! Map<String, dynamic>) continue;
           final incoming =
               ComicProgress.fromJson(entry.value as Map<String, dynamic>);
-          final cur = comicProgress[entry.key];
+          final cur = _pubComicProgress[entry.key];
           if (cur == null || incoming.updatedAtMs > cur.updatedAtMs) {
-            comicProgress[entry.key] = incoming;
+            _pubComicProgress[entry.key] = incoming;
           }
         }
       }
@@ -1433,7 +1869,7 @@ class AioAppState extends ChangeNotifier {
       final rCcTs = (map['comicCollectionsUpdatedAtMs'] as num?)?.toInt() ?? 0;
       final rCc = map['comicCollections'] as List<dynamic>?;
       if (rCc != null && rCcTs >= _comicCollectionsUpdatedAtMs) {
-        comicCollections
+        _pubComicCollections
           ..clear()
           ..addAll(
             rCc
@@ -1450,34 +1886,34 @@ class AioAppState extends ChangeNotifier {
       if (rCoTs >= _comicOverridesUpdatedAtMs) {
         if (cm != null) {
           for (final entry in cm.entries) {
-            comicModeOverrides[entry.key] = entry.value.toString();
+            _pubComicModeOverrides[entry.key] = entry.value.toString();
           }
         }
         if (crtl != null) {
           for (final entry in crtl.entries) {
             if (entry.value is bool) {
-              comicRtlOverrides[entry.key] = entry.value as bool;
+              _pubComicRtlOverrides[entry.key] = entry.value as bool;
             }
           }
         }
         if (cco != null) {
           for (final entry in cco.entries) {
             if (entry.value is bool) {
-              comicCoverOffsetOverrides[entry.key] = entry.value as bool;
+              _pubComicCoverOffsetOverrides[entry.key] = entry.value as bool;
             }
           }
         }
         if (rCoTs > 0) _comicOverridesUpdatedAtMs = rCoTs;
       } else if (cm != null && _comicOverridesUpdatedAtMs == 0) {
         for (final entry in cm.entries) {
-          comicModeOverrides[entry.key] = entry.value.toString();
+          _pubComicModeOverrides[entry.key] = entry.value.toString();
         }
       }
 
       final rFavTs = (map['favoritesUpdatedAtMs'] as num?)?.toInt() ?? 0;
       final favs = map['favoriteTrackIds'] as List<dynamic>?;
       if (favs != null && rFavTs >= _favoritesUpdatedAtMs) {
-        favoriteTrackIds
+        _pubFavoriteTrackIds
           ..clear()
           ..addAll(favs.map((e) => e.toString()));
         _favoritesUpdatedAtMs = rFavTs;
@@ -1486,7 +1922,7 @@ class AioAppState extends ChangeNotifier {
       final rPlTs = (map['playlistsUpdatedAtMs'] as num?)?.toInt() ?? 0;
       final pls = map['playlists'] as List<dynamic>?;
       if (pls != null && rPlTs >= _playlistsUpdatedAtMs) {
-        playlists
+        _pubPlaylists
           ..clear()
           ..addAll(
             pls
@@ -1499,10 +1935,10 @@ class AioAppState extends ChangeNotifier {
       final rLoTs = (map['lyricOffsetsUpdatedAtMs'] as num?)?.toInt() ?? 0;
       final lo = map['lyricOffsetsMs'] as Map<String, dynamic>?;
       if (lo != null && rLoTs >= _lyricOffsetsUpdatedAtMs) {
-        lyricOffsetsMs.clear();
+        _pubLyricOffsetsMs.clear();
         for (final entry in lo.entries) {
           final v = (entry.value as num?)?.toInt() ?? 0;
-          if (v != 0) lyricOffsetsMs[entry.key] = v;
+          if (v != 0) _pubLyricOffsetsMs[entry.key] = v;
         }
         _lyricOffsetsUpdatedAtMs = rLoTs;
       }
@@ -1510,7 +1946,7 @@ class AioAppState extends ChangeNotifier {
       final rRecTs = (map['recentTracksUpdatedAtMs'] as num?)?.toInt() ?? 0;
       final rec = map['recentTrackIds'] as List<dynamic>?;
       if (rec != null && rRecTs >= _recentTracksUpdatedAtMs) {
-        recentTrackIds
+        _pubRecentTrackIds
           ..clear()
           ..addAll(rec.map((e) => e.toString()));
         _recentTracksUpdatedAtMs = rRecTs;
@@ -1542,6 +1978,9 @@ class AioAppState extends ChangeNotifier {
   }
 
   Future<void> setLibraryRoot(String path, {bool initializeDirs = false}) async {
+    if (isVaultUnlocked) {
+      await lockVault();
+    }
     final storable = _toStorableLibraryPath(path);
     device = device.copyWith(libraryRootPath: storable);
     _coverCache.clear();
@@ -1552,6 +1991,7 @@ class AioAppState extends ChangeNotifier {
     if (initializeDirs) {
       await rust.initLibraryRoot(rootPath: absRoot);
     }
+    await _initVaultStatusAndRestoreSession();
     await scanLibrary();
   }
 
@@ -1674,6 +2114,26 @@ class AioAppState extends ChangeNotifier {
     String? coverExt,
     bool clearCover = false,
   }) async {
+    if (isVaultUnlocked &&
+        (series.id.startsWith('vcms_') || series.relPath.startsWith('Vault/'))) {
+      final ok = await rust_vault.vaultUpdateComicMetadata(
+        seriesId: series.id,
+        title: title,
+        author: author,
+        summary: summary,
+        tags: tags,
+        mangaRtl: mangaRtl,
+        webtoon: webtoon,
+        coverBytes: coverBytes,
+        coverExt: coverExt,
+        clearCover: clearCover,
+      );
+      if (ok) {
+        await invalidateCoverCachePrefix('cms_${series.id}_');
+        await refreshVaultLibrary();
+      }
+      return ok;
+    }
     final root = resolvedLibraryRootPath;
     if (root.isEmpty) return false;
     final ok = await rust.updateComicSeriesMetadata(
@@ -1705,6 +2165,23 @@ class AioAppState extends ChangeNotifier {
     Uint8List? coverBytes,
     String? coverExt,
   }) async {
+    if (isVaultUnlocked && novel.absPath.startsWith('aiov://')) {
+      final ok = await rust_vault.vaultUpdateEpubMetadata(
+        novelId: novel.id,
+        title: title,
+        author: author,
+        description: description,
+        tags: tags,
+        coverBytes: coverBytes,
+        coverExt: coverExt,
+      );
+      if (ok) {
+        NovelSessionCache.instance.invalidate(novel.absPath);
+        await invalidateCoverCachePrefix('nvl_${novel.id}_');
+        await refreshVaultLibrary();
+      }
+      return ok;
+    }
     final root = resolvedLibraryRootPath;
     if (root.isEmpty) return false;
     final ok = await rust.updateEpubMetadata(
@@ -1736,6 +2213,25 @@ class AioAppState extends ChangeNotifier {
     String? lyricsText,
     MusicController? music,
   }) async {
+    if (isVaultUnlocked && track.absPath.startsWith('aiov://')) {
+      final ok = await rust_vault.vaultUpdateMusicMetadata(
+        trackId: track.id,
+        title: title,
+        artist: artist,
+        album: album,
+        trackNumber: trackNumber,
+        coverBytes: coverBytes,
+        clearCover: clearCover,
+        lyricsText: lyricsText,
+      );
+      if (ok) {
+        await invalidateCoverCachePrefix('trk_${track.id}_');
+        await invalidateCoverCachePrefix('art_${track.id}_');
+        await refreshVaultLibrary();
+        music?.syncLibraryMetadata(tracks);
+      }
+      return ok;
+    }
     final root = resolvedLibraryRootPath;
     if (root.isEmpty) return false;
     Future<bool> writeOp() => rust.updateMusicMetadata(
@@ -1791,7 +2287,13 @@ class AioAppState extends ChangeNotifier {
   ) async {
     if (_coverCache.containsKey(key)) return _coverCache[key];
 
-    final diskFile = _diskThumbFile(key);
+    // NEVER write decrypted Vault thumbnails to plaintext disk cache!
+    final ramOnly = isVaultUnlocked ||
+        key.contains('vnvl_') ||
+        key.contains('vcms_') ||
+        key.contains('vtrk_');
+
+    final diskFile = ramOnly ? null : _diskThumbFile(key);
     if (diskFile != null && await diskFile.exists()) {
       try {
         final bytes = await diskFile.readAsBytes();
@@ -1816,6 +2318,11 @@ class AioAppState extends ChangeNotifier {
   }
 
   Future<Uint8List?> loadTrackCover(MusicTrack track) {
+    if (track.absPath.startsWith('aiov://') &&
+        !track.hasEmbeddedCover &&
+        (track.folderCoverPath == null || track.folderCoverPath!.isEmpty)) {
+      return Future.value(null);
+    }
     return _loadCoverCached(
       'trk_${track.id}_${track.modifiedMs}',
       () => rust.getTrackCover(
@@ -1827,6 +2334,10 @@ class AioAppState extends ChangeNotifier {
 
   /// Ensures the track's cover image exists as a real image file for Android lockscreen/notification ArtUri.
   Future<Uri?> resolveTrackArtUri(MusicTrack track) async {
+    // Vault covers never touch plaintext disk storage
+    if (track.absPath.startsWith('aiov://') || track.id.startsWith('vtrk_')) {
+      return null;
+    }
     final bytes = await loadTrackCover(track);
     if (bytes == null || bytes.isEmpty || _thumbsDir == null) return null;
     final isPng = bytes.length >= 4 &&
@@ -1892,23 +2403,20 @@ class AioAppState extends ChangeNotifier {
       updatedAtMs: DateTime.now().millisecondsSinceEpoch,
     );
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   Future<void> addNovelBookmark(String novelId, NovelBookmark bm) async {
     final list = novelBookmarks.putIfAbsent(novelId, () => []);
     list.insert(0, bm);
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   Future<void> removeNovelBookmark(String novelId, String bookmarkId) async {
     novelBookmarks[novelId]?.removeWhere((b) => b.id == bookmarkId);
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   Future<void> renameNovelBookmark(
@@ -1922,8 +2430,7 @@ class AioAppState extends ChangeNotifier {
     if (idx < 0) return;
     list[idx] = list[idx].copyWith(name: newName.trim());
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   // --- Novel Custom Categories / Collections (Cloud-Synced) ---
@@ -1944,10 +2451,9 @@ class AioAppState extends ChangeNotifier {
       createdAtMs: now,
     );
     novelCollections.add(col);
-    _novelCollectionsUpdatedAtMs = now;
+    if (!isVaultUnlocked) _novelCollectionsUpdatedAtMs = now;
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
     return col;
   }
 
@@ -1957,20 +2463,22 @@ class AioAppState extends ChangeNotifier {
     final idx = novelCollections.indexWhere((c) => c.id == collectionId);
     if (idx < 0) return;
     novelCollections[idx] = novelCollections[idx].copyWith(name: clean);
-    _novelCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _novelCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   Future<void> deleteNovelCollection(String collectionId) async {
     final before = novelCollections.length;
     novelCollections.removeWhere((c) => c.id == collectionId);
     if (novelCollections.length == before) return;
-    _novelCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _novelCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   Future<void> setNovelCollectionsForBook(
@@ -1994,10 +2502,11 @@ class AioAppState extends ChangeNotifier {
       }
     }
     if (!changed) return;
-    _novelCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _novelCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   Future<void> setBooksForNovelCollection(
@@ -2009,10 +2518,11 @@ class AioAppState extends ChangeNotifier {
     novelCollections[idx] = novelCollections[idx].copyWith(
       novelIds: selectedNovelIds.toList(),
     );
-    _novelCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _novelCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   // --- Comic Custom Categories / Collections (Cloud-Synced) ---
@@ -2033,10 +2543,9 @@ class AioAppState extends ChangeNotifier {
       createdAtMs: now,
     );
     comicCollections.add(col);
-    _comicCollectionsUpdatedAtMs = now;
+    if (!isVaultUnlocked) _comicCollectionsUpdatedAtMs = now;
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
     return col;
   }
 
@@ -2049,20 +2558,22 @@ class AioAppState extends ChangeNotifier {
     final idx = comicCollections.indexWhere((c) => c.id == collectionId);
     if (idx < 0) return;
     comicCollections[idx] = comicCollections[idx].copyWith(name: clean);
-    _comicCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _comicCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   Future<void> deleteComicCollection(String collectionId) async {
     final before = comicCollections.length;
     comicCollections.removeWhere((c) => c.id == collectionId);
     if (comicCollections.length == before) return;
-    _comicCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _comicCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   Future<void> setComicCollectionsForSeries(
@@ -2086,10 +2597,11 @@ class AioAppState extends ChangeNotifier {
       }
     }
     if (!changed) return;
-    _comicCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _comicCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   Future<void> setSeriesForComicCollection(
@@ -2101,10 +2613,11 @@ class AioAppState extends ChangeNotifier {
     comicCollections[idx] = comicCollections[idx].copyWith(
       comicIds: selectedSeriesIds.toList(),
     );
-    _comicCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _comicCollectionsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   // --- Comic Progress & Per-Series Reading Overrides ---
@@ -2133,18 +2646,20 @@ class AioAppState extends ChangeNotifier {
 
   Future<void> setComicModeOverride(String seriesId, String mode) async {
     comicModeOverrides[seriesId] = mode;
-    _comicOverridesUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _comicOverridesUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   Future<void> setComicRtlOverride(String seriesId, bool rtl) async {
     comicRtlOverrides[seriesId] = rtl;
-    _comicOverridesUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _comicOverridesUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   Future<void> setComicCoverOffsetOverride(
@@ -2152,10 +2667,11 @@ class AioAppState extends ChangeNotifier {
     bool coverOffset,
   ) async {
     comicCoverOffsetOverrides[seriesId] = coverOffset;
-    _comicOverridesUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _comicOverridesUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   Future<void> saveComicProgress(
@@ -2171,8 +2687,7 @@ class AioAppState extends ChangeNotifier {
       updatedAtMs: DateTime.now().millisecondsSinceEpoch,
     );
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   // --- Music Favorites & Playlists ---
@@ -2183,10 +2698,11 @@ class AioAppState extends ChangeNotifier {
     if (!favoriteTrackIds.remove(trackId)) {
       favoriteTrackIds.add(trackId);
     }
-    _favoritesUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _favoritesUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   Future<MusicPlaylist> createPlaylist(String name) async {
@@ -2197,10 +2713,11 @@ class AioAppState extends ChangeNotifier {
       createdAtMs: DateTime.now().millisecondsSinceEpoch,
     );
     playlists.add(pl);
-    _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
     return pl;
   }
 
@@ -2208,18 +2725,20 @@ class AioAppState extends ChangeNotifier {
     final idx = playlists.indexWhere((p) => p.id == playlistId);
     if (idx < 0) return;
     playlists[idx] = playlists[idx].copyWith(name: newName.trim());
-    _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   Future<void> deletePlaylist(String playlistId) async {
     playlists.removeWhere((p) => p.id == playlistId);
-    _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   Future<void> addTrackToPlaylist(String playlistId, String trackId) async {
@@ -2229,10 +2748,11 @@ class AioAppState extends ChangeNotifier {
     if (!list.contains(trackId)) {
       list.add(trackId);
       playlists[idx] = playlists[idx].copyWith(trackIds: list);
-      _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+      if (!isVaultUnlocked) {
+        _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+      }
       notifyListeners();
-      await _saveToDisk();
-      _emitGlobalChanged();
+      await _persistActiveState();
     }
   }
 
@@ -2241,10 +2761,11 @@ class AioAppState extends ChangeNotifier {
     if (idx < 0) return;
     final list = List<String>.from(playlists[idx].trackIds)..remove(trackId);
     playlists[idx] = playlists[idx].copyWith(trackIds: list);
-    _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   Set<String> playlistIdsForTrack(String trackId) {
@@ -2275,10 +2796,11 @@ class AioAppState extends ChangeNotifier {
       }
     }
     if (!changed) return;
-    _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   Future<void> setTracksForPlaylist(
@@ -2293,10 +2815,11 @@ class AioAppState extends ChangeNotifier {
       if (seen.add(id)) deduped.add(id);
     }
     playlists[idx] = playlists[idx].copyWith(trackIds: deduped);
-    _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   /// Moves track from [oldIndex] to final destination [newIndex] (matches Flutter's `onReorderItem`).
@@ -2314,10 +2837,11 @@ class AioAppState extends ChangeNotifier {
     final moved = list.removeAt(oldIndex);
     list.insert(target, moved);
     playlists[idx] = playlists[idx].copyWith(trackIds: list);
-    _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _playlistsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   Future<void> saveLocalMusicSession({
@@ -2327,6 +2851,7 @@ class AioAppState extends ChangeNotifier {
     required int positionMs,
     required List<String> queueIds,
   }) async {
+    if (isVaultUnlocked || lastTrackId.startsWith('vtrk_')) return;
     final cappedQueue = queueIds.take(200).toList();
     device = device.copyWith(
       musicPlayMode: playMode,
@@ -2354,21 +2879,37 @@ class AioAppState extends ChangeNotifier {
     } else {
       lyricOffsetsMs[trackId] = clamped;
     }
-    _lyricOffsetsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _lyricOffsetsUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 
   Future<void> recordRecentTrack(String trackId) async {
+    final isVaultTrack = trackId.startsWith('vtrk_');
+    if (isVaultTrack && !isVaultUnlocked) return;
+    if (!isVaultTrack && isVaultUnlocked) {
+      _pubRecentTrackIds.remove(trackId);
+      _pubRecentTrackIds.insert(0, trackId);
+      if (_pubRecentTrackIds.length > 80) {
+        _pubRecentTrackIds.removeRange(80, _pubRecentTrackIds.length);
+      }
+      _recentTracksUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+      notifyListeners();
+      await _saveToDisk();
+      _emitGlobalChanged();
+      return;
+    }
     recentTrackIds.remove(trackId);
     recentTrackIds.insert(0, trackId);
     if (recentTrackIds.length > 80) {
       recentTrackIds.removeRange(80, recentTrackIds.length);
     }
-    _recentTracksUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) {
+      _recentTracksUpdatedAtMs = DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
-    await _saveToDisk();
-    _emitGlobalChanged();
+    await _persistActiveState();
   }
 }

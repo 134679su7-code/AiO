@@ -5,12 +5,13 @@ use crate::core::util::{
     is_library_transfer_dir, make_stable_id, modified_ms, natural_cmp, normalize_rel_path,
     now_ms, xml_escape,
 };
+use crate::core::vault;
 use anyhow::{anyhow, Result};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use std::cmp::Ordering;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use zip::write::SimpleFileOptions;
@@ -36,6 +37,74 @@ struct CachedCbzIndex {
 }
 
 static CBZ_INDEX_CACHE: OnceLock<Mutex<Vec<CachedCbzIndex>>> = OnceLock::new();
+static VAULT_CBZ_RAM_CACHE: OnceLock<Mutex<Vec<(String, Arc<Vec<u8>>)>>> = OnceLock::new();
+
+pub fn clear_vault_caches() {
+    if let Some(cache) = CBZ_INDEX_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.retain(|c| !vault::is_vault_uri(&c.path));
+        }
+    }
+    if let Some(cache) = VAULT_CBZ_RAM_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+        }
+    }
+}
+
+fn load_vault_cbz_bytes_cached(uri: &str) -> Result<Arc<Vec<u8>>> {
+    let cache = VAULT_CBZ_RAM_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((_, bytes)) = guard.iter().find(|(k, _)| k == uri) {
+            return Ok(bytes.clone());
+        }
+    }
+    let decrypted = Arc::new(vault::read_vault_blob_bytes(uri)?);
+    if let Ok(mut guard) = cache.lock() {
+        guard.retain(|(k, _)| k != uri);
+        guard.push((uri.to_string(), decrypted.clone()));
+        while guard.len() > 2 {
+            guard.remove(0);
+        }
+    }
+    Ok(decrypted)
+}
+
+pub fn scan_single_cbz_for_vault(parent: &Path, path: &Path) -> Result<ComicSeries> {
+    let (vol, info) = make_cbz_volume(parent, path)?;
+    let meta = info.unwrap_or_default();
+    let title = if !meta.series.is_empty() {
+        meta.series.clone()
+    } else {
+        vol.title.clone()
+    };
+    let rel_path = vol.rel_path.clone();
+    let cover_path = vol.abs_path.clone();
+    let total_pages_hint = vol.page_count;
+    let mod_ms = vol.modified_ms;
+    Ok(ComicSeries {
+        id: make_stable_id("cms", &rel_path),
+        title,
+        author: meta.author,
+        description: meta.summary,
+        tags: meta.tags,
+        manga_rtl_hint: meta.manga_rtl,
+        webtoon_hint: meta.webtoon,
+        folder: String::new(),
+        rel_path,
+        cover_volume_path: cover_path,
+        cover_volume_kind: "cbz".to_string(),
+        volumes: vec![vol],
+        total_pages_hint,
+        modified_ms: mod_ms,
+    })
+}
+
+pub fn scan_single_dir_for_vault(parent: &Path, dir: &Path) -> Vec<ComicSeries> {
+    let mut out = Vec::new();
+    collect_series_from_dir(parent, parent, dir, &mut out);
+    out
+}
 
 fn is_series_cover_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -592,35 +661,57 @@ fn make_dir_volume(library_root: &Path, dir: &Path) -> Result<(ComicVolume, Opti
 }
 
 fn list_cbz_image_names_cached(path: &Path) -> Result<Arc<Vec<String>>> {
-    let meta = fs::metadata(path)?;
-    let size_bytes = meta.len();
-    let mod_ms = modified_ms(&meta);
     let key = path.to_string_lossy().to_string();
+    let is_vault = vault::is_vault_uri(&key);
+
+    let (size_bytes, mod_ms) = if is_vault {
+        (0u64, 0i64)
+    } else {
+        let meta = fs::metadata(path)?;
+        (meta.len(), modified_ms(&meta))
+    };
 
     let cache = CBZ_INDEX_CACHE.get_or_init(|| Mutex::new(Vec::new()));
     if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard
-            .iter()
-            .find(|c| c.path == key && c.size_bytes == size_bytes && c.modified_ms == mod_ms)
-        {
+        if let Some(hit) = guard.iter().find(|c| {
+            c.path == key && (is_vault || (c.size_bytes == size_bytes && c.modified_ms == mod_ms))
+        }) {
             return Ok(hit.pages.clone());
         }
     }
 
-    let file = File::open(path)?;
-    let mut archive = ZipArchive::new(file)?;
     let mut names = Vec::new();
-    for i in 0..archive.len() {
-        let entry = archive.by_index(i)?;
-        if entry.is_dir() {
-            continue;
+    if is_vault {
+        let raw = load_vault_cbz_bytes_cached(&key)?;
+        let mut archive = ZipArchive::new(Cursor::new(raw.as_slice()))?;
+        for i in 0..archive.len() {
+            let entry = archive.by_index(i)?;
+            if entry.is_dir() {
+                continue;
+            }
+            let name = entry.name().to_string();
+            if name.split('/').any(is_hidden_or_junk) {
+                continue;
+            }
+            if is_image_ext(Path::new(&name)) {
+                names.push(name);
+            }
         }
-        let name = entry.name().to_string();
-        if name.split('/').any(is_hidden_or_junk) {
-            continue;
-        }
-        if is_image_ext(Path::new(&name)) {
-            names.push(name);
+    } else {
+        let file = File::open(path)?;
+        let mut archive = ZipArchive::new(file)?;
+        for i in 0..archive.len() {
+            let entry = archive.by_index(i)?;
+            if entry.is_dir() {
+                continue;
+            }
+            let name = entry.name().to_string();
+            if name.split('/').any(is_hidden_or_junk) {
+                continue;
+            }
+            if is_image_ext(Path::new(&name)) {
+                names.push(name);
+            }
         }
     }
     names.sort_by(|a, b| natural_cmp(a, b));
@@ -693,12 +784,21 @@ pub fn read_page_bytes(abs_path: &str, kind: &str, page_index: u32) -> Result<Ve
         let target = names
             .get(page_index as usize)
             .ok_or_else(|| anyhow!("Page {} out of range", page_index))?;
-        let file = File::open(path)?;
-        let mut archive = ZipArchive::new(file)?;
-        let mut entry = archive.by_name(target)?;
-        let mut buf = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut buf)?;
-        buf
+        if vault::is_vault_uri(abs_path) {
+            let cbz_bytes = load_vault_cbz_bytes_cached(abs_path)?;
+            let mut archive = ZipArchive::new(Cursor::new(cbz_bytes.as_slice()))?;
+            let mut entry = archive.by_name(target)?;
+            let mut buf = Vec::with_capacity(entry.size() as usize);
+            entry.read_to_end(&mut buf)?;
+            buf
+        } else {
+            let file = File::open(path)?;
+            let mut archive = ZipArchive::new(file)?;
+            let mut entry = archive.by_name(target)?;
+            let mut buf = Vec::with_capacity(entry.size() as usize);
+            entry.read_to_end(&mut buf)?;
+            buf
+        }
     } else {
         let paths = list_dir_image_paths(path)?;
         let target = paths
@@ -711,6 +811,10 @@ pub fn read_page_bytes(abs_path: &str, kind: &str, page_index: u32) -> Result<Ve
 
 pub fn read_cover_bytes(abs_path: &str, kind: &str) -> Result<Option<Vec<u8>>> {
     if kind == "file" {
+        if vault::is_vault_uri(abs_path) {
+            let raw = vault::read_vault_blob_bytes(abs_path)?;
+            return Ok(Some(crate::core::avif::decode_avif_to_bmp_if_needed(raw)?));
+        }
         let p = Path::new(abs_path);
         if p.is_file() {
             let raw = fs::read(p)?;

@@ -7,6 +7,7 @@ use crate::core::util::{
     is_hidden_or_junk, is_inside_root, is_library_transfer_dir, is_novel_ext, make_stable_id,
     modified_ms, natural_cmp, normalize_rel_path, now_ms, xml_escape,
 };
+use crate::core::vault;
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
 use quick_xml::events::Event;
@@ -14,7 +15,7 @@ use quick_xml::Reader;
 use regex::Regex;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Seek, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use walkdir::WalkDir;
@@ -51,6 +52,23 @@ pub fn scan_novels_dir(library_root: &Path, novels_root: &Path) -> Vec<NovelItem
 
     novels.sort_by(|a, b| natural_cmp(&a.folder, &b.folder).then_with(|| natural_cmp(&a.title, &b.title)));
     novels
+}
+
+pub fn scan_single_novel_for_vault(parent: &Path, path: &Path, fmt: &str) -> Result<NovelItem> {
+    parse_novel_item(parent, parent, path, fmt)
+}
+
+pub fn clear_vault_caches() {
+    if let Some(cache) = TXT_BOOK_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.retain(|b| !vault::is_vault_uri(&b.path));
+        }
+    }
+    if let Some(cache) = EPUB_STRUCT_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.retain(|b| !vault::is_vault_uri(&b.path));
+        }
+    }
 }
 
 fn parse_novel_item(library_root: &Path, novels_root: &Path, path: &Path, fmt: &str) -> Result<NovelItem> {
@@ -164,22 +182,30 @@ struct CachedTxtBook {
 static TXT_BOOK_CACHE: OnceLock<Mutex<Vec<CachedTxtBook>>> = OnceLock::new();
 
 fn load_txt_chapters_cached(path: &Path) -> Result<Arc<Vec<SplitChapter>>> {
-    let meta = fs::metadata(path)?;
-    let size_bytes = meta.len();
-    let mod_ms = modified_ms(&meta);
     let key = path.to_string_lossy().to_string();
+    let is_vault = vault::is_vault_uri(&key);
+
+    let (size_bytes, mod_ms) = if is_vault {
+        (0u64, 0i64)
+    } else {
+        let meta = fs::metadata(path)?;
+        (meta.len(), modified_ms(&meta))
+    };
 
     let cache = TXT_BOOK_CACHE.get_or_init(|| Mutex::new(Vec::new()));
     if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard
-            .iter()
-            .find(|b| b.path == key && b.size_bytes == size_bytes && b.modified_ms == mod_ms)
-        {
+        if let Some(hit) = guard.iter().find(|b| {
+            b.path == key && (is_vault || (b.size_bytes == size_bytes && b.modified_ms == mod_ms))
+        }) {
             return Ok(hit.chapters.clone());
         }
     }
 
-    let bytes = fs::read(path)?;
+    let bytes = if is_vault {
+        vault::read_vault_blob_bytes(&key)?
+    } else {
+        fs::read(path)?
+    };
     let text = decode_text_bytes(&bytes);
     let chapters = Arc::new(split_txt_chapters(&text));
 
@@ -291,17 +317,21 @@ struct CachedEpubBook {
 static EPUB_STRUCT_CACHE: OnceLock<Mutex<Vec<CachedEpubBook>>> = OnceLock::new();
 
 fn load_epub_structure_cached(path: &Path) -> Result<Arc<EpubStructure>> {
-    let meta = fs::metadata(path)?;
-    let size_bytes = meta.len();
-    let mod_ms = modified_ms(&meta);
     let key = path.to_string_lossy().to_string();
+    let is_vault = vault::is_vault_uri(&key);
+
+    let (size_bytes, mod_ms) = if is_vault {
+        (0u64, 0i64)
+    } else {
+        let meta = fs::metadata(path)?;
+        (meta.len(), modified_ms(&meta))
+    };
 
     let cache = EPUB_STRUCT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
     if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard
-            .iter()
-            .find(|b| b.path == key && b.size_bytes == size_bytes && b.modified_ms == mod_ms)
-        {
+        if let Some(hit) = guard.iter().find(|b| {
+            b.path == key && (is_vault || (b.size_bytes == size_bytes && b.modified_ms == mod_ms))
+        }) {
             return Ok(hit.structure.clone());
         }
     }
@@ -350,7 +380,7 @@ fn resolve_zip_path(base_dir: &str, href: &str) -> String {
     parts.join("/")
 }
 
-fn read_zip_bytes(archive: &mut ZipArchive<File>, name: &str) -> Option<Vec<u8>> {
+fn read_zip_bytes<R: Read + Seek>(archive: &mut ZipArchive<R>, name: &str) -> Option<Vec<u8>> {
     if let Ok(mut file) = archive.by_name(name) {
         let mut buf = Vec::new();
         if file.read_to_end(&mut buf).is_ok() {
@@ -372,9 +402,25 @@ fn read_zip_bytes(archive: &mut ZipArchive<File>, name: &str) -> Option<Vec<u8>>
     None
 }
 
-fn read_zip_string(archive: &mut ZipArchive<File>, name: &str) -> Option<String> {
+fn read_zip_string<R: Read + Seek>(archive: &mut ZipArchive<R>, name: &str) -> Option<String> {
     let buf = read_zip_bytes(archive, name)?;
     Some(decode_text_bytes(&buf))
+}
+
+fn read_epub_entry_bytes(abs_path: &str, name: &str) -> Result<Option<Vec<u8>>> {
+    if vault::is_vault_uri(abs_path) {
+        let raw = vault::read_vault_blob_bytes(abs_path)?;
+        let mut archive = ZipArchive::new(Cursor::new(raw))?;
+        Ok(read_zip_bytes(&mut archive, name))
+    } else {
+        let file = File::open(Path::new(abs_path))?;
+        let mut archive = ZipArchive::new(file)?;
+        Ok(read_zip_bytes(&mut archive, name))
+    }
+}
+
+fn read_epub_entry_string(abs_path: &str, name: &str) -> Result<Option<String>> {
+    Ok(read_epub_entry_bytes(abs_path, name)?.map(|b| decode_text_bytes(&b)))
 }
 
 fn strip_simple_html(raw: &str) -> String {
@@ -395,11 +441,22 @@ fn strip_simple_html(raw: &str) -> String {
 }
 
 fn read_epub_structure(path: &Path) -> Result<EpubStructure> {
+    let path_str = path.to_string_lossy();
+    if vault::is_vault_uri(&path_str) {
+        let bytes = vault::read_vault_blob_bytes(&path_str)?;
+        let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+        return read_epub_structure_from_archive(&mut archive);
+    }
     let file = File::open(path)?;
     let mut archive = ZipArchive::new(file)?;
+    read_epub_structure_from_archive(&mut archive)
+}
 
+fn read_epub_structure_from_archive<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+) -> Result<EpubStructure> {
     // 1. META-INF/container.xml -> rootfile full-path
-    let container_xml = read_zip_string(&mut archive, "META-INF/container.xml")
+    let container_xml = read_zip_string(archive, "META-INF/container.xml")
         .ok_or_else(|| anyhow!("Missing META-INF/container.xml"))?;
     let mut opf_path = String::new();
     let mut reader = Reader::from_str(&container_xml);
@@ -428,7 +485,7 @@ fn read_epub_structure(path: &Path) -> Result<EpubStructure> {
         .rsplit_once('/')
         .map(|(d, _)| d.to_string())
         .unwrap_or_default();
-    let opf_xml = read_zip_string(&mut archive, &opf_path)
+    let opf_xml = read_zip_string(archive, &opf_path)
         .ok_or_else(|| anyhow!("Missing OPF file: {}", opf_path))?;
 
     let mut title = String::new();
@@ -536,14 +593,14 @@ fn read_epub_structure(path: &Path) -> Result<EpubStructure> {
 
     let mut toc_titles = HashMap::new();
     if let Some(ncx) = ncx_href {
-        if let Some(xml) = read_zip_string(&mut archive, &ncx) {
+        if let Some(xml) = read_zip_string(archive, &ncx) {
             let ncx_dir = ncx.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
             parse_ncx_titles(&xml, ncx_dir, &mut toc_titles);
         }
     }
     if toc_titles.is_empty() {
         if let Some(nav) = nav_href {
-            if let Some(xml) = read_zip_string(&mut archive, &nav) {
+            if let Some(xml) = read_zip_string(archive, &nav) {
                 let nav_dir = nav.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
                 parse_nav_titles(&xml, nav_dir, &mut toc_titles);
             }
@@ -555,7 +612,7 @@ fn read_epub_structure(path: &Path) -> Result<EpubStructure> {
     let mut total_chars = 0u64;
     if spine_hrefs.len() <= 350 {
         for (i, href) in spine_hrefs.iter().enumerate() {
-            if let Some(html) = read_zip_string(&mut archive, href) {
+            if let Some(html) = read_zip_string(archive, href) {
                 let plain = strip_simple_html(&html);
                 let cnt = plain.chars().filter(|c| !c.is_whitespace()).count() as u32;
                 chapter_char_counts[i] = cnt;
@@ -947,26 +1004,22 @@ pub fn get_toc(abs_path: &str, format: &str) -> Result<NovelTocResult> {
 
     let mut description = epub.description.clone();
     if description.is_empty() && !epub.spine_hrefs.is_empty() {
-        if let Ok(file) = File::open(path) {
-            if let Ok(mut archive) = ZipArchive::new(file) {
-                for href in epub.spine_hrefs.iter().take(3) {
-                    if let Some(html) = read_zip_string(&mut archive, href) {
-                        let ch_dir = href.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-                        let mut blocks = html_to_blocks(&html, ch_dir);
-                        if let Some(t) = epub.toc_titles.get(href) {
-                            dedup_leading_heading(&mut blocks, t);
-                        }
-                        let texts: Vec<String> = blocks
-                            .into_iter()
-                            .filter(|b| b.kind == "text")
-                            .map(|b| b.value)
-                            .collect();
-                        let ex = make_excerpt_from_paragraphs(&texts, 150);
-                        if !ex.is_empty() {
-                            description = ex;
-                            break;
-                        }
-                    }
+        for href in epub.spine_hrefs.iter().take(3) {
+            if let Ok(Some(html)) = read_epub_entry_string(abs_path, href) {
+                let ch_dir = href.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                let mut blocks = html_to_blocks(&html, ch_dir);
+                if let Some(t) = epub.toc_titles.get(href) {
+                    dedup_leading_heading(&mut blocks, t);
+                }
+                let texts: Vec<String> = blocks
+                    .into_iter()
+                    .filter(|b| b.kind == "text")
+                    .map(|b| b.value)
+                    .collect();
+                let ex = make_excerpt_from_paragraphs(&texts, 150);
+                if !ex.is_empty() {
+                    description = ex;
+                    break;
                 }
             }
         }
@@ -1016,9 +1069,7 @@ pub fn get_chapter(abs_path: &str, format: &str, chapter_index: u32) -> Result<N
         .spine_hrefs
         .get(chapter_index as usize)
         .ok_or_else(|| anyhow!("EPUB spine index {} out of range", chapter_index))?;
-    let file = File::open(path)?;
-    let mut archive = ZipArchive::new(file)?;
-    let html = read_zip_string(&mut archive, href)
+    let html = read_epub_entry_string(abs_path, href)?
         .ok_or_else(|| anyhow!("Failed to read EPUB chapter {}", href))?;
     let title = epub
         .toc_titles
@@ -1050,10 +1101,7 @@ pub fn get_novel_image_bytes(
     let raw = if image_ref.starts_with("data:") {
         decode_data_uri_bytes(image_ref)
     } else {
-        let path = Path::new(abs_path);
-        let file = File::open(path)?;
-        let mut archive = ZipArchive::new(file)?;
-        read_zip_bytes(&mut archive, image_ref)
+        read_epub_entry_bytes(abs_path, image_ref)?
     };
     match raw {
         Some(bytes) => Ok(Some(crate::core::avif::decode_avif_to_bmp_if_needed(bytes)?)),
@@ -1067,21 +1115,25 @@ pub fn get_novel_cover_bytes(
     cover_path: Option<String>,
 ) -> Result<Option<Vec<u8>>> {
     let path = Path::new(abs_path);
-    // 1. Sibling cover file
+    // 1. Sibling cover file (or vault encrypted cover blob)
     if let Some(cp) = cover_path {
-        let p = Path::new(&cp);
-        if p.is_file() {
-            let raw = fs::read(p)?;
-            return Ok(Some(crate::core::avif::decode_avif_to_bmp_if_needed(raw)?));
+        if vault::is_vault_uri(&cp) {
+            if let Ok(raw) = vault::read_vault_blob_bytes(&cp) {
+                return Ok(Some(crate::core::avif::decode_avif_to_bmp_if_needed(raw)?));
+            }
+        } else {
+            let p = Path::new(&cp);
+            if p.is_file() {
+                let raw = fs::read(p)?;
+                return Ok(Some(crate::core::avif::decode_avif_to_bmp_if_needed(raw)?));
+            }
         }
     }
     // 2. EPUB embedded cover
     if format == "epub" {
         if let Ok(epub) = load_epub_structure_cached(path) {
             if let Some(href) = &epub.cover_href {
-                let file = File::open(path)?;
-                let mut archive = ZipArchive::new(file)?;
-                if let Some(bytes) = read_zip_bytes(&mut archive, href) {
+                if let Some(bytes) = read_epub_entry_bytes(abs_path, href)? {
                     return Ok(Some(crate::core::avif::decode_avif_to_bmp_if_needed(bytes)?));
                 }
             }
@@ -1185,10 +1237,27 @@ pub fn search_novel(
     }
 
     let epub = load_epub_structure_cached(path)?;
-    let file = File::open(path)?;
-    let mut archive = ZipArchive::new(file)?;
+    if vault::is_vault_uri(abs_path) {
+        let raw = vault::read_vault_blob_bytes(abs_path)?;
+        let mut archive = ZipArchive::new(Cursor::new(raw))?;
+        search_epub_archive(&epub, &mut archive, &needle, limit, &mut results);
+    } else {
+        let file = File::open(path)?;
+        let mut archive = ZipArchive::new(file)?;
+        search_epub_archive(&epub, &mut archive, &needle, limit, &mut results);
+    }
+    Ok(results)
+}
+
+fn search_epub_archive<R: Read + Seek>(
+    epub: &EpubStructure,
+    archive: &mut ZipArchive<R>,
+    needle: &str,
+    limit: usize,
+    results: &mut Vec<NovelSearchMatch>,
+) {
     for (idx, href) in epub.spine_hrefs.iter().enumerate() {
-        let Some(html) = read_zip_string(&mut archive, href) else {
+        let Some(html) = read_zip_string(archive, href) else {
             continue;
         };
         let title = epub
@@ -1201,16 +1270,16 @@ pub fn search_novel(
         dedup_leading_heading(&mut blocks, &title);
         let mut per_ch = 0usize;
         for (b_idx, block) in blocks.iter().enumerate() {
-            if block.kind != "image" && block.kind != "divider" && block.value.to_lowercase().contains(&needle) {
+            if block.kind != "image" && block.kind != "divider" && block.value.to_lowercase().contains(needle) {
                 results.push(NovelSearchMatch {
                     chapter_index: idx as u32,
                     chapter_title: title.clone(),
                     paragraph_index: b_idx as u32,
-                    snippet: build_snippet(&block.value, &needle),
+                    snippet: build_snippet(&block.value, needle),
                 });
                 per_ch += 1;
                 if results.len() >= limit {
-                    return Ok(results);
+                    return;
                 }
                 if per_ch >= 2 {
                     break;
@@ -1218,7 +1287,6 @@ pub fn search_novel(
             }
         }
     }
-    Ok(results)
 }
 
 pub fn convert_chinese_script(text: &str, mode: &str) -> String {

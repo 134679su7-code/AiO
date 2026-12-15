@@ -136,12 +136,17 @@ class LibraryFileImporter {
     if (paths.isEmpty) return;
 
     try {
-      final summary = await rust.importDroppedPaths(
-        rootPath: root,
-        paths: paths,
-        moveFiles: false,
-      );
-      await appState.scanLibrary();
+      final inVault = appState.isVaultUnlocked;
+      final summary = inVault
+          ? await appState.importPathsToVault(paths, moveFiles: false)
+          : await rust.importDroppedPaths(
+              rootPath: root,
+              paths: paths,
+              moveFiles: false,
+            );
+      if (!inVault) {
+        await appState.scanLibrary();
+      }
       if (context.mounted) {
         final parts = <String>[];
         if (summary.importedNovels > 0) parts.add('${summary.importedNovels} 图书');
@@ -149,7 +154,9 @@ class LibraryFileImporter {
         if (summary.importedMusic > 0) parts.add('${summary.importedMusic} 音乐');
         final msg = parts.isEmpty
             ? '未识别到可导入的新媒体文件'
-            : '已导入：${parts.join(' · ')}';
+            : (inVault
+                ? '已加密导入隐私空间：${parts.join(' · ')}'
+                : '已导入：${parts.join(' · ')}');
         AioToast.show(
           context,
           msg,
@@ -190,10 +197,58 @@ class EmptyShelfHint extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final inVault = appState.isVaultUnlocked;
     final root = appState.resolvedLibraryRootPath;
     final displayRoot = appState.device.libraryRootPath;
     final targetDir =
         root.isEmpty ? '' : '$root${Platform.pathSeparator}$subdirName';
+
+    if (inVault) {
+      return Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: Padding(
+            padding: const EdgeInsets.all(28),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 64,
+                  height: 64,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFF9F0A).withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  alignment: Alignment.center,
+                  child: Icon(icon, size: 30, color: const Color(0xFFFF9F0A)),
+                ),
+                const SizedBox(height: 18),
+                Text(
+                  '隐私空间暂无$categoryLabel',
+                  style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: -0.2,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  Platform.isWindows
+                      ? '直接拖入 $formatsHint 文件或文件夹，或点击顶部「直接导入」「从书库移入」加密保存'
+                      : '点击顶部「导入」或「从书库移入」加密保存 $formatsHint（仅本机可见，绝不参与同步）',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    height: 1.55,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
 
     return Center(
       child: ConstrainedBox(

@@ -201,18 +201,23 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
   }
 
   Future<void> _confirmDeleteWholeSeries(ComicSeries s) async {
+    final isVault = s.id.startsWith('vcms_');
     final targetPath = _seriesRootAbsPath(s);
     final isMulti = s.volumes.length > 1;
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text(isMulti ? '删除整部漫画？' : '删除漫画？'),
+        title: Text(isVault
+            ? '从隐私空间删除？'
+            : (isMulti ? '删除整部漫画？' : '删除漫画？')),
         content: Text(
-          widget.appState.global.useLocalTrash
-              ? (isMulti
-                  ? '将把《${s.title}》整部目录（共 ${s.volumes.length} 话）移入本地回收站。'
-                  : '将把《${s.title}》移入本地回收站。')
-              : '将永久删除本地文件「$targetPath」。',
+          isVault
+              ? '将永久删除隐私空间中的加密漫画《${s.title}》（共 ${s.volumes.length} 话），无法恢复。'
+              : (widget.appState.global.useLocalTrash
+                  ? (isMulti
+                      ? '将把《${s.title}》整部目录（共 ${s.volumes.length} 话）移入本地回收站。'
+                      : '将把《${s.title}》移入本地回收站。')
+                  : '将永久删除本地文件「$targetPath」。'),
         ),
         actions: [
           TextButton(
@@ -225,13 +230,15 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
               foregroundColor: Theme.of(ctx).colorScheme.onError,
             ),
             onPressed: () => Navigator.pop(ctx, true),
-            child: Text(isMulti ? '删除整部' : '删除'),
+            child: Text(isMulti && !isVault ? '删除整部' : '删除'),
           ),
         ],
       ),
     );
     if (ok == true) {
-      final deleted = await widget.appState.deleteItem(targetPath);
+      final deleted = isVault
+          ? await widget.appState.deleteVaultItem('comic', s.id)
+          : await widget.appState.deleteItem(targetPath);
       if (!mounted) return;
       if (deleted) {
         AioToast.show(
@@ -536,7 +543,7 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                               ),
                             ),
                             const Spacer(),
-                            if (volumes.length > 1)
+                            if (volumes.length > 1 && !s.id.startsWith('vcms_'))
                               TextButton.icon(
                                 onPressed: () => setState(
                                   () => _manageChapters = !_manageChapters,
@@ -803,7 +810,23 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                                 color: scheme.onSurfaceVariant,
                               ),
                               onSelected: (v) async {
-                                if (v == 'reveal') {
+                                if (v == 'export_public') {
+                                  await widget.appState.exportVaultItemToPublic(
+                                    'comic',
+                                    s.id,
+                                  );
+                                  if (!context.mounted) return;
+                                  AioToast.show(
+                                    context,
+                                    '已将《${s.title}》移出到公开书库',
+                                    tone: AioToastTone.success,
+                                  );
+                                  if (widget.fromReader) {
+                                    Navigator.of(context).popUntil((r) => r.isFirst);
+                                  } else {
+                                    Navigator.of(context).pop();
+                                  }
+                                } else if (v == 'reveal') {
                                   await widget.appState
                                       .revealInExplorer(_seriesRootAbsPath(s));
                                 } else if (v == 'manage_chapters') {
@@ -814,26 +837,36 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                                   await _confirmDeleteWholeSeries(s);
                                 }
                               },
-                              itemBuilder: (_) => [
-                                if (Platform.isWindows)
-                                  const PopupMenuItem(
-                                    value: 'reveal',
-                                    child: Text('在资源管理器中显示'),
-                                  ),
-                                if (volumes.length > 1)
+                              itemBuilder: (_) {
+                                final isVault = s.id.startsWith('vcms_');
+                                return [
+                                  if (isVault)
+                                    const PopupMenuItem(
+                                      value: 'export_public',
+                                      child: Text('移出到公开书库'),
+                                    ),
+                                  if (Platform.isWindows && !isVault)
+                                    const PopupMenuItem(
+                                      value: 'reveal',
+                                      child: Text('在资源管理器中显示'),
+                                    ),
+                                  if (volumes.length > 1 && !isVault)
+                                    PopupMenuItem(
+                                      value: 'manage_chapters',
+                                      child: Text(
+                                        _manageChapters ? '退出按话删除' : '按话删除…',
+                                      ),
+                                    ),
                                   PopupMenuItem(
-                                    value: 'manage_chapters',
+                                    value: 'delete_whole',
                                     child: Text(
-                                      _manageChapters ? '退出按话删除' : '按话删除…',
+                                      isVault
+                                          ? '从隐私空间删除'
+                                          : (volumes.length > 1 ? '删除整部漫画' : '删除漫画'),
                                     ),
                                   ),
-                                PopupMenuItem(
-                                  value: 'delete_whole',
-                                  child: Text(
-                                    volumes.length > 1 ? '删除整部漫画' : '删除漫画',
-                                  ),
-                                ),
-                              ],
+                                ];
+                              },
                             ),
                             const Spacer(),
                             FilledButton.icon(

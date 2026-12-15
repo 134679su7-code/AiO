@@ -66,32 +66,38 @@ Future<void> main() async {
       );
     };
 
-  // Restore last paused session silently from cached library before frame #1
-  music.restoreSession(
-    libraryTracks: appState.tracks,
-    playModeKey: appState.device.musicPlayMode,
-    volume: appState.device.musicVolume,
-    lastTrackId: appState.device.lastPlayedTrackId,
-    queueIds: appState.device.lastPlayedQueueIds,
-    positionMs: appState.device.lastPlayedPositionMs,
-  );
+  // Restore last paused session silently from cached public library before frame #1
+  if (!appState.isVaultUnlocked) {
+    music.restoreSession(
+      libraryTracks: appState.publicTracks,
+      playModeKey: appState.device.musicPlayMode,
+      volume: appState.device.musicVolume,
+      lastTrackId: appState.device.lastPlayedTrackId,
+      queueIds: appState.device.lastPlayedQueueIds,
+      positionMs: appState.device.lastPlayedPositionMs,
+    );
+  }
   FloatingLyricsService.instance.attach(appState: appState, music: music);
 
   // Keep active queue metadata synced whenever library rescans (e.g. improved tags/artists)
   appState.addListener(() {
-    if (appState.tracks.isNotEmpty) {
+    if (appState.isVaultUnlocked) {
+      if (music.isPlayingVaultQueue && appState.tracks.isNotEmpty) {
+        music.syncLibraryMetadata(appState.tracks);
+      }
+    } else if (appState.publicTracks.isNotEmpty) {
       if (music.currentTrack == null &&
           appState.device.lastPlayedTrackId.isNotEmpty) {
         music.restoreSession(
-          libraryTracks: appState.tracks,
+          libraryTracks: appState.publicTracks,
           playModeKey: appState.device.musicPlayMode,
           volume: appState.device.musicVolume,
           lastTrackId: appState.device.lastPlayedTrackId,
           queueIds: appState.device.lastPlayedQueueIds,
           positionMs: appState.device.lastPlayedPositionMs,
         );
-      } else {
-        music.syncLibraryMetadata(appState.tracks);
+      } else if (!music.isPlayingVaultQueue) {
+        music.syncLibraryMetadata(appState.publicTracks);
       }
     }
     if (appState.global.musicSpectrumEnabled && music.isPlaying) {

@@ -6,6 +6,7 @@
 import 'api/media.dart';
 import 'api/models.dart';
 import 'api/sync.dart';
+import 'api/vault.dart';
 
 import 'dart:async';
 import 'dart:convert';
@@ -71,7 +72,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 2087574866;
+  int get rustContentHash => 656984065;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -310,6 +311,103 @@ abstract class RustLibApi extends BaseApi {
     required bool clearCover,
     String? lyricsText,
   });
+
+  Future<bool> crateApiVaultVaultChangePassphrase({
+    required String rootPath,
+    required String oldPassphrase,
+    required String newPassphrase,
+  });
+
+  Future<bool> crateApiVaultVaultDeleteItem({
+    required String category,
+    required String itemId,
+  });
+
+  Future<bool> crateApiVaultVaultDestroy({
+    required String rootPath,
+    required String passphrase,
+  });
+
+  Future<String> crateApiVaultVaultExportItemToPublic({
+    required String category,
+    required String itemId,
+    required bool removeFromVault,
+  });
+
+  Future<String> crateApiVaultVaultGetStreamUrl({
+    required String blobUri,
+    required String extHint,
+  });
+
+  Future<DropImportSummary> crateApiVaultVaultImportPaths({
+    required List<String> paths,
+    required bool moveFiles,
+  });
+
+  Future<bool> crateApiVaultVaultIsConfigured({required String rootPath});
+
+  Future<bool> crateApiVaultVaultIsUnlocked();
+
+  Future<bool> crateApiVaultVaultLock();
+
+  Future<String> crateApiVaultVaultMaterializeTempPdf({
+    required String blobUri,
+  });
+
+  Future<String> crateApiVaultVaultReadStateJson();
+
+  Future<LibraryScanResult> crateApiVaultVaultScanLibrary();
+
+  Future<Uint8List> crateApiVaultVaultSetup({
+    required String rootPath,
+    required String passphrase,
+  });
+
+  Future<Uint8List?> crateApiVaultVaultUnlockWithPassphrase({
+    required String rootPath,
+    required String passphrase,
+  });
+
+  Future<bool> crateApiVaultVaultUnlockWithRawKey({
+    required String rootPath,
+    required List<int> rawKey,
+  });
+
+  Future<bool> crateApiVaultVaultUpdateComicMetadata({
+    required String seriesId,
+    required String title,
+    required String author,
+    required String summary,
+    required List<String> tags,
+    required bool mangaRtl,
+    required bool webtoon,
+    Uint8List? coverBytes,
+    String? coverExt,
+    required bool clearCover,
+  });
+
+  Future<bool> crateApiVaultVaultUpdateEpubMetadata({
+    required String novelId,
+    required String title,
+    required String author,
+    required String description,
+    required List<String> tags,
+    Uint8List? coverBytes,
+    String? coverExt,
+  });
+
+  Future<bool> crateApiVaultVaultUpdateMusicMetadata({
+    required String trackId,
+    required String title,
+    required String artist,
+    required String album,
+    int? trackNumber,
+    Uint8List? coverBytes,
+    required bool clearCover,
+    String? lyricsText,
+  });
+
+  Future<bool> crateApiVaultVaultWriteStateJson({required String jsonStr});
 }
 
 class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
@@ -2048,6 +2146,725 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         ],
       );
 
+  @override
+  Future<bool> crateApiVaultVaultChangePassphrase({
+    required String rootPath,
+    required String oldPassphrase,
+    required String newPassphrase,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(rootPath, serializer);
+          sse_encode_String(oldPassphrase, serializer);
+          sse_encode_String(newPassphrase, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 52,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiVaultVaultChangePassphraseConstMeta,
+        argValues: [rootPath, oldPassphrase, newPassphrase],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVaultVaultChangePassphraseConstMeta =>
+      const TaskConstMeta(
+        debugName: "vault_change_passphrase",
+        argNames: ["rootPath", "oldPassphrase", "newPassphrase"],
+      );
+
+  @override
+  Future<bool> crateApiVaultVaultDeleteItem({
+    required String category,
+    required String itemId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(category, serializer);
+          sse_encode_String(itemId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 53,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiVaultVaultDeleteItemConstMeta,
+        argValues: [category, itemId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVaultVaultDeleteItemConstMeta =>
+      const TaskConstMeta(
+        debugName: "vault_delete_item",
+        argNames: ["category", "itemId"],
+      );
+
+  @override
+  Future<bool> crateApiVaultVaultDestroy({
+    required String rootPath,
+    required String passphrase,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(rootPath, serializer);
+          sse_encode_String(passphrase, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 54,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiVaultVaultDestroyConstMeta,
+        argValues: [rootPath, passphrase],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVaultVaultDestroyConstMeta => const TaskConstMeta(
+    debugName: "vault_destroy",
+    argNames: ["rootPath", "passphrase"],
+  );
+
+  @override
+  Future<String> crateApiVaultVaultExportItemToPublic({
+    required String category,
+    required String itemId,
+    required bool removeFromVault,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(category, serializer);
+          sse_encode_String(itemId, serializer);
+          sse_encode_bool(removeFromVault, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 55,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiVaultVaultExportItemToPublicConstMeta,
+        argValues: [category, itemId, removeFromVault],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVaultVaultExportItemToPublicConstMeta =>
+      const TaskConstMeta(
+        debugName: "vault_export_item_to_public",
+        argNames: ["category", "itemId", "removeFromVault"],
+      );
+
+  @override
+  Future<String> crateApiVaultVaultGetStreamUrl({
+    required String blobUri,
+    required String extHint,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(blobUri, serializer);
+          sse_encode_String(extHint, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 56,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiVaultVaultGetStreamUrlConstMeta,
+        argValues: [blobUri, extHint],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVaultVaultGetStreamUrlConstMeta =>
+      const TaskConstMeta(
+        debugName: "vault_get_stream_url",
+        argNames: ["blobUri", "extHint"],
+      );
+
+  @override
+  Future<DropImportSummary> crateApiVaultVaultImportPaths({
+    required List<String> paths,
+    required bool moveFiles,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_list_String(paths, serializer);
+          sse_encode_bool(moveFiles, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 57,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_drop_import_summary,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiVaultVaultImportPathsConstMeta,
+        argValues: [paths, moveFiles],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVaultVaultImportPathsConstMeta =>
+      const TaskConstMeta(
+        debugName: "vault_import_paths",
+        argNames: ["paths", "moveFiles"],
+      );
+
+  @override
+  Future<bool> crateApiVaultVaultIsConfigured({required String rootPath}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(rootPath, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 58,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiVaultVaultIsConfiguredConstMeta,
+        argValues: [rootPath],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVaultVaultIsConfiguredConstMeta =>
+      const TaskConstMeta(
+        debugName: "vault_is_configured",
+        argNames: ["rootPath"],
+      );
+
+  @override
+  Future<bool> crateApiVaultVaultIsUnlocked() {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 59,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiVaultVaultIsUnlockedConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVaultVaultIsUnlockedConstMeta =>
+      const TaskConstMeta(debugName: "vault_is_unlocked", argNames: []);
+
+  @override
+  Future<bool> crateApiVaultVaultLock() {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 60,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiVaultVaultLockConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVaultVaultLockConstMeta =>
+      const TaskConstMeta(debugName: "vault_lock", argNames: []);
+
+  @override
+  Future<String> crateApiVaultVaultMaterializeTempPdf({
+    required String blobUri,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(blobUri, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 61,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiVaultVaultMaterializeTempPdfConstMeta,
+        argValues: [blobUri],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVaultVaultMaterializeTempPdfConstMeta =>
+      const TaskConstMeta(
+        debugName: "vault_materialize_temp_pdf",
+        argNames: ["blobUri"],
+      );
+
+  @override
+  Future<String> crateApiVaultVaultReadStateJson() {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 62,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiVaultVaultReadStateJsonConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVaultVaultReadStateJsonConstMeta =>
+      const TaskConstMeta(debugName: "vault_read_state_json", argNames: []);
+
+  @override
+  Future<LibraryScanResult> crateApiVaultVaultScanLibrary() {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 63,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_library_scan_result,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiVaultVaultScanLibraryConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVaultVaultScanLibraryConstMeta =>
+      const TaskConstMeta(debugName: "vault_scan_library", argNames: []);
+
+  @override
+  Future<Uint8List> crateApiVaultVaultSetup({
+    required String rootPath,
+    required String passphrase,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(rootPath, serializer);
+          sse_encode_String(passphrase, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 64,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_list_prim_u_8_strict,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiVaultVaultSetupConstMeta,
+        argValues: [rootPath, passphrase],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVaultVaultSetupConstMeta => const TaskConstMeta(
+    debugName: "vault_setup",
+    argNames: ["rootPath", "passphrase"],
+  );
+
+  @override
+  Future<Uint8List?> crateApiVaultVaultUnlockWithPassphrase({
+    required String rootPath,
+    required String passphrase,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(rootPath, serializer);
+          sse_encode_String(passphrase, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 65,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_list_prim_u_8_strict,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiVaultVaultUnlockWithPassphraseConstMeta,
+        argValues: [rootPath, passphrase],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVaultVaultUnlockWithPassphraseConstMeta =>
+      const TaskConstMeta(
+        debugName: "vault_unlock_with_passphrase",
+        argNames: ["rootPath", "passphrase"],
+      );
+
+  @override
+  Future<bool> crateApiVaultVaultUnlockWithRawKey({
+    required String rootPath,
+    required List<int> rawKey,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(rootPath, serializer);
+          sse_encode_list_prim_u_8_loose(rawKey, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 66,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiVaultVaultUnlockWithRawKeyConstMeta,
+        argValues: [rootPath, rawKey],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVaultVaultUnlockWithRawKeyConstMeta =>
+      const TaskConstMeta(
+        debugName: "vault_unlock_with_raw_key",
+        argNames: ["rootPath", "rawKey"],
+      );
+
+  @override
+  Future<bool> crateApiVaultVaultUpdateComicMetadata({
+    required String seriesId,
+    required String title,
+    required String author,
+    required String summary,
+    required List<String> tags,
+    required bool mangaRtl,
+    required bool webtoon,
+    Uint8List? coverBytes,
+    String? coverExt,
+    required bool clearCover,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(seriesId, serializer);
+          sse_encode_String(title, serializer);
+          sse_encode_String(author, serializer);
+          sse_encode_String(summary, serializer);
+          sse_encode_list_String(tags, serializer);
+          sse_encode_bool(mangaRtl, serializer);
+          sse_encode_bool(webtoon, serializer);
+          sse_encode_opt_list_prim_u_8_strict(coverBytes, serializer);
+          sse_encode_opt_String(coverExt, serializer);
+          sse_encode_bool(clearCover, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 67,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiVaultVaultUpdateComicMetadataConstMeta,
+        argValues: [
+          seriesId,
+          title,
+          author,
+          summary,
+          tags,
+          mangaRtl,
+          webtoon,
+          coverBytes,
+          coverExt,
+          clearCover,
+        ],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVaultVaultUpdateComicMetadataConstMeta =>
+      const TaskConstMeta(
+        debugName: "vault_update_comic_metadata",
+        argNames: [
+          "seriesId",
+          "title",
+          "author",
+          "summary",
+          "tags",
+          "mangaRtl",
+          "webtoon",
+          "coverBytes",
+          "coverExt",
+          "clearCover",
+        ],
+      );
+
+  @override
+  Future<bool> crateApiVaultVaultUpdateEpubMetadata({
+    required String novelId,
+    required String title,
+    required String author,
+    required String description,
+    required List<String> tags,
+    Uint8List? coverBytes,
+    String? coverExt,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(novelId, serializer);
+          sse_encode_String(title, serializer);
+          sse_encode_String(author, serializer);
+          sse_encode_String(description, serializer);
+          sse_encode_list_String(tags, serializer);
+          sse_encode_opt_list_prim_u_8_strict(coverBytes, serializer);
+          sse_encode_opt_String(coverExt, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 68,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiVaultVaultUpdateEpubMetadataConstMeta,
+        argValues: [
+          novelId,
+          title,
+          author,
+          description,
+          tags,
+          coverBytes,
+          coverExt,
+        ],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVaultVaultUpdateEpubMetadataConstMeta =>
+      const TaskConstMeta(
+        debugName: "vault_update_epub_metadata",
+        argNames: [
+          "novelId",
+          "title",
+          "author",
+          "description",
+          "tags",
+          "coverBytes",
+          "coverExt",
+        ],
+      );
+
+  @override
+  Future<bool> crateApiVaultVaultUpdateMusicMetadata({
+    required String trackId,
+    required String title,
+    required String artist,
+    required String album,
+    int? trackNumber,
+    Uint8List? coverBytes,
+    required bool clearCover,
+    String? lyricsText,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(trackId, serializer);
+          sse_encode_String(title, serializer);
+          sse_encode_String(artist, serializer);
+          sse_encode_String(album, serializer);
+          sse_encode_opt_box_autoadd_u_32(trackNumber, serializer);
+          sse_encode_opt_list_prim_u_8_strict(coverBytes, serializer);
+          sse_encode_bool(clearCover, serializer);
+          sse_encode_opt_String(lyricsText, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 69,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiVaultVaultUpdateMusicMetadataConstMeta,
+        argValues: [
+          trackId,
+          title,
+          artist,
+          album,
+          trackNumber,
+          coverBytes,
+          clearCover,
+          lyricsText,
+        ],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVaultVaultUpdateMusicMetadataConstMeta =>
+      const TaskConstMeta(
+        debugName: "vault_update_music_metadata",
+        argNames: [
+          "trackId",
+          "title",
+          "artist",
+          "album",
+          "trackNumber",
+          "coverBytes",
+          "clearCover",
+          "lyricsText",
+        ],
+      );
+
+  @override
+  Future<bool> crateApiVaultVaultWriteStateJson({required String jsonStr}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(jsonStr, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 70,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiVaultVaultWriteStateJsonConstMeta,
+        argValues: [jsonStr],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVaultVaultWriteStateJsonConstMeta =>
+      const TaskConstMeta(
+        debugName: "vault_write_state_json",
+        argNames: ["jsonStr"],
+      );
+
   @protected
   AnyhowException dco_decode_AnyhowException(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
@@ -2336,6 +3153,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   List<PendingOfflineItem> dco_decode_list_pending_offline_item(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_pending_offline_item).toList();
+  }
+
+  @protected
+  List<int> dco_decode_list_prim_u_8_loose(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as List<int>;
   }
 
   @protected
@@ -3138,6 +3961,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       ans_.add(sse_decode_pending_offline_item(deserializer));
     }
     return ans_;
+  }
+
+  @protected
+  List<int> sse_decode_list_prim_u_8_loose(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var len_ = sse_decode_i_32(deserializer);
+    return deserializer.buffer.getUint8List(len_);
   }
 
   @protected
@@ -3994,6 +4824,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     for (final item in self) {
       sse_encode_pending_offline_item(item, serializer);
     }
+  }
+
+  @protected
+  void sse_encode_list_prim_u_8_loose(
+    List<int> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    serializer.buffer.putUint8List(
+      self is Uint8List ? self : Uint8List.fromList(self),
+    );
   }
 
   @protected

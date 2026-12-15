@@ -127,19 +127,41 @@ class _ComicTabState extends State<ComicTab> {
     }
   }
 
+  Future<void> _exportVaultComic(ComicSeries series) async {
+    try {
+      await widget.appState.exportVaultItemToPublic('comic', series.id);
+      if (mounted) {
+        AioToast.show(
+          context,
+          '已将《${series.title}》移出到公开书库',
+          tone: AioToastTone.success,
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        AioToast.show(context, '移出失败：$e', tone: AioToastTone.error);
+      }
+    }
+  }
+
   Future<bool> _confirmDeleteWholeSeries(ComicSeries series) async {
+    final isVault = series.id.startsWith('vcms_');
     final targetPath = _seriesRootAbsPath(series);
     final isMulti = series.volumes.length > 1;
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text(isMulti ? '删除整部漫画？' : '删除漫画？'),
+        title: Text(isVault
+            ? '从隐私空间删除？'
+            : (isMulti ? '删除整部漫画？' : '删除漫画？')),
         content: Text(
-          widget.appState.global.useLocalTrash
-              ? (isMulti
-                  ? '将把《${series.title}》整部目录（共 ${series.volumes.length} 话）移入本地回收站。'
-                  : '将把《${series.title}》移入本地回收站。')
-              : '将永久删除本地文件「$targetPath」。',
+          isVault
+              ? '将永久删除隐私空间中的加密漫画《${series.title}》（共 ${series.volumes.length} 话），无法恢复。'
+              : (widget.appState.global.useLocalTrash
+                  ? (isMulti
+                      ? '将把《${series.title}》整部目录（共 ${series.volumes.length} 话）移入本地回收站。'
+                      : '将把《${series.title}》移入本地回收站。')
+                  : '将永久删除本地文件「$targetPath」。'),
         ),
         actions: [
           TextButton(
@@ -152,13 +174,15 @@ class _ComicTabState extends State<ComicTab> {
               foregroundColor: Theme.of(ctx).colorScheme.onError,
             ),
             onPressed: () => Navigator.pop(ctx, true),
-            child: Text(isMulti ? '删除整部' : '删除'),
+            child: Text(isMulti && !isVault ? '删除整部' : '删除'),
           ),
         ],
       ),
     );
     if (ok == true) {
-      final res = await widget.appState.deleteItem(targetPath);
+      final res = isVault
+          ? await widget.appState.deleteVaultItem('comic', series.id)
+          : await widget.appState.deleteItem(targetPath);
       if (res && mounted) {
         AioToast.show(
           context,
@@ -172,6 +196,7 @@ class _ComicTabState extends State<ComicTab> {
   }
 
   Future<void> _showMobileActionSheet(ComicSeries series) async {
+    final isVault = series.id.startsWith('vcms_');
     final isMulti = series.volumes.length > 1;
     final choice = await showModalBottomSheet<String>(
       context: context,
@@ -200,13 +225,19 @@ class _ComicTabState extends State<ComicTab> {
               title: const Text('直接阅读'),
               onTap: () => Navigator.pop(ctx, 'open'),
             ),
-            if (Platform.isWindows)
+            if (isVault)
+              ListTile(
+                leading: const Icon(Icons.drive_file_move_rtl_outlined),
+                title: const Text('移出到公开书库'),
+                onTap: () => Navigator.pop(ctx, 'export_public'),
+              ),
+            if (Platform.isWindows && !isVault)
               ListTile(
                 leading: const Icon(Icons.folder_open_rounded),
                 title: const Text('在资源管理器中显示'),
                 onTap: () => Navigator.pop(ctx, 'reveal'),
               ),
-            if (isMulti)
+            if (isMulti && !isVault)
               ListTile(
                 leading: const Icon(Icons.delete_sweep_outlined),
                 title: const Text('按话删除…'),
@@ -218,7 +249,9 @@ class _ComicTabState extends State<ComicTab> {
                 color: Theme.of(ctx).colorScheme.error,
               ),
               title: Text(
-                isMulti ? '删除整部漫画' : '删除本地文件',
+                isVault
+                    ? '从隐私空间删除'
+                    : (isMulti ? '删除整部漫画' : '删除本地文件'),
                 style: TextStyle(color: Theme.of(ctx).colorScheme.error),
               ),
               onTap: () => Navigator.pop(ctx, 'delete_whole'),
@@ -241,6 +274,8 @@ class _ComicTabState extends State<ComicTab> {
       _openComicDetail(series);
     } else if (choice == 'open') {
       _openComicReader(series);
+    } else if (choice == 'export_public') {
+      await _exportVaultComic(series);
     } else if (choice == 'reveal') {
       await widget.appState.revealInExplorer(_seriesRootAbsPath(series));
     } else if (choice == 'delete_chapter') {
@@ -251,6 +286,7 @@ class _ComicTabState extends State<ComicTab> {
   }
 
   Future<void> _showContextMenu(ComicSeries series, Offset pos) async {
+    final isVault = series.id.startsWith('vcms_');
     final isMulti = series.volumes.length > 1;
     final choice = await showMenu<String>(
       context: context,
@@ -260,13 +296,17 @@ class _ComicTabState extends State<ComicTab> {
         const PopupMenuItem(value: 'edit', child: Text('编辑信息与封面')),
         const PopupMenuItem(value: 'detail', child: Text('查看详情')),
         const PopupMenuItem(value: 'open', child: Text('直接阅读')),
-        if (Platform.isWindows)
+        if (isVault)
+          const PopupMenuItem(value: 'export_public', child: Text('移出到公开书库')),
+        if (Platform.isWindows && !isVault)
           const PopupMenuItem(value: 'reveal', child: Text('在资源管理器中显示')),
-        if (isMulti)
+        if (isMulti && !isVault)
           const PopupMenuItem(value: 'delete_chapter', child: Text('按话删除…')),
         PopupMenuItem(
           value: 'delete_whole',
-          child: Text(isMulti ? '删除整部漫画' : '删除本地文件'),
+          child: Text(isVault
+              ? '从隐私空间删除'
+              : (isMulti ? '删除整部漫画' : '删除本地文件')),
         ),
       ],
     );
@@ -283,6 +323,8 @@ class _ComicTabState extends State<ComicTab> {
       _openComicDetail(series);
     } else if (choice == 'open') {
       _openComicReader(series);
+    } else if (choice == 'export_public') {
+      await _exportVaultComic(series);
     } else if (choice == 'reveal') {
       await widget.appState.revealInExplorer(_seriesRootAbsPath(series));
     } else if (choice == 'delete_chapter') {
@@ -726,7 +768,7 @@ class _ComicTabState extends State<ComicTab> {
                     ],
                   ),
                 ),
-              if (pendingOffline.isNotEmpty) ...[
+              if (pendingOffline.isNotEmpty && !widget.appState.isVaultUnlocked) ...[
                 const SizedBox(height: 8),
                 PendingOfflineBanner(
                   sync: widget.sync,
@@ -859,11 +901,12 @@ class _ComicTabState extends State<ComicTab> {
               ),
             ),
             const SizedBox(height: 4),
-            PendingOfflineBanner(
-              sync: widget.sync,
-              category: 'comic',
-              categoryLabel: '漫画',
-            ),
+            if (!widget.appState.isVaultUnlocked)
+              PendingOfflineBanner(
+                sync: widget.sync,
+                category: 'comic',
+                categoryLabel: '漫画',
+              ),
             Expanded(
               child: switch (_view) {
                 _ComicView.recent => _buildGrid(sortedComics),

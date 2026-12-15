@@ -22,6 +22,7 @@ import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/sync/sync_queue_sheet.dart';
 import 'package:aio/features/sync/sync_ring_button.dart';
 import 'package:aio/features/update/update_controller.dart';
+import 'package:aio/features/vault/vault_ui.dart';
 import 'package:aio/src/rust/api/sync.dart';
 
 class AioShell extends StatefulWidget {
@@ -402,6 +403,7 @@ class _AioShellState extends State<AioShell>
       default:
         return SettingsTab(
           appState: widget.appState,
+          music: widget.music,
           sync: widget.sync,
           updater: widget.updater,
           mobileStatusBadge: mobileBadge,
@@ -476,6 +478,17 @@ class _AioShellState extends State<AioShell>
                 },
               ),
             ),
+          ],
+        );
+
+        final mainContent = Column(
+          children: [
+            if (widget.appState.isVaultUnlocked)
+              VaultBanner(
+                appState: widget.appState,
+                music: widget.music,
+              ),
+            Expanded(child: content),
           ],
         );
 
@@ -554,7 +567,7 @@ class _AioShellState extends State<AioShell>
                     ),
                     ),
                   ),
-                  Expanded(child: SafeArea(left: false, child: content)),
+                  Expanded(child: SafeArea(left: false, child: mainContent)),
                 ],
               ),
           ),
@@ -584,7 +597,7 @@ class _AioShellState extends State<AioShell>
             onOpenSettings: _openSettings,
             onOpenDropCenter: () => _openSyncQueue(initialTab: 0),
             child: Scaffold(
-            body: SafeArea(child: content),
+            body: SafeArea(child: mainContent),
             bottomNavigationBar: NavigationBar(
               height: 66,
               backgroundColor: scheme.surface,

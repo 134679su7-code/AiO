@@ -11,6 +11,7 @@ import 'package:aio/features/sync/quick_drop_platform.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/update/update_banner.dart';
 import 'package:aio/features/update/update_controller.dart';
+import 'package:aio/features/vault/vault_ui.dart';
 import 'package:aio/src/rust/api/sync.dart';
 
 String _fmtBytes(BigInt raw) => formatDropBytes(raw.toInt());
@@ -157,6 +158,84 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
   Future<void> _sendText(String rawText) async {
     final trimmed = rawText.trim();
     if (trimmed.isEmpty || _sending) return;
+
+    // Local-only Vault unlock trigger: single-line `::passphrase` (NEVER sent over network or logged)
+    final vaultPass = VaultPassphraseParser.extractUnlockPassphrase(rawText);
+    if (vaultPass != null) {
+      _textCtrl.clear();
+      if (widget.appState.isVaultUnlocked) {
+        if (mounted) {
+          AioToast.show(
+            context,
+            '隐私空间已处于开启状态',
+            icon: Icons.lock_open_rounded,
+            duration: const Duration(milliseconds: 1600),
+          );
+          Navigator.of(context).pop();
+        }
+        return;
+      }
+      if (!widget.appState.isVaultConfigured) {
+        if (mounted) {
+          AioToast.show(
+            context,
+            '请先在「设置 → 本机隐私保险柜」初始化密码',
+            tone: AioToastTone.warning,
+            duration: const Duration(milliseconds: 2400),
+          );
+        }
+        return;
+      }
+      setState(() => _sending = true);
+      try {
+        final ok = await widget.appState.unlockVaultWithPassphrase(vaultPass);
+        if (!mounted) return;
+        if (ok) {
+          AioToast.show(
+            context,
+            '隐私空间已开启',
+            tone: AioToastTone.success,
+            icon: Icons.lock_open_rounded,
+            duration: const Duration(milliseconds: 1800),
+          );
+          Navigator.of(context).pop();
+        } else {
+          AioToast.show(
+            context,
+            '口令未匹配',
+            tone: AioToastTone.warning,
+            duration: const Duration(milliseconds: 1800),
+          );
+        }
+      } catch (e) {
+        if (mounted) {
+          AioToast.show(
+            context,
+            '解锁失败：${e.toString().replaceFirst('Exception: ', '')}',
+            tone: AioToastTone.error,
+            duration: const Duration(milliseconds: 2400),
+          );
+        }
+      } finally {
+        if (mounted) setState(() => _sending = false);
+      }
+      return;
+    }
+
+    if (!widget.sync.isEnabled || widget.sync.otherDevices.isEmpty) {
+      if (mounted) {
+        AioToast.show(
+          context,
+          !widget.sync.isEnabled
+              ? '当前处于离线模式，连接云端后可互传给其他设备'
+              : '请先配对第二台设备后再发送互传内容',
+          tone: AioToastTone.warning,
+          duration: const Duration(milliseconds: 2200),
+        );
+      }
+      return;
+    }
+
     setState(() => _sending = true);
     try {
       await widget.sync.sendDropText(
@@ -733,13 +812,7 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
         : otherDevices.where((d) => validSelected.contains(d.deviceId)).toList();
     final hasOfflineTarget = targetDevs.any((d) => !d.online);
 
-    if (!sync.isEnabled && dropItems.isEmpty) {
-      return _buildOfflineModeHint(
-        ctx,
-        scheme,
-        description: '连接你的私有云并配对多台设备后，可随时端到端加密互传文字、链接、图片与任意文件（云端不存文件）。',
-      );
-    }
+    final canNetworkDrop = sync.isEnabled && otherDevices.isNotEmpty;
 
     return ListView(
       controller: scrollCtrl,
@@ -764,7 +837,9 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    '当前处于离线模式，以下为历史接收记录',
+                    dropItems.isEmpty
+                        ? '连接私有云并配对多台设备后，可随时端到端加密互传文字、图片与文件'
+                        : '当前处于离线模式，以下为历史接收记录',
                     style: TextStyle(fontSize: 12.5, color: scheme.onSurfaceVariant),
                   ),
                 ),
@@ -778,11 +853,13 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
               ],
             ),
           ),
+          _buildComposerCard(scheme, canNetworkDrop: false),
+          const SizedBox(height: 14),
         ] else ...[
-          if (otherDevices.isEmpty)
+          if (otherDevices.isEmpty) ...[
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-              margin: const EdgeInsets.only(bottom: 14),
+              margin: const EdgeInsets.only(bottom: 12),
               decoration: BoxDecoration(
                 color: scheme.surfaceContainerHighest.withValues(alpha: 0.45),
                 borderRadius: BorderRadius.circular(14),
@@ -809,8 +886,10 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
                   ),
                 ],
               ),
-            )
-          else ...[
+            ),
+            _buildComposerCard(scheme, canNetworkDrop: false),
+            const SizedBox(height: 14),
+          ] else ...[
             QuickDropDevicePickerBar(
               otherDevices: otherDevices,
               selectedDeviceIds: validSelected,
@@ -826,7 +905,7 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
                 ),
               ),
             const SizedBox(height: 10),
-            _buildComposerCard(scheme),
+            _buildComposerCard(scheme, canNetworkDrop: canNetworkDrop),
             const SizedBox(height: 14),
           ],
         ],
@@ -853,7 +932,10 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
     );
   }
 
-  Widget _buildComposerCard(ColorScheme scheme) {
+  Widget _buildComposerCard(
+    ColorScheme scheme, {
+    required bool canNetworkDrop,
+  }) {
     return Container(
       padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
       decoration: BoxDecoration(
@@ -901,19 +983,21 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
           const SizedBox(height: 8),
           Row(
             children: [
-              _buildComposerToolChip(
-                scheme,
-                icon: Icons.content_paste_go_rounded,
-                label: '粘贴发送',
-                onTap: _sending ? null : _pasteAndSendClipboard,
-              ),
-              const SizedBox(width: 8),
-              _buildComposerToolChip(
-                scheme,
-                icon: Icons.attach_file_rounded,
-                label: '文件/图片',
-                onTap: _sending ? null : _pickAndSendFiles,
-              ),
+              if (canNetworkDrop) ...[
+                _buildComposerToolChip(
+                  scheme,
+                  icon: Icons.content_paste_go_rounded,
+                  label: '粘贴发送',
+                  onTap: _sending ? null : _pasteAndSendClipboard,
+                ),
+                const SizedBox(width: 8),
+                _buildComposerToolChip(
+                  scheme,
+                  icon: Icons.attach_file_rounded,
+                  label: '文件/图片',
+                  onTap: _sending ? null : _pickAndSendFiles,
+                ),
+              ],
               const Spacer(),
               FilledButton.icon(
                 style: FilledButton.styleFrom(

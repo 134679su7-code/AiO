@@ -26,6 +26,8 @@ import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import android.webkit.MimeTypeMap
 import android.view.KeyEvent
 import android.view.WindowManager
@@ -41,12 +43,18 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.KeyStore
 import java.util.concurrent.Executors
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 class MainActivity : AudioServiceActivity() {
     companion object {
         private const val REQ_CAMERA_PERM = 9401
         private const val REQ_SCAN_QR = 9402
+        private const val VAULT_KS_ALIAS = "aio_vault_session_key_v1"
     }
 
     private var volumeChannel: MethodChannel? = null
@@ -287,6 +295,18 @@ class MainActivity : AudioServiceActivity() {
                             }
                             window.attributes = lp
                         }
+                        result.success(true)
+                    }
+                    "sealVaultSession" -> {
+                        val raw = call.arguments as? ByteArray
+                        result.success(if (raw != null && raw.isNotEmpty()) sealVaultSessionBytes(raw) else null)
+                    }
+                    "unsealVaultSession" -> {
+                        val sealed = call.arguments as? ByteArray
+                        result.success(if (sealed != null && sealed.size > 12) unsealVaultSessionBytes(sealed) else null)
+                    }
+                    "clearVaultSession" -> {
+                        clearVaultSessionKey()
                         result.success(true)
                     }
                     else -> result.notImplemented()
@@ -913,6 +933,73 @@ class MainActivity : AudioServiceActivity() {
         try {
             cm.registerDefaultNetworkCallback(cb)
             networkCallback = cb
+        } catch (_: Exception) {}
+    }
+
+    private fun getOrCreateVaultSessionKey(): SecretKey? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
+        return try {
+            val ks = KeyStore.getInstance("AndroidKeyStore")
+            ks.load(null)
+            val existing = ks.getKey(VAULT_KS_ALIAS, null) as? SecretKey
+            if (existing != null) return existing
+            val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            val spec = KeyGenParameterSpec.Builder(
+                VAULT_KS_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .setRandomizedEncryptionRequired(true)
+                .build()
+            keyGen.init(spec)
+            keyGen.generateKey()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun sealVaultSessionBytes(plain: ByteArray): ByteArray? {
+        val key = getOrCreateVaultSessionKey() ?: return null
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv ?: return null
+            if (iv.size != 12) return null
+            val ct = cipher.doFinal(plain)
+            val out = ByteArray(iv.size + ct.size)
+            System.arraycopy(iv, 0, out, 0, iv.size)
+            System.arraycopy(ct, 0, out, iv.size, ct.size)
+            out
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun unsealVaultSessionBytes(blob: ByteArray): ByteArray? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || blob.size <= 12) return null
+        return try {
+            val ks = KeyStore.getInstance("AndroidKeyStore")
+            ks.load(null)
+            val key = ks.getKey(VAULT_KS_ALIAS, null) as? SecretKey ?: return null
+            val iv = blob.copyOfRange(0, 12)
+            val ct = blob.copyOfRange(12, blob.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            cipher.doFinal(ct)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun clearVaultSessionKey() {
+        try {
+            val ks = KeyStore.getInstance("AndroidKeyStore")
+            ks.load(null)
+            if (ks.containsAlias(VAULT_KS_ALIAS)) {
+                ks.deleteEntry(VAULT_KS_ALIAS)
+            }
         } catch (_: Exception) {}
     }
 
