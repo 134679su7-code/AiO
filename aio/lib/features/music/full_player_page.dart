@@ -1,8 +1,8 @@
-import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' show lerpDouble;
 
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -56,6 +56,8 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
   // Cover ambient tint
   String? _ambientCoverKey;
   Color? _ambientSeedColor;
+  Color _activeFadeTopColor = const Color(0xFF0F1013);
+  Color _activeFadeBottomColor = const Color(0xFF0F1013);
 
   @override
   void initState() {
@@ -1101,74 +1103,106 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
                 return false;
               },
               child: RepaintBoundary(
-                child: ShaderMask(
-                  shaderCallback: (rect) => const LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-                      Colors.transparent,
-                      Colors.black,
-                      Colors.black,
-                      Colors.transparent,
-                    ],
-                    stops: [0.0, 0.12, 0.88, 1.0],
-                  ).createShader(rect),
-                  blendMode: BlendMode.dstIn,
-                  child: ScrollConfiguration(
-                    behavior: ScrollConfiguration.of(context).copyWith(
-                      scrollbars: false,
-                    ),
-                    child: SingleChildScrollView(
-                      key: _lyricViewportKey,
-                      controller: _lyricScroll,
-                      physics: const BouncingScrollPhysics(
-                        parent: AlwaysScrollableScrollPhysics(),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    ScrollConfiguration(
+                      behavior: ScrollConfiguration.of(context).copyWith(
+                        scrollbars: false,
                       ),
-                      padding:
-                          EdgeInsets.symmetric(vertical: padY, horizontal: 16),
-                      child: Column(
-                        crossAxisAlignment: alignLeft
-                            ? CrossAxisAlignment.start
-                            : CrossAxisAlignment.stretch,
-                        children: [
-                          for (var i = 0; i < lines.length; i++)
-                            Builder(
-                              builder: (_) {
-                                final startMs = lines[i].timeMs.toInt();
-                                final nextStartMs = (i + 1 < lines.length)
-                                    ? lines[i + 1].timeMs.toInt()
-                                    : widget.music.duration.inMilliseconds;
-                                final lineDurMs = (nextStartMs > startMs
-                                        ? nextStartMs - startMs
-                                        : 4500)
-                                    .clamp(650, 12000);
-                                return _LyricLineBlock(
-                                  key: _lineKeys[i],
-                                  line: lines[i],
-                                  music: widget.music,
-                                  startMs: startMs,
-                                  durationMs: lineDurMs,
-                                  isActive: i == active,
-                                  alignLeft: alignLeft,
-                                  onTap: () {
-                                    _pauseAutoScrollUntil = null;
-                                    widget.music.seek(
-                                      Duration(milliseconds: startMs),
-                                    );
-                                    WidgetsBinding.instance
-                                        .addPostFrameCallback((_) {
-                                      if (mounted) {
-                                        _scrollToActiveLine(jump: false);
-                                      }
-                                    });
-                                  },
-                                );
-                              },
+                      child: SingleChildScrollView(
+                        key: _lyricViewportKey,
+                        controller: _lyricScroll,
+                        physics: const BouncingScrollPhysics(
+                          parent: AlwaysScrollableScrollPhysics(),
+                        ),
+                        padding:
+                            EdgeInsets.symmetric(vertical: padY, horizontal: 16),
+                        child: Column(
+                          crossAxisAlignment: alignLeft
+                              ? CrossAxisAlignment.start
+                              : CrossAxisAlignment.stretch,
+                          children: [
+                            for (var i = 0; i < lines.length; i++)
+                              Builder(
+                                builder: (_) {
+                                  final startMs = lines[i].timeMs.toInt();
+                                  final nextStartMs = (i + 1 < lines.length)
+                                      ? lines[i + 1].timeMs.toInt()
+                                      : widget.music.duration.inMilliseconds;
+                                  final lineDurMs = (nextStartMs > startMs
+                                          ? nextStartMs - startMs
+                                          : 4500)
+                                      .clamp(650, 12000);
+                                  return _LyricLineBlock(
+                                    key: _lineKeys[i],
+                                    line: lines[i],
+                                    music: widget.music,
+                                    startMs: startMs,
+                                    durationMs: lineDurMs,
+                                    isActive: i == active,
+                                    alignLeft: alignLeft,
+                                    onTap: () {
+                                      _pauseAutoScrollUntil = null;
+                                      widget.music.seek(
+                                        Duration(milliseconds: startMs),
+                                      );
+                                      WidgetsBinding.instance
+                                          .addPostFrameCallback((_) {
+                                        if (mounted) {
+                                          _scrollToActiveLine(jump: false);
+                                        }
+                                      });
+                                    },
+                                  );
+                                },
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    // Zero-saveLayer top/bottom fade masks (eliminates heavy ShaderMask dstIn offscreen blit)
+                    Positioned(
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      height: 44,
+                      child: IgnorePointer(
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [
+                                _activeFadeTopColor,
+                                _activeFadeTopColor.withValues(alpha: 0.0),
+                              ],
                             ),
-                        ],
+                          ),
+                        ),
                       ),
                     ),
-                  ),
+                    Positioned(
+                      bottom: 0,
+                      left: 0,
+                      right: 0,
+                      height: 44,
+                      child: IgnorePointer(
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.bottomCenter,
+                              end: Alignment.topCenter,
+                              colors: [
+                                _activeFadeBottomColor,
+                                _activeFadeBottomColor.withValues(alpha: 0.0),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             );
@@ -1416,6 +1450,8 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
           baseSurface: theme.scaffoldBackgroundColor,
           brightness: theme.brightness,
         );
+        _activeFadeTopColor = bgColors.first;
+        _activeFadeBottomColor = bgColors.last;
 
         final isDark = theme.brightness == Brightness.dark;
         final spectrumEnabled = widget.appState.global.musicSpectrumEnabled;
@@ -1438,41 +1474,45 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
             }
           },
           child: StableSystemInsetsScope(
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 450),
-              curve: Curves.easeOutCubic,
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: bgColors,
-                ),
-              ),
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  if (spectrumEnabled)
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      bottom: 0,
-                      child: AudioSpectrumVisualizer(
-                        music: widget.music,
-                        rainbow: true,
-                        height: mode == _PlayerLayoutMode.phonePortrait
-                            ? 78
-                            : 110,
-                        barPitch: mode == _PlayerLayoutMode.phonePortrait
-                            ? 7.2
-                            : 8.4,
-                        barFillRatio: 0.60,
-                        maxOpacity: isDark ? 0.80 : 0.65,
-                        minBarHeight: 3.0,
-                        horizontalPadding: 10,
-                        isDark: isDark,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                // Static full-screen ambient gradient cached in its own RepaintBoundary
+                RepaintBoundary(
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 450),
+                    curve: Curves.easeOutCubic,
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: bgColors,
                       ),
                     ),
-                  Scaffold(
+                  ),
+                ),
+                if (spectrumEnabled)
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    child: AudioSpectrumVisualizer(
+                      music: widget.music,
+                      rainbow: true,
+                      height: mode == _PlayerLayoutMode.phonePortrait
+                          ? 78
+                          : 110,
+                      barPitch: mode == _PlayerLayoutMode.phonePortrait
+                          ? 7.2
+                          : 8.4,
+                      barFillRatio: 0.60,
+                      maxOpacity: isDark ? 0.80 : 0.65,
+                      minBarHeight: 3.0,
+                      horizontalPadding: 10,
+                      isDark: isDark,
+                    ),
+                  ),
+                Scaffold(
                 backgroundColor: Colors.transparent,
                 appBar: AppBar(
                   toolbarHeight: Platform.isWindows ? 42 : kToolbarHeight,
@@ -1568,8 +1608,7 @@ class _FullPlayerPageState extends State<FullPlayerPage> {
           ],
         ),
       ),
-    ),
-  );
+    );
       },
     );
   }
@@ -1605,32 +1644,20 @@ class _LyricLineBlock extends StatefulWidget {
   State<_LyricLineBlock> createState() => _LyricLineBlockState();
 }
 
-class _LyricLineBlockState extends State<_LyricLineBlock> {
-  static const Duration _focusedInterval = Duration(milliseconds: 33); // ~30 FPS
-  static const Duration _unfocusedInterval = Duration(milliseconds: 66); // ~15 FPS
+class _LyricLineBlockState extends State<_LyricLineBlock>
+    with SingleTickerProviderStateMixin {
+  static const int _minFrameUs = 15500; // VSync-aligned 60 FPS cap (zero jitter)
 
-  Timer? _timer;
-  Duration? _activeInterval;
-  bool _tickerModeEnabled = true;
+  Ticker? _ticker;
+  Duration? _lastPaintElapsed;
   final ValueNotifier<double> _progress = ValueNotifier<double>(0.0);
   bool _listening = false;
 
   @override
   void initState() {
     super.initState();
-    WindowChrome.isRenderActiveNotifier.addListener(_syncTimer);
-    WindowChrome.isFocusedNotifier.addListener(_syncTimer);
+    WindowChrome.isRenderActiveNotifier.addListener(_syncTicker);
     _syncActiveState();
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final enabled = TickerMode.valuesOf(context).enabled;
-    if (_tickerModeEnabled != enabled) {
-      _tickerModeEnabled = enabled;
-      _syncTimer();
-    }
   }
 
   @override
@@ -1649,18 +1676,11 @@ class _LyricLineBlockState extends State<_LyricLineBlock> {
 
   @override
   void dispose() {
-    WindowChrome.isRenderActiveNotifier.removeListener(_syncTimer);
-    WindowChrome.isFocusedNotifier.removeListener(_syncTimer);
+    WindowChrome.isRenderActiveNotifier.removeListener(_syncTicker);
     _detachListeners(widget.music);
-    _stopTimer();
+    _ticker?.dispose();
     _progress.dispose();
     super.dispose();
-  }
-
-  void _stopTimer() {
-    _timer?.cancel();
-    _timer = null;
-    _activeInterval = null;
   }
 
   void _attachListeners() {
@@ -1689,13 +1709,14 @@ class _LyricLineBlockState extends State<_LyricLineBlock> {
   void _onMusicEvent() {
     if (!widget.isActive) return;
     _progress.value = _computeProgress();
-    _syncTimer();
+    _syncTicker();
   }
 
   void _syncActiveState() {
     if (!widget.isActive) {
       _detachListeners(widget.music);
-      _stopTimer();
+      _ticker?.stop();
+      _lastPaintElapsed = null;
       if (_progress.value != 0.0) {
         _progress.value = 0.0;
       }
@@ -1703,44 +1724,46 @@ class _LyricLineBlockState extends State<_LyricLineBlock> {
     }
     _attachListeners();
     _progress.value = _computeProgress();
-    _syncTimer();
+    _syncTicker();
   }
 
-  void _syncTimer() {
-    final visibleAndActive =
-        _tickerModeEnabled && WindowChrome.isRenderActiveNotifier.value;
-    final shouldRun = visibleAndActive &&
+  void _syncTicker() {
+    final shouldRun = WindowChrome.isRenderActiveNotifier.value &&
         widget.isActive &&
         widget.music.isPlaying &&
         _progress.value < 0.999;
-    if (!shouldRun) {
-      _stopTimer();
-      return;
+    if (shouldRun) {
+      _ticker ??= createTicker(_onTick);
+      if (!_ticker!.isActive) {
+        _lastPaintElapsed = null;
+        _ticker!.start();
+      }
+    } else {
+      _ticker?.stop();
+      _lastPaintElapsed = null;
     }
-    final desired = WindowChrome.isFocusedNotifier.value
-        ? _focusedInterval
-        : _unfocusedInterval;
-    if (_timer != null && _activeInterval == desired) return;
-    _stopTimer();
-    _activeInterval = desired;
-    _timer = Timer.periodic(desired, (_) => _onTick());
   }
 
-  void _onTick() {
-    if (!mounted ||
-        !widget.isActive ||
+  void _onTick(Duration elapsed) {
+    if (!widget.isActive ||
         !widget.music.isPlaying ||
-        !_tickerModeEnabled ||
         !WindowChrome.isRenderActiveNotifier.value) {
-      _stopTimer();
+      _ticker?.stop();
+      _lastPaintElapsed = null;
       return;
     }
+    if (_lastPaintElapsed != null &&
+        (elapsed - _lastPaintElapsed!).inMicroseconds < _minFrameUs) {
+      return;
+    }
+    _lastPaintElapsed = elapsed;
     final next = _computeProgress();
-    if ((next - _progress.value).abs() > 0.0025 || next >= 1.0) {
+    if ((next - _progress.value).abs() > 0.0015 || next >= 1.0) {
       _progress.value = next;
     }
     if (next >= 0.999) {
-      _stopTimer();
+      _ticker?.stop();
+      _lastPaintElapsed = null;
     }
   }
 

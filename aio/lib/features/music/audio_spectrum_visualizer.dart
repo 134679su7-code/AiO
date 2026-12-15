@@ -1,6 +1,6 @@
-import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/theme/window_chrome.dart';
@@ -10,12 +10,12 @@ import 'package:aio/src/rust/api/models.dart';
 /// Audio-reactive dynamic bar spectrum visualizer driven by real FFT envelopes
 /// precomputed in Rust (`AudioSpectrumData`, 24 log-spaced bands @ 50ms/frame).
 ///
-/// Performance-engineered for high-refresh (120Hz/240Hz) desktop & mobile screens:
-/// - Drives updates via a frame-capped timer (30 FPS focused / 15 FPS unfocused)
-///   instead of waking the 240Hz VSync loop every 4ms; underlying FFT data is 20 FPS
-///   so 30 FPS interpolation looks identical while cutting GPU composition by 8x-16x.
+/// Performance-engineered for smooth 60/120/240Hz rendering with minimal GPU load:
+/// - Driven by a VSync-synchronized [Ticker] (zero Windows timer-quantization judder)
+///   with an integer-cadence 60 FPS gate (15.5ms threshold -> exact every 4th VSync on
+///   240Hz, every 2nd on 120Hz, every VSync on 60Hz) for rock-solid, silky frame pacing.
 /// - Auto-sleeps completely (0% CPU/GPU) when paused & settled, covered by another
-///   route (`!TickerMode.of(context)`), or when minimized / hidden to tray.
+///   route (`TickerMode`), or when minimized / hidden to tray.
 /// - Precomputes bar colors & edge attenuation once per layout and paints solid
 ///   rounded bars with ZERO per-bar `LinearGradient.createShader()` GPU allocations,
 ///   so Skia batches all bars into a single GPU draw call.
@@ -121,14 +121,13 @@ class AudioSpectrumVisualizer extends StatefulWidget {
       _AudioSpectrumVisualizerState();
 }
 
-class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer> {
-  static const Duration _focusedInterval = Duration(milliseconds: 33); // ~30 FPS
-  static const Duration _unfocusedInterval = Duration(milliseconds: 66); // ~15 FPS
+class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer>
+    with SingleTickerProviderStateMixin {
+  // 15.5ms VSync gate locks cleanly to exact 60 FPS on 60/120/240Hz monitors with zero phase jitter
+  static const int _minFrameUs = 15500;
 
-  Timer? _timer;
-  Duration? _activeInterval;
-  DateTime? _lastTickAt;
-  bool _tickerModeEnabled = true;
+  late final Ticker _ticker;
+  Duration? _lastPaintElapsed;
 
   final ValueNotifier<int> _paintTick = ValueNotifier<int>(0);
   List<double> _levels = List<double>.filled(48, 0.0);
@@ -145,51 +144,33 @@ class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer> {
   @override
   void initState() {
     super.initState();
-    widget.music.isPlayingNotifier.addListener(_syncTimerState);
-    widget.music.spectrumRevision.addListener(_syncTimerState);
-    WindowChrome.isRenderActiveNotifier.addListener(_syncTimerState);
-    WindowChrome.isFocusedNotifier.addListener(_syncTimerState);
-    _syncTimerState();
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final enabled = TickerMode.valuesOf(context).enabled;
-    if (_tickerModeEnabled != enabled) {
-      _tickerModeEnabled = enabled;
-      _syncTimerState();
-    }
+    _ticker = createTicker(_onTick);
+    widget.music.isPlayingNotifier.addListener(_syncTickerState);
+    widget.music.spectrumRevision.addListener(_syncTickerState);
+    WindowChrome.isRenderActiveNotifier.addListener(_syncTickerState);
+    _syncTickerState();
   }
 
   @override
   void didUpdateWidget(covariant AudioSpectrumVisualizer oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.music != widget.music) {
-      oldWidget.music.isPlayingNotifier.removeListener(_syncTimerState);
-      oldWidget.music.spectrumRevision.removeListener(_syncTimerState);
-      widget.music.isPlayingNotifier.addListener(_syncTimerState);
-      widget.music.spectrumRevision.addListener(_syncTimerState);
+      oldWidget.music.isPlayingNotifier.removeListener(_syncTickerState);
+      oldWidget.music.spectrumRevision.removeListener(_syncTickerState);
+      widget.music.isPlayingNotifier.addListener(_syncTickerState);
+      widget.music.spectrumRevision.addListener(_syncTickerState);
     }
-    _syncTimerState();
+    _syncTickerState();
   }
 
   @override
   void dispose() {
-    widget.music.isPlayingNotifier.removeListener(_syncTimerState);
-    widget.music.spectrumRevision.removeListener(_syncTimerState);
-    WindowChrome.isRenderActiveNotifier.removeListener(_syncTimerState);
-    WindowChrome.isFocusedNotifier.removeListener(_syncTimerState);
-    _stopTimer();
+    widget.music.isPlayingNotifier.removeListener(_syncTickerState);
+    widget.music.spectrumRevision.removeListener(_syncTickerState);
+    WindowChrome.isRenderActiveNotifier.removeListener(_syncTickerState);
+    _ticker.dispose();
     _paintTick.dispose();
     super.dispose();
-  }
-
-  void _stopTimer() {
-    _timer?.cancel();
-    _timer = null;
-    _activeInterval = null;
-    _lastTickAt = null;
   }
 
   void _resizeLevelsIfNeeded(int desiredCount) {
@@ -253,38 +234,34 @@ class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer> {
     return false;
   }
 
-  void _syncTimerState() {
-    final visibleAndActive =
-        _tickerModeEnabled && WindowChrome.isRenderActiveNotifier.value;
-    final shouldRun =
-        visibleAndActive && (widget.music.isPlaying || _hasResidualEnergy);
-    if (!shouldRun) {
-      _stopTimer();
-      return;
+  void _syncTickerState() {
+    final shouldRun = WindowChrome.isRenderActiveNotifier.value &&
+        (widget.music.isPlaying || _hasResidualEnergy);
+    if (shouldRun && !_ticker.isActive) {
+      _lastPaintElapsed = null;
+      _ticker.start();
+    } else if (!shouldRun && _ticker.isActive) {
+      _ticker.stop();
+      _lastPaintElapsed = null;
     }
-    final desired = WindowChrome.isFocusedNotifier.value
-        ? _focusedInterval
-        : _unfocusedInterval;
-    if (_timer != null && _activeInterval == desired) return;
-    _stopTimer();
-    _activeInterval = desired;
-    _lastTickAt = DateTime.now();
-    _timer = Timer.periodic(desired, (_) => _onTick());
   }
 
-  void _onTick() {
-    if (!mounted ||
-        !_tickerModeEnabled ||
-        !WindowChrome.isRenderActiveNotifier.value) {
-      _stopTimer();
+  void _onTick(Duration elapsed) {
+    if (!WindowChrome.isRenderActiveNotifier.value) {
+      _ticker.stop();
+      _lastPaintElapsed = null;
       return;
     }
-    final now = DateTime.now();
-    final dtSec = _lastTickAt == null
-        ? 0.033
-        : (now.difference(_lastTickAt!).inMicroseconds / 1e6)
-            .clamp(0.008, 0.08);
-    _lastTickAt = now;
+    if (_lastPaintElapsed != null) {
+      final deltaUs = (elapsed - _lastPaintElapsed!).inMicroseconds;
+      if (deltaUs < _minFrameUs) return;
+    }
+
+    final dtSec = _lastPaintElapsed == null
+        ? (1.0 / 60.0)
+        : ((elapsed - _lastPaintElapsed!).inMicroseconds / 1e6)
+            .clamp(0.004, 0.05);
+    _lastPaintElapsed = elapsed;
 
     final playing = widget.music.isPlaying;
     final spec = widget.music.spectrum;
@@ -330,9 +307,10 @@ class _AudioSpectrumVisualizerState extends State<AudioSpectrumVisualizer> {
 
     _paintTick.value = _paintTick.value + 1;
 
-    // Auto-sleep Timer once smoothly settled to zero on pause (0% idle CPU/GPU)
+    // Auto-sleep Ticker once smoothly settled to zero on pause (0% idle CPU/GPU)
     if (!playing && maxLevel <= 0.004) {
-      _stopTimer();
+      _ticker.stop();
+      _lastPaintElapsed = null;
     }
   }
 

@@ -1,6 +1,6 @@
-import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
@@ -44,15 +44,14 @@ class SyncRingButton extends StatefulWidget {
 }
 
 class _SyncRingButtonState extends State<SyncRingButton>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   static const int _maxDeviceDots = 5;
-  static const Duration _flowTickInterval = Duration(milliseconds: 33); // ~30 FPS cap
-  static const double _flowCycleMs = 1150.0;
+  static const int _minFrameUs = 15500; // VSync-aligned 60 FPS cap (zero jitter)
+  static const double _flowCycleUs = 1150000.0;
 
   final ValueNotifier<double> _flowPhase = ValueNotifier<double>(0.0);
-  Timer? _flowTimer;
-  DateTime? _lastFlowTickAt;
-  bool _tickerModeEnabled = true;
+  late final Ticker _flowTicker;
+  Duration? _lastFlowElapsed;
   late final AnimationController _morphCtrl;
 
   double _fromUpProgress = 0;
@@ -65,6 +64,7 @@ class _SyncRingButtonState extends State<SyncRingButton>
   @override
   void initState() {
     super.initState();
+    _flowTicker = createTicker(_onFlowTick);
     _morphCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 300),
@@ -74,16 +74,6 @@ class _SyncRingButtonState extends State<SyncRingButton>
     widget.appState.addListener(_onStateChanged);
     WindowChrome.isRenderActiveNotifier.addListener(_syncAnimations);
     _syncAnimations(immediate: true);
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final enabled = TickerMode.valuesOf(context).enabled;
-    if (_tickerModeEnabled != enabled) {
-      _tickerModeEnabled = enabled;
-      _syncAnimations();
-    }
   }
 
   @override
@@ -105,16 +95,27 @@ class _SyncRingButtonState extends State<SyncRingButton>
     widget.sync.removeListener(_onStateChanged);
     widget.appState.removeListener(_onStateChanged);
     WindowChrome.isRenderActiveNotifier.removeListener(_syncAnimations);
-    _stopFlowTimer();
+    _flowTicker.dispose();
     _flowPhase.dispose();
     _morphCtrl.dispose();
     super.dispose();
   }
 
-  void _stopFlowTimer() {
-    _flowTimer?.cancel();
-    _flowTimer = null;
-    _lastFlowTickAt = null;
+  void _onFlowTick(Duration elapsed) {
+    if (!WindowChrome.isRenderActiveNotifier.value) {
+      _flowTicker.stop();
+      _lastFlowElapsed = null;
+      return;
+    }
+    if (_lastFlowElapsed != null &&
+        (elapsed - _lastFlowElapsed!).inMicroseconds < _minFrameUs) {
+      return;
+    }
+    final dtUs = _lastFlowElapsed == null
+        ? 16667.0
+        : (elapsed - _lastFlowElapsed!).inMicroseconds.clamp(4000, 100000).toDouble();
+    _lastFlowElapsed = elapsed;
+    _flowPhase.value = (_flowPhase.value + dtUs / _flowCycleUs) % 1.0;
   }
 
   void _onStateChanged() {
@@ -130,30 +131,17 @@ class _SyncRingButtonState extends State<SyncRingButton>
     final isDownloading = sync.isEnabled && sync.isDownloading;
     final isReconnecting =
         sync.isEnabled && !sync.isOnline && (st.running || st.phase == 'connecting');
-    final needsFlow = _tickerModeEnabled &&
-        WindowChrome.isRenderActiveNotifier.value &&
+    final needsFlow = WindowChrome.isRenderActiveNotifier.value &&
         (isUploading || isDownloading || isReconnecting);
 
     if (needsFlow) {
-      if (_flowTimer == null) {
-        _lastFlowTickAt = DateTime.now();
-        _flowTimer = Timer.periodic(_flowTickInterval, (_) {
-          if (!mounted ||
-              !_tickerModeEnabled ||
-              !WindowChrome.isRenderActiveNotifier.value) {
-            _stopFlowTimer();
-            return;
-          }
-          final now = DateTime.now();
-          final dtMs = _lastFlowTickAt == null
-              ? 33.0
-              : now.difference(_lastFlowTickAt!).inMilliseconds.clamp(8, 120).toDouble();
-          _lastFlowTickAt = now;
-          _flowPhase.value = (_flowPhase.value + dtMs / _flowCycleMs) % 1.0;
-        });
+      if (!_flowTicker.isActive) {
+        _lastFlowElapsed = null;
+        _flowTicker.start();
       }
-    } else if (_flowTimer != null) {
-      _stopFlowTimer();
+    } else if (_flowTicker.isActive) {
+      _flowTicker.stop();
+      _lastFlowElapsed = null;
       _flowPhase.value = 0.0;
     }
 

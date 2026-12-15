@@ -125,28 +125,36 @@ class MiniPlayerBar extends StatelessWidget {
                     ),
                   );
                 },
-                child: Container(
+                child: SizedBox(
                   height: compact ? 58 : 64,
-                  decoration: BoxDecoration(
-                    color: scheme.surface.withValues(alpha: 0.96),
-                    borderRadius: BorderRadius.circular(18),
-                    border: Border.all(
-                      color: scheme.outlineVariant.withValues(alpha: 0.8),
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(
-                          alpha: Theme.of(context).brightness == Brightness.dark
-                              ? 0.35
-                              : 0.08,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      // Static shadowed card background cached in its own RepaintBoundary
+                      // so 60 FPS spectrum bars never force re-blurring the 18px BoxShadow.
+                      RepaintBoundary(
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: scheme.surface.withValues(alpha: 0.96),
+                            borderRadius: BorderRadius.circular(18),
+                            border: Border.all(
+                              color: scheme.outlineVariant.withValues(alpha: 0.8),
+                            ),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(
+                                  alpha: isDark ? 0.35 : 0.08,
+                                ),
+                                blurRadius: 18,
+                                offset: const Offset(0, 6),
+                              ),
+                            ],
+                          ),
                         ),
-                        blurRadius: 18,
-                        offset: const Offset(0, 6),
                       ),
-                    ],
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: Column(
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(18),
+                        child: Column(
                     children: [
                       Expanded(
                         child: Stack(
@@ -339,6 +347,9 @@ class MiniPlayerBar extends StatelessWidget {
                             );
                           },
                         ),
+                      ),
+                    ],
+                  ),
                       ),
                     ],
                   ),
