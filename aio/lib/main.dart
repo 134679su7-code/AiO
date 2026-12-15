@@ -67,7 +67,7 @@ Future<void> main() async {
     };
 
   // Restore last paused session silently from cached public library before frame #1
-  if (!appState.isVaultUnlocked) {
+  if (!appState.isVaultUnlocked && !appState.hasPendingVaultSessionRestore) {
     music.restoreSession(
       libraryTracks: appState.publicTracks,
       playModeKey: appState.device.musicPlayMode,

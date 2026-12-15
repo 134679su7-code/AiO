@@ -961,20 +961,25 @@ class MainActivity : AudioServiceActivity() {
     }
 
     private fun sealVaultSessionBytes(plain: ByteArray): ByteArray? {
-        val key = getOrCreateVaultSessionKey() ?: return null
-        return try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, key)
-            val iv = cipher.iv ?: return null
-            if (iv.size != 12) return null
-            val ct = cipher.doFinal(plain)
-            val out = ByteArray(iv.size + ct.size)
-            System.arraycopy(iv, 0, out, 0, iv.size)
-            System.arraycopy(ct, 0, out, iv.size, ct.size)
-            out
-        } catch (_: Exception) {
-            null
+        for (attempt in 0..1) {
+            val key = getOrCreateVaultSessionKey() ?: return null
+            try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, key)
+                val iv = cipher.iv ?: return null
+                if (iv.size != 12) return null
+                val ct = cipher.doFinal(plain)
+                val out = ByteArray(iv.size + ct.size)
+                System.arraycopy(iv, 0, out, 0, iv.size)
+                System.arraycopy(ct, 0, out, iv.size, ct.size)
+                return out
+            } catch (_: Exception) {
+                if (attempt == 0) {
+                    clearVaultSessionKey()
+                }
+            }
         }
+        return null
     }
 
     private fun unsealVaultSessionBytes(blob: ByteArray): ByteArray? {

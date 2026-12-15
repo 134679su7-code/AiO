@@ -3,6 +3,38 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+/// Result of asking the OS credential layer (Windows DPAPI / Android Keystore)
+/// to unseal a persisted Vault session blob on app startup.
+enum VaultSessionUnsealStatus {
+  /// Decryption succeeded and [VaultSessionUnsealResult.bytes] holds a mutable copy.
+  ok,
+
+  /// The native MethodChannel is not yet attached or threw a transient platform error.
+  /// Callers MUST keep `vault_session.bin` intact and retry later.
+  channelUnavailable,
+
+  /// The native handler ran and reported the blob could not be unsealed (e.g. corrupt
+  /// file, key cleared, or copied from a different OS user/device).
+  failed,
+}
+
+class VaultSessionUnsealResult {
+  final VaultSessionUnsealStatus status;
+  final Uint8List? bytes;
+
+  const VaultSessionUnsealResult.ok(Uint8List data)
+      : status = VaultSessionUnsealStatus.ok,
+        bytes = data;
+
+  const VaultSessionUnsealResult.channelUnavailable()
+      : status = VaultSessionUnsealStatus.channelUnavailable,
+        bytes = null;
+
+  const VaultSessionUnsealResult.failed()
+      : status = VaultSessionUnsealStatus.failed,
+        bytes = null;
+}
+
 class _ChromeSpec {
   final bool isDark;
   final Color bg;
@@ -298,39 +330,69 @@ class WindowChrome {
   /// (Windows DPAPI or Android Keystore AES/GCM) so an unlocked vault survives OS process kills.
   static Future<Uint8List?> sealVaultSession(Uint8List rawKey) async {
     try {
+      Uint8List? sealed;
       if (Platform.isWindows) {
         ensureInitialized();
-        return await _channel.invokeMethod<Uint8List>(
+        sealed = await _channel.invokeMethod<Uint8List>(
           'sealVaultSession',
           rawKey,
         );
       } else if (Platform.isAndroid) {
-        return await _androidChannel.invokeMethod<Uint8List>(
+        sealed = await _androidChannel.invokeMethod<Uint8List>(
           'sealVaultSession',
           rawKey,
         );
+      }
+      if (sealed != null && sealed.isNotEmpty) {
+        return Uint8List.fromList(sealed);
       }
     } catch (_) {}
     return null;
   }
 
-  /// Unseals the OS-protected vault session blob back to the 32-byte DataKey on restart.
-  static Future<Uint8List?> unsealVaultSession(Uint8List sealed) async {
+  /// Unseals the OS-protected vault session blob back to a mutable copy of the 32-byte
+  /// DataKey on restart, distinguishing transient channel unavailability from real
+  /// cryptographic failure so `vault_session.bin` is never wiped prematurely.
+  ///
+  /// Note: Flutter Engine wraps MethodChannel response buffers in
+  /// `UnmodifiableByteDataView`, so copying into a fresh `Uint8List.fromList` is
+  /// mandatory before callers attempt in-place zeroing.
+  static Future<VaultSessionUnsealResult> unsealVaultSessionDetailed(
+    Uint8List sealed,
+  ) async {
     try {
+      Uint8List? raw;
       if (Platform.isWindows) {
         ensureInitialized();
-        return await _channel.invokeMethod<Uint8List>(
+        raw = await _channel.invokeMethod<Uint8List>(
           'unsealVaultSession',
           sealed,
         );
       } else if (Platform.isAndroid) {
-        return await _androidChannel.invokeMethod<Uint8List>(
+        raw = await _androidChannel.invokeMethod<Uint8List>(
           'unsealVaultSession',
           sealed,
         );
+      } else {
+        return const VaultSessionUnsealResult.failed();
       }
-    } catch (_) {}
-    return null;
+      if (raw != null && raw.isNotEmpty) {
+        return VaultSessionUnsealResult.ok(Uint8List.fromList(raw));
+      }
+      return const VaultSessionUnsealResult.failed();
+    } on MissingPluginException {
+      return const VaultSessionUnsealResult.channelUnavailable();
+    } on PlatformException {
+      return const VaultSessionUnsealResult.channelUnavailable();
+    } catch (_) {
+      return const VaultSessionUnsealResult.channelUnavailable();
+    }
+  }
+
+  /// Unseals the OS-protected vault session blob back to a mutable 32-byte DataKey on restart.
+  static Future<Uint8List?> unsealVaultSession(Uint8List sealed) async {
+    final res = await unsealVaultSessionDetailed(sealed);
+    return res.status == VaultSessionUnsealStatus.ok ? res.bytes : null;
   }
 
   /// Destroys the OS Keystore alias (Android) when the user explicitly clicks 「锁定」.

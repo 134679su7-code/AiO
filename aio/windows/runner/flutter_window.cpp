@@ -828,39 +828,6 @@ bool FlutterWindow::OnCreate() {
                                    staggered_align, progress, duration_ms);
           }
           result->Success(flutter::EncodableValue(true));
-        } else if (call.method_name() == "setFramePacerActive") {
-          bool active = false;
-          if (const auto* b = std::get_if<bool>(call.arguments())) {
-            active = *b;
-          }
-          this->SetFramePacerActive(active);
-          result->Success(flutter::EncodableValue(true));
-        } else if (call.method_name() == "sealVaultSession") {
-          if (const auto* bytes =
-                  std::get_if<std::vector<uint8_t>>(call.arguments())) {
-            auto sealed = SealWithDpapi(*bytes);
-            if (sealed.has_value()) {
-              result->Success(flutter::EncodableValue(std::move(*sealed)));
-            } else {
-              result->Success();
-            }
-          } else {
-            result->Success();
-          }
-        } else if (call.method_name() == "unsealVaultSession") {
-          if (const auto* bytes =
-                  std::get_if<std::vector<uint8_t>>(call.arguments())) {
-            auto plain = UnsealWithDpapi(*bytes);
-            if (plain.has_value()) {
-              result->Success(flutter::EncodableValue(std::move(*plain)));
-            } else {
-              result->Success();
-            }
-          } else {
-            result->Success();
-          }
-        } else if (call.method_name() == "clearVaultSession") {
-          result->Success(flutter::EncodableValue(true));
         } else {
           result->NotImplemented();
         }

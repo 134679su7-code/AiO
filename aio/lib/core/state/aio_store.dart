@@ -778,6 +778,8 @@ class AioAppState extends ChangeNotifier {
   LibraryScanResult? vaultLibrary;
   bool isVaultConfigured = false;
   bool isVaultUnlocked = false;
+  bool _vaultSessionRestorePending = false;
+  bool get hasPendingVaultSessionRestore => _vaultSessionRestorePending;
   int lastDrainedVaultInboxCount = 0;
   bool isScanning = false;
   String? lastError;
@@ -1134,6 +1136,15 @@ class AioAppState extends ChangeNotifier {
     } catch (_) {}
   }
 
+  void _zeroBytes(Uint8List bytes) {
+    try {
+      bytes.fillRange(0, bytes.length, 0);
+    } catch (_) {
+      // Unmodifiable typed-data views (e.g. from Flutter's platform channel
+      // codec) throw UnsupportedError on write; ignore safely.
+    }
+  }
+
   Future<void> _sealAndPersistVaultSession(Uint8List rawKey) async {
     try {
       final file = _vaultSessionFile;
@@ -1144,16 +1155,16 @@ class AioAppState extends ChangeNotifier {
         await tmp.writeAsBytes(sealed, flush: true);
         if (await file.exists()) await file.delete();
         await tmp.rename(file.path);
+        _vaultSessionRestorePending = false;
       }
     } catch (_) {
     } finally {
-      for (var i = 0; i < rawKey.length; i++) {
-        rawKey[i] = 0;
-      }
+      _zeroBytes(rawKey);
     }
   }
 
   Future<void> _clearPersistedVaultSession() async {
+    _vaultSessionRestorePending = false;
     try {
       final file = _vaultSessionFile;
       if (file != null && await file.exists()) {
@@ -1163,9 +1174,29 @@ class AioAppState extends ChangeNotifier {
     await WindowChrome.clearVaultSession();
   }
 
-  Future<void> _initVaultStatusAndRestoreSession() async {
+  Future<void> _completeVaultRestore({required bool notify}) async {
+    _vaultSessionRestorePending = false;
+    isVaultUnlocked = true;
+    try {
+      lastDrainedVaultInboxCount = await rust_vault.vaultDrainSealedInbox();
+    } catch (_) {
+      lastDrainedVaultInboxCount = 0;
+    }
+    await _loadVaultStateFromDisk();
+    try {
+      vaultLibrary = await rust_vault.vaultScanLibrary();
+    } catch (_) {}
+    if (notify) {
+      notifyListeners();
+    }
+  }
+
+  Future<void> _initVaultStatusAndRestoreSession({
+    bool notifyOnRestore = false,
+  }) async {
     final root = resolvedLibraryRootPath;
     if (root.isEmpty) {
+      _vaultSessionRestorePending = false;
       isVaultConfigured = false;
       isVaultUnlocked = false;
       vaultLibrary = null;
@@ -1174,39 +1205,82 @@ class AioAppState extends ChangeNotifier {
     try {
       isVaultConfigured = await rust_vault.vaultIsConfigured(rootPath: root);
       if (!isVaultConfigured) {
-        await _clearPersistedVaultSession();
+        // Only clear persisted session if the library root itself is accessible
+        // and genuinely has no vault metadata (guards against temporary Android
+        // storage mount delays).
+        if (Directory(root).existsSync()) {
+          await _clearPersistedVaultSession();
+        }
         isVaultUnlocked = false;
         vaultLibrary = null;
+        return;
+      }
+      // If Rust already holds an unlocked session (e.g. engine reattach), sync
+      // Dart state directly without touching the sealed session blob.
+      if (await rust_vault.vaultIsUnlocked()) {
+        await _completeVaultRestore(notify: notifyOnRestore);
         return;
       }
       final sessFile = _vaultSessionFile;
       if (sessFile != null && await sessFile.exists()) {
         final sealed = await sessFile.readAsBytes();
-        final unsealed = await WindowChrome.unsealVaultSession(sealed);
-        if (unsealed != null && unsealed.length == 32) {
-          final ok = await rust_vault.vaultUnlockWithRawKey(
-            rootPath: root,
-            rawKey: unsealed,
-          );
-          for (var i = 0; i < unsealed.length; i++) {
-            unsealed[i] = 0;
+        if (sealed.isEmpty) {
+          await _clearPersistedVaultSession();
+          return;
+        }
+        final unsealRes = await WindowChrome.unsealVaultSessionDetailed(sealed);
+        if (unsealRes.status == VaultSessionUnsealStatus.channelUnavailable) {
+          // Native channel not yet attached (e.g. Android AudioService headless
+          // boot). Preserve vault_session.bin and retry after first frame/resume.
+          _vaultSessionRestorePending = true;
+          return;
+        }
+        final unsealed = unsealRes.bytes;
+        if (unsealRes.status == VaultSessionUnsealStatus.ok &&
+            unsealed != null &&
+            unsealed.length == 32) {
+          bool ok = false;
+          try {
+            ok = await rust_vault.vaultUnlockWithRawKey(
+              rootPath: root,
+              rawKey: unsealed,
+            );
+          } finally {
+            _zeroBytes(unsealed);
           }
           if (ok) {
-            isVaultUnlocked = true;
-            try {
-              lastDrainedVaultInboxCount =
-                  await rust_vault.vaultDrainSealedInbox();
-            } catch (_) {
-              lastDrainedVaultInboxCount = 0;
-            }
-            await _loadVaultStateFromDisk();
-            vaultLibrary = await rust_vault.vaultScanLibrary();
+            await _completeVaultRestore(notify: notifyOnRestore);
             return;
           }
         }
+        // Genuine cryptographic mismatch / corrupt session blob -> clear stale file.
         await _clearPersistedVaultSession();
+      } else {
+        _vaultSessionRestorePending = false;
       }
-    } catch (_) {}
+    } catch (_) {
+      final sessFile = _vaultSessionFile;
+      if (sessFile != null && sessFile.existsSync() && !isVaultUnlocked) {
+        _vaultSessionRestorePending = true;
+      }
+    }
+  }
+
+  /// Retries restoring a persisted unlocked Vault session if startup encountered
+  /// a transient native-channel delay. Safe no-op once unlocked or when locked.
+  Future<void> retryPendingVaultSessionRestore() async {
+    if (!_vaultSessionRestorePending || isVaultUnlocked) return;
+    await _initVaultStatusAndRestoreSession(notifyOnRestore: true);
+  }
+
+  @visibleForTesting
+  Future<void> configurePathsAndRestoreVaultForTest({
+    required Directory configDir,
+    required String libraryRoot,
+  }) async {
+    _configDir = configDir;
+    device = device.copyWith(libraryRootPath: libraryRoot);
+    await _initVaultStatusAndRestoreSession();
   }
 
   Future<void> setupVault(String passphrase) async {
@@ -1421,8 +1495,10 @@ class AioAppState extends ChangeNotifier {
     if (notify) notifyListeners();
   }
 
-  /// Called right after frame #1 paints to silently refresh library metadata.
+  /// Called right after frame #1 paints to silently refresh library metadata
+  /// and retry any pending Vault session restore if native channels were not yet ready.
   Future<void> refreshInBackground() async {
+    await retryPendingVaultSessionRestore();
     final root = resolvedLibraryRootPath;
     if (root.isNotEmpty && Directory(root).existsSync()) {
       await scanLibrary();
@@ -1991,10 +2067,13 @@ class AioAppState extends ChangeNotifier {
   }
 
   Future<void> setLibraryRoot(String path, {bool initializeDirs = false}) async {
+    final storable = _toStorableLibraryPath(path);
+    if (storable == device.libraryRootPath && !initializeDirs) {
+      return;
+    }
     if (isVaultUnlocked) {
       await lockVault();
     }
-    final storable = _toStorableLibraryPath(path);
     device = device.copyWith(libraryRootPath: storable);
     _coverCache.clear();
     library = null;

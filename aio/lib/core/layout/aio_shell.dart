@@ -134,12 +134,15 @@ class _AioShellState extends State<AioShell>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && Platform.isWindows) {
-      final now = DateTime.now();
-      if (_lastForegroundScanAt == null ||
-          now.difference(_lastForegroundScanAt!) >= const Duration(seconds: 3)) {
-        _lastForegroundScanAt = now;
-        widget.appState.scanLibrary(silent: true);
+    if (state == AppLifecycleState.resumed) {
+      widget.appState.retryPendingVaultSessionRestore();
+      if (Platform.isWindows) {
+        final now = DateTime.now();
+        if (_lastForegroundScanAt == null ||
+            now.difference(_lastForegroundScanAt!) >= const Duration(seconds: 3)) {
+          _lastForegroundScanAt = now;
+          widget.appState.scanLibrary(silent: true);
+        }
       }
     }
   }
