@@ -467,83 +467,117 @@ class _NovelTabState extends State<NovelTab> {
 
         return HoverMediaCard(
           borderRadius: BorderRadius.circular(14),
-          onTap: () => _handleNovelTap(novel),
-          onLongPress: () => _showMobileActionSheet(novel),
           onSecondaryTap: (pos) => _showContextMenu(novel, pos),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Expanded(
-                child: Stack(
-                  children: [
-                    Positioned.fill(
-                      child: AsyncCover(
-                        cacheKey: coverKey,
-                        initialBytes: widget.appState.peekCover(coverKey),
-                        loader: () => widget.appState.loadNovelCover(novel),
-                        fallbackLabel: novel.title,
-                        fallbackIcon: novel.format == 'pdf'
-                            ? Icons.picture_as_pdf_rounded
-                            : Icons.menu_book_rounded,
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                    ),
-                    Positioned(
-                      top: 8,
-                      right: 8,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 7,
-                          vertical: 2.5,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.56),
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: Text(
-                          novel.format.toUpperCase(),
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 10,
-                            fontWeight: FontWeight.w600,
-                            letterSpacing: 0.4,
-                          ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: Stack(
+                    children: [
+                      Positioned.fill(
+                        child: AsyncCover(
+                          cacheKey: coverKey,
+                          initialBytes: widget.appState.peekCover(coverKey),
+                          loader: () => widget.appState.loadNovelCover(novel),
+                          fallbackLabel: novel.title,
+                          fallbackIcon: novel.format == 'pdf'
+                              ? Icons.picture_as_pdf_rounded
+                              : Icons.menu_book_rounded,
+                          borderRadius: BorderRadius.circular(14),
                         ),
                       ),
-                    ),
-                    if (progress != null)
                       Positioned(
-                        left: 0,
-                        right: 0,
-                        bottom: 0,
-                        child: ClipRRect(
-                          borderRadius: const BorderRadius.vertical(
-                            bottom: Radius.circular(14),
+                        top: 8,
+                        right: 8,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2.5,
                           ),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.56),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            novel.format.toUpperCase(),
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 10,
+                              fontWeight: FontWeight.w600,
+                              letterSpacing: 0.4,
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (progress != null)
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
                           child: LinearProgressIndicator(
                             value: progress.overallProgress,
                             minHeight: 3.5,
                             backgroundColor: Colors.black26,
                           ),
                         ),
+                      Positioned.fill(
+                        child: Material(
+                          type: MaterialType.transparency,
+                          child: InkWell(
+                            key: ValueKey('novel_cover_${novel.id}'),
+                            borderRadius: BorderRadius.circular(14),
+                            onTap: () => _handleNovelTap(novel),
+                            onLongPress: () => _showMobileActionSheet(novel),
+                          ),
+                        ),
                       ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
-              const SizedBox(height: 8),
-              Text(
-                novel.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style:
-                    const TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5),
-              ),
-              const SizedBox(height: 2),
-              Text(
-                progress != null ? '${novel.author} · $pct%' : novel.author,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
+              const SizedBox(height: 4),
+              Material(
+                type: MaterialType.transparency,
+                child: InkWell(
+                  key: ValueKey('novel_info_${novel.id}'),
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => _openNovelDetail(novel),
+                  onLongPress: () => _showMobileActionSheet(novel),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(2, 4, 2, 2),
+                    child: SizedBox(
+                      width: double.infinity,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            novel.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w600,
+                              fontSize: 13.5,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            progress != null
+                                ? '${novel.author} · $pct%'
+                                : novel.author,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
               ),
             ],
           ),

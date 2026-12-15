@@ -15,6 +15,8 @@ import 'package:aio/core/widgets/stable_safe_area.dart';
 import 'package:aio/core/widgets/windows_title_bar.dart';
 import 'package:aio/features/comic/comic_detail_page.dart';
 import 'package:aio/features/comic/comic_image_header.dart';
+import 'package:aio/features/comic/comic_reader_page.dart';
+import 'package:aio/features/comic/comic_tab.dart';
 import 'package:aio/features/music/audio_spectrum_visualizer.dart';
 import 'package:aio/features/music/cover_ambient_color.dart';
 import 'package:aio/features/music/floating_lyrics_service.dart';
@@ -22,6 +24,9 @@ import 'package:aio/features/music/mini_player_bar.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/music/music_playlist_dialogs.dart';
 import 'package:aio/features/music/reader_music_strip.dart';
+import 'package:aio/features/novel/novel_detail_page.dart';
+import 'package:aio/features/novel/novel_reader_page.dart';
+import 'package:aio/features/novel/novel_tab.dart';
 import 'package:aio/features/sync/drop_thumb_cache.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/sync/sync_queue_sheet.dart';
@@ -2024,5 +2029,197 @@ void main() {
     await pumpDial();
     await tester.pumpAndSettle();
     sync.dispose();
+  });
+
+  testWidgets(
+      'v52 NovelTab and ComicTab split cover tap (read->reader, unread->detail) vs bottom info tap (always detail)',
+      (tester) async {
+    final appState = AioAppState();
+    final music = MusicController();
+    final sync = SyncController(appState);
+
+    final readNovel = NovelItem(
+      id: 'nvl_read',
+      relPath: 'Novels/read.epub',
+      absPath: '/lib/Novels/read.epub',
+      folder: '',
+      title: '已读图书',
+      author: '作者A',
+      format: 'epub',
+      coverPath: null,
+      hasEmbeddedCover: false,
+      sizeBytes: BigInt.from(1024),
+      modifiedMs: 2000,
+    );
+    final unreadNovel = NovelItem(
+      id: 'nvl_unread',
+      relPath: 'Novels/unread.epub',
+      absPath: '/lib/Novels/unread.epub',
+      folder: '',
+      title: '未读图书',
+      author: '作者B',
+      format: 'epub',
+      coverPath: null,
+      hasEmbeddedCover: false,
+      sizeBytes: BigInt.from(1024),
+      modifiedMs: 1000,
+    );
+    final readComic = ComicSeries(
+      id: 'cms_read',
+      title: '已读漫画',
+      author: '作者C',
+      description: '',
+      tags: const [],
+      mangaRtlHint: false,
+      webtoonHint: true,
+      folder: '',
+      relPath: 'Comics/已读漫画',
+      coverVolumePath: '/lib/Comics/已读漫画/001.cbz',
+      coverVolumeKind: 'cbz',
+      volumes: [
+        ComicVolume(
+          id: 'vol_1',
+          title: '第1话',
+          relPath: 'Comics/已读漫画/001.cbz',
+          absPath: '/lib/Comics/已读漫画/001.cbz',
+          kind: 'cbz',
+          pageCount: 20,
+          numberSort: 1,
+          sizeBytes: BigInt.from(2048),
+          modifiedMs: 2000,
+        ),
+      ],
+      totalPagesHint: 20,
+      modifiedMs: 2000,
+    );
+    final unreadComic = ComicSeries(
+      id: 'cms_unread',
+      title: '未读漫画',
+      author: '作者D',
+      description: '',
+      tags: const [],
+      mangaRtlHint: false,
+      webtoonHint: true,
+      folder: '',
+      relPath: 'Comics/未读漫画',
+      coverVolumePath: '/lib/Comics/未读漫画/001.cbz',
+      coverVolumeKind: 'cbz',
+      volumes: [
+        ComicVolume(
+          id: 'vol_2',
+          title: '第1话',
+          relPath: 'Comics/未读漫画/001.cbz',
+          absPath: '/lib/Comics/未读漫画/001.cbz',
+          kind: 'cbz',
+          pageCount: 20,
+          numberSort: 1,
+          sizeBytes: BigInt.from(2048),
+          modifiedMs: 1000,
+        ),
+      ],
+      totalPagesHint: 20,
+      modifiedMs: 1000,
+    );
+
+    appState.library = LibraryScanResult(
+      rootPath: '/lib',
+      hasSentinel: true,
+      tracks: const [],
+      novels: [readNovel, unreadNovel],
+      comics: [readComic, unreadComic],
+      scannedAtMs: 3000,
+    );
+    await appState.saveNovelProgress(
+      'nvl_read',
+      chapterIndex: 1,
+      scrollRatio: 0.5,
+      charOffset: 100,
+      totalChapters: 5,
+    );
+    await appState.saveComicProgress(
+      'cms_read',
+      volumeId: 'vol_1',
+      pageIndex: 3,
+      totalPages: 20,
+    );
+
+    // 1. NovelTab: bottom info tap on ALREADY-READ book -> NovelDetailPage
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AioTheme.dark(),
+        home: Scaffold(
+          body: NovelTab(
+            appState: appState,
+            music: music,
+            sync: sync,
+            onOpenSettings: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 120));
+
+    await tester.tap(find.byKey(const ValueKey('novel_info_nvl_read')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(find.byType(NovelDetailPage), findsOneWidget);
+    Navigator.of(tester.element(find.byType(NovelDetailPage))).pop();
+    await tester.pumpAndSettle();
+
+    // Cover tap on ALREADY-READ book -> NovelReaderPage
+    await tester.tap(find.byKey(const ValueKey('novel_cover_nvl_read')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(find.byType(NovelReaderPage), findsOneWidget);
+    Navigator.of(tester.element(find.byType(NovelReaderPage))).pop();
+    await tester.pumpAndSettle();
+
+    // Cover tap on UNREAD book -> NovelDetailPage
+    await tester.tap(find.byKey(const ValueKey('novel_cover_nvl_unread')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(find.byType(NovelDetailPage), findsOneWidget);
+    Navigator.of(tester.element(find.byType(NovelDetailPage))).pop();
+    await tester.pumpAndSettle();
+
+    // 2. ComicTab: bottom info tap on ALREADY-READ comic -> ComicDetailPage
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AioTheme.dark(),
+        home: Scaffold(
+          body: ComicTab(
+            appState: appState,
+            music: music,
+            sync: sync,
+            onOpenSettings: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 120));
+
+    await tester.tap(find.byKey(const ValueKey('comic_info_cms_read')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(find.byType(ComicDetailPage), findsOneWidget);
+    Navigator.of(tester.element(find.byType(ComicDetailPage))).pop();
+    await tester.pumpAndSettle();
+
+    // Cover tap on ALREADY-READ comic -> ComicReaderPage
+    await tester.tap(find.byKey(const ValueKey('comic_cover_cms_read')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(find.byType(ComicReaderPage), findsOneWidget);
+    Navigator.of(tester.element(find.byType(ComicReaderPage))).pop();
+    await tester.pumpAndSettle();
+
+    // Cover tap on UNREAD comic -> ComicDetailPage
+    await tester.tap(find.byKey(const ValueKey('comic_cover_cms_unread')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(find.byType(ComicDetailPage), findsOneWidget);
+
+    sync.dispose();
+    music.dispose();
   });
 }

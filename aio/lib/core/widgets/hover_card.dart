@@ -6,7 +6,7 @@ import 'package:aio/core/theme/aio_theme.dart';
 /// plus clean right-click context menu support.
 class HoverMediaCard extends StatefulWidget {
   final Widget child;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
   final VoidCallback? onLongPress;
   final void Function(Offset globalPosition)? onSecondaryTap;
   final BorderRadius borderRadius;
@@ -14,7 +14,7 @@ class HoverMediaCard extends StatefulWidget {
   const HoverMediaCard({
     super.key,
     required this.child,
-    required this.onTap,
+    this.onTap,
     this.onLongPress,
     this.onSecondaryTap,
     this.borderRadius = const BorderRadius.all(Radius.circular(14)),
@@ -29,6 +29,15 @@ class _HoverMediaCardState extends State<HoverMediaCard> {
 
   @override
   Widget build(BuildContext context) {
+    final content = (widget.onTap != null || widget.onLongPress != null)
+        ? InkWell(
+            borderRadius: widget.borderRadius,
+            onTap: widget.onTap,
+            onLongPress: widget.onLongPress,
+            child: widget.child,
+          )
+        : widget.child;
+
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
@@ -41,12 +50,7 @@ class _HoverMediaCardState extends State<HoverMediaCard> {
           scale: _hovered ? 1.02 : 1.0,
           duration: AioMotion.fast,
           curve: AioMotion.smooth,
-          child: InkWell(
-            borderRadius: widget.borderRadius,
-            onTap: widget.onTap,
-            onLongPress: widget.onLongPress,
-            child: widget.child,
-          ),
+          child: content,
         ),
       ),
     );

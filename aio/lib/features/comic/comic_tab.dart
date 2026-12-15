@@ -516,86 +516,113 @@ class _ComicTabState extends State<ComicTab> {
 
         return HoverMediaCard(
           borderRadius: BorderRadius.circular(14),
-          onTap: () => _handleComicTap(series),
-          onLongPress: () => _showMobileActionSheet(series),
           onSecondaryTap: (pos) => _showContextMenu(series, pos),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Expanded(
-                child: Stack(
-                  children: [
-                    Positioned.fill(
-                      child: AsyncCover(
-                        cacheKey: coverKey,
-                        initialBytes: widget.appState.peekCover(coverKey),
-                        loader: () => widget.appState.loadComicCover(series),
-                        fallbackLabel: series.title,
-                        fallbackIcon: Icons.auto_stories_rounded,
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                    ),
-                    Positioned(
-                      top: 8,
-                      right: 8,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 7,
-                          vertical: 2.5,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.58),
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: Text(
-                          series.volumes.length > 1
-                              ? '${series.volumes.length} 话'
-                              : '${series.totalPagesHint} 页',
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w500,
-                          ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: Stack(
+                    children: [
+                      Positioned.fill(
+                        child: AsyncCover(
+                          cacheKey: coverKey,
+                          initialBytes: widget.appState.peekCover(coverKey),
+                          loader: () => widget.appState.loadComicCover(series),
+                          fallbackLabel: series.title,
+                          fallbackIcon: Icons.auto_stories_rounded,
+                          borderRadius: BorderRadius.circular(14),
                         ),
                       ),
-                    ),
-                    if (prog != null)
                       Positioned(
-                        left: 0,
-                        right: 0,
-                        bottom: 0,
-                        child: ClipRRect(
-                          borderRadius: const BorderRadius.vertical(
-                            bottom: Radius.circular(14),
+                        top: 8,
+                        right: 8,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2.5,
                           ),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.58),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            series.volumes.length > 1
+                                ? '${series.volumes.length} 话'
+                                : '${series.totalPagesHint} 页',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (prog != null)
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
                           child: LinearProgressIndicator(
                             value: overallRatio,
                             minHeight: 3.5,
                             backgroundColor: Colors.black26,
                           ),
                         ),
+                      Positioned.fill(
+                        child: Material(
+                          type: MaterialType.transparency,
+                          child: InkWell(
+                            key: ValueKey('comic_cover_${series.id}'),
+                            borderRadius: BorderRadius.circular(14),
+                            onTap: () => _handleComicTap(series),
+                            onLongPress: () => _showMobileActionSheet(series),
+                          ),
+                        ),
                       ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
-              const SizedBox(height: 8),
-              Text(
-                series.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontWeight: FontWeight.w600,
-                  fontSize: 13.5,
-                ),
-              ),
-              const SizedBox(height: 2),
-              Text(
-                subtitle,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 11.5,
-                  color: scheme.onSurfaceVariant,
+              const SizedBox(height: 4),
+              Material(
+                type: MaterialType.transparency,
+                child: InkWell(
+                  key: ValueKey('comic_info_${series.id}'),
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => _openComicDetail(series),
+                  onLongPress: () => _showMobileActionSheet(series),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(2, 4, 2, 2),
+                    child: SizedBox(
+                      width: double.infinity,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            series.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w600,
+                              fontSize: 13.5,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
                 ),
               ),
             ],
