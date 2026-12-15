@@ -191,12 +191,13 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
         final ok = await widget.appState.unlockVaultWithPassphrase(vaultPass);
         if (!mounted) return;
         if (ok) {
+          final drained = widget.appState.lastDrainedVaultInboxCount;
           AioToast.show(
             context,
-            '隐私空间已开启',
+            drained > 0 ? '隐私空间已开启 · 已自动接收 $drained 项隐私作品' : '隐私空间已开启',
             tone: AioToastTone.success,
             icon: Icons.lock_open_rounded,
-            duration: const Duration(milliseconds: 1800),
+            duration: Duration(milliseconds: drained > 0 ? 2800 : 1800),
           );
           Navigator.of(context).pop();
         } else {

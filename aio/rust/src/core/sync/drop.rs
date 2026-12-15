@@ -16,7 +16,7 @@ pub const MAX_HISTORY_ITEMS: usize = 200;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecryptedDropMeta {
     pub filename: String,
-    /// "text" | "image" | "file"
+    /// "text" | "image" | "file" | "vault_pkg"
     pub kind: String,
     pub size_bytes: u64,
     pub content_hash: String,
@@ -25,6 +25,9 @@ pub struct DecryptedDropMeta {
     /// Relative path inside sender's `library_root` (e.g. `.aio-transfer/outbox/<drop_id>.blob`).
     #[serde(default)]
     pub outbox_rel_path: String,
+    /// Per-transfer 32-byte key (base64url) for `kind == "vault_pkg"` silent Vault transfers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_pkg_key_b64: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -32,11 +35,24 @@ struct DropHistoryFile {
     items: Vec<DropTransferItem>,
 }
 
+pub const VAULT_DROP_ID_PREFIX: &str = "vdrp_";
+
 pub fn generate_drop_id() -> String {
     let mut rnd = [0u8; 4];
     rand::thread_rng().fill_bytes(&mut rnd);
     let hex: String = rnd.iter().map(|b| format!("{:02x}", b)).collect();
     format!("drp_{}_{}", util::now_ms(), hex)
+}
+
+pub fn generate_vault_drop_id() -> String {
+    let mut rnd = [0u8; 4];
+    rand::thread_rng().fill_bytes(&mut rnd);
+    let hex: String = rnd.iter().map(|b| format!("{:02x}", b)).collect();
+    format!("{}{}_{}", VAULT_DROP_ID_PREFIX, util::now_ms(), hex)
+}
+
+pub fn is_vault_drop_id(drop_id: &str) -> bool {
+    drop_id.starts_with(VAULT_DROP_ID_PREFIX)
 }
 
 pub fn outbox_rel_path(drop_id: &str) -> String {
@@ -100,6 +116,11 @@ pub fn cleanup_orphan_outbox_blobs_with_grace(
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
+        // Silent vault transfer blobs (`vdrp_*.blob`) intentionally never enter `drop_history.json`;
+        // they are reconciled & cleaned directly against `/api/v1/drop/list` in `perform_drop_cycle`.
+        if name.starts_with(VAULT_DROP_ID_PREFIX) {
+            continue;
+        }
         let keep = name
             .strip_suffix(".blob")
             .map(|id| active_ids.contains(id))

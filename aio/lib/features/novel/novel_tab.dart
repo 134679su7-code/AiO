@@ -17,6 +17,7 @@ import 'package:aio/features/novel/novel_session_cache.dart';
 import 'package:aio/features/novel/pdf_reader_page.dart';
 import 'package:aio/features/sync/pending_offline_section.dart';
 import 'package:aio/features/sync/sync_controller.dart';
+import 'package:aio/features/vault/vault_ui.dart';
 import 'package:aio/src/rust/api/models.dart';
 
 enum _NovelView { recent, collection, folders }
@@ -98,6 +99,7 @@ class _NovelTabState extends State<NovelTab> {
           novel: novel,
           appState: widget.appState,
           music: widget.music,
+          sync: widget.sync,
         ),
       ),
     );
@@ -179,6 +181,12 @@ class _NovelTabState extends State<NovelTab> {
             ),
             if (isVault)
               ListTile(
+                leading: const Icon(Icons.enhanced_encryption_outlined),
+                title: const Text('隐私互传给其他设备…'),
+                onTap: () => Navigator.pop(ctx, 'vault_send'),
+              ),
+            if (isVault)
+              ListTile(
                 leading: const Icon(Icons.drive_file_move_rtl_outlined),
                 title: const Text('移出到公开书库'),
                 onTap: () => Navigator.pop(ctx, 'export_public'),
@@ -218,6 +226,14 @@ class _NovelTabState extends State<NovelTab> {
       _openNovelDetail(novel);
     } else if (choice == 'open') {
       _openNovelReader(novel);
+    } else if (choice == 'vault_send') {
+      await VaultSendDeviceSheet.show(
+        context,
+        sync: widget.sync,
+        category: 'novel',
+        itemId: novel.id,
+        displayTitle: novel.title,
+      );
     } else if (choice == 'export_public') {
       await _exportVaultNovel(novel);
     } else if (choice == 'reveal') {
@@ -273,6 +289,8 @@ class _NovelTabState extends State<NovelTab> {
         const PopupMenuItem(value: 'detail', child: Text('查看详情')),
         const PopupMenuItem(value: 'open', child: Text('直接阅读')),
         if (isVault)
+          const PopupMenuItem(value: 'vault_send', child: Text('隐私互传给其他设备…')),
+        if (isVault)
           const PopupMenuItem(value: 'export_public', child: Text('移出到公开书库')),
         if (Platform.isWindows && !isVault)
           const PopupMenuItem(value: 'reveal', child: Text('在资源管理器中显示')),
@@ -295,6 +313,14 @@ class _NovelTabState extends State<NovelTab> {
       _openNovelDetail(novel);
     } else if (choice == 'open') {
       _openNovelReader(novel);
+    } else if (choice == 'vault_send') {
+      await VaultSendDeviceSheet.show(
+        context,
+        sync: widget.sync,
+        category: 'novel',
+        itemId: novel.id,
+        displayTitle: novel.title,
+      );
     } else if (choice == 'export_public') {
       await _exportVaultNovel(novel);
     } else if (choice == 'reveal') {

@@ -12,6 +12,8 @@ import 'package:aio/features/novel/novel_category_dialogs.dart';
 import 'package:aio/features/novel/novel_reader_page.dart';
 import 'package:aio/features/novel/novel_session_cache.dart';
 import 'package:aio/features/novel/pdf_reader_page.dart';
+import 'package:aio/features/sync/sync_controller.dart';
+import 'package:aio/features/vault/vault_ui.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
 
@@ -25,6 +27,7 @@ class NovelDetailPage extends StatefulWidget {
   final NovelItem novel;
   final AioAppState appState;
   final MusicController music;
+  final SyncController? sync;
   final bool fromReader;
 
   const NovelDetailPage({
@@ -32,6 +35,7 @@ class NovelDetailPage extends StatefulWidget {
     required this.novel,
     required this.appState,
     required this.music,
+    this.sync,
     this.fromReader = false,
   });
 
@@ -972,7 +976,15 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                               color: scheme.onSurfaceVariant,
                             ),
                             onSelected: (v) async {
-                              if (v == 'export_public') {
+                              if (v == 'vault_send' && widget.sync != null) {
+                                await VaultSendDeviceSheet.show(
+                                  context,
+                                  sync: widget.sync!,
+                                  category: 'novel',
+                                  itemId: novel.id,
+                                  displayTitle: novel.title,
+                                );
+                              } else if (v == 'export_public') {
                                 await widget.appState.exportVaultItemToPublic(
                                   'novel',
                                   novel.id,
@@ -993,6 +1005,11 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                             itemBuilder: (_) {
                               final isVault = novel.absPath.startsWith('aiov://');
                               return [
+                                if (isVault && widget.sync != null)
+                                  const PopupMenuItem(
+                                    value: 'vault_send',
+                                    child: Text('隐私互传给其他设备…'),
+                                  ),
                                 if (isVault)
                                   const PopupMenuItem(
                                     value: 'export_public',

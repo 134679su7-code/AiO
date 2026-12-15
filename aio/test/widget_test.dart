@@ -157,6 +157,13 @@ void main() {
       uploadDoneBytes: BigInt.zero,
       uploadTotalBytes: BigInt.zero,
       uploadRouteKind: '',
+      vaultIncomingSeq: BigInt.zero,
+      vaultActiveDownloadCount: 0,
+      vaultActiveUploadCount: 0,
+      vaultDownloadDoneBytes: BigInt.zero,
+      vaultDownloadTotalBytes: BigInt.zero,
+      vaultUploadDoneBytes: BigInt.zero,
+      vaultUploadTotalBytes: BigInt.zero,
     );
     await pumpDial();
     await tester.pump(const Duration(milliseconds: 200));
@@ -196,6 +203,13 @@ void main() {
       uploadDoneBytes: BigInt.from(250),
       uploadTotalBytes: BigInt.from(500),
       uploadRouteKind: 'direct',
+      vaultIncomingSeq: BigInt.zero,
+      vaultActiveDownloadCount: 0,
+      vaultActiveUploadCount: 0,
+      vaultDownloadDoneBytes: BigInt.zero,
+      vaultDownloadTotalBytes: BigInt.zero,
+      vaultUploadDoneBytes: BigInt.zero,
+      vaultUploadTotalBytes: BigInt.zero,
     );
     await pumpDial();
     await tester.pump(const Duration(milliseconds: 350));
@@ -223,6 +237,13 @@ void main() {
       uploadDoneBytes: BigInt.zero,
       uploadTotalBytes: BigInt.zero,
       uploadRouteKind: '',
+      vaultIncomingSeq: BigInt.zero,
+      vaultActiveDownloadCount: 0,
+      vaultActiveUploadCount: 0,
+      vaultDownloadDoneBytes: BigInt.zero,
+      vaultDownloadTotalBytes: BigInt.zero,
+      vaultUploadDoneBytes: BigInt.zero,
+      vaultUploadTotalBytes: BigInt.zero,
     );
     await pumpDial();
     await tester.pumpAndSettle();
@@ -1238,6 +1259,13 @@ void main() {
       uploadDoneBytes: BigInt.zero,
       uploadTotalBytes: BigInt.zero,
       uploadRouteKind: '',
+      vaultIncomingSeq: BigInt.zero,
+      vaultActiveDownloadCount: 0,
+      vaultActiveUploadCount: 0,
+      vaultDownloadDoneBytes: BigInt.zero,
+      vaultDownloadTotalBytes: BigInt.zero,
+      vaultUploadDoneBytes: BigInt.zero,
+      vaultUploadTotalBytes: BigInt.zero,
     );
 
     var toastActionTapped = false;
@@ -1360,6 +1388,13 @@ void main() {
         uploadDoneBytes: BigInt.zero,
         uploadTotalBytes: BigInt.zero,
         uploadRouteKind: '',
+        vaultIncomingSeq: BigInt.zero,
+        vaultActiveDownloadCount: 0,
+        vaultActiveUploadCount: 0,
+        vaultDownloadDoneBytes: BigInt.zero,
+        vaultDownloadTotalBytes: BigInt.zero,
+        vaultUploadDoneBytes: BigInt.zero,
+        vaultUploadTotalBytes: BigInt.zero,
       );
 
       await tester.pumpWidget(
@@ -1492,6 +1527,13 @@ void main() {
       uploadDoneBytes: BigInt.zero,
       uploadTotalBytes: BigInt.zero,
       uploadRouteKind: '',
+      vaultIncomingSeq: BigInt.zero,
+      vaultActiveDownloadCount: 0,
+      vaultActiveUploadCount: 0,
+      vaultDownloadDoneBytes: BigInt.zero,
+      vaultDownloadTotalBytes: BigInt.zero,
+      vaultUploadDoneBytes: BigInt.zero,
+      vaultUploadTotalBytes: BigInt.zero,
     );
 
     await tester.pumpWidget(
@@ -1847,5 +1889,140 @@ void main() {
     expect(state.novels.map((n) => n.id).toList(), ['nvl_public_1']);
     expect(state.novelProgress['nvl_public_1']?.chapterIndex, 2);
     expect(state.isFavoriteTrack('vtrk_secret_track'), isFalse);
+  });
+
+  testWidgets(
+      'v51 SyncRingButton animates silent vault amber transfers, handles all simultaneous normal+vault combos, and hides vault tooltip when locked',
+      (tester) async {
+    final appState = AioAppState();
+    appState.device = appState.device.copyWith(
+      syncEnabled: true,
+      syncServerUrl: 'http://127.0.0.1:18443',
+      syncRelayUrl: 'http://127.0.0.1:18444',
+      familyKey: 'testkey',
+    );
+    final sync = SyncController(appState);
+
+    final devices = [
+      SyncDeviceInfo(
+        deviceId: 'win_1',
+        name: '电脑 1',
+        deviceType: 'pc',
+        online: true,
+        lastSeenMs: 1000,
+        registeredAtMs: 100,
+        subscribedCategories: const ['novel', 'comic', 'music'],
+        isSelf: true,
+      ),
+      SyncDeviceInfo(
+        deviceId: 'tab_1',
+        name: '平板 1',
+        deviceType: 'tablet',
+        online: true,
+        lastSeenMs: 1000,
+        registeredAtMs: 200,
+        subscribedCategories: const ['novel', 'comic', 'music'],
+        isSelf: false,
+      ),
+    ];
+
+    SyncStatusSnapshot makeSnap({
+      int normUp = 0,
+      int normDn = 0,
+      int vaultUp = 0,
+      int vaultDn = 0,
+    }) {
+      return SyncStatusSnapshot(
+        running: true,
+        phase: 'idle',
+        wsConnected: true,
+        nodeId: 'node_pc',
+        irohSecretKeyHex: '',
+        lastSyncMs: 1000,
+        devices: devices,
+        pendingOfflineItems: const [],
+        transferTasks: const [],
+        dropItems: const [],
+        latestIncomingDropSeq: BigInt.zero,
+        libraryChangedSeq: BigInt.zero,
+        remoteStateRevision: BigInt.zero,
+        activeDownloadCount: normDn,
+        activeUploadCount: normUp,
+        downloadDoneBytes: BigInt.from(normDn > 0 ? 300 : 0),
+        downloadTotalBytes: BigInt.from(normDn > 0 ? 1000 : 0),
+        downloadRouteKind: normDn > 0 ? 'direct' : '',
+        uploadDoneBytes: BigInt.from(normUp > 0 ? 400 : 0),
+        uploadTotalBytes: BigInt.from(normUp > 0 ? 1000 : 0),
+        uploadRouteKind: normUp > 0 ? 'relay' : '',
+        vaultIncomingSeq: BigInt.zero,
+        vaultActiveDownloadCount: vaultDn,
+        vaultActiveUploadCount: vaultUp,
+        vaultDownloadDoneBytes: BigInt.from(vaultDn > 0 ? 600 : 0),
+        vaultDownloadTotalBytes: BigInt.from(vaultDn > 0 ? 1000 : 0),
+        vaultUploadDoneBytes: BigInt.from(vaultUp > 0 ? 750 : 0),
+        vaultUploadTotalBytes: BigInt.from(vaultUp > 0 ? 1000 : 0),
+      );
+    }
+
+    Future<void> pumpDial() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AioTheme.dark(),
+          home: Scaffold(
+            body: Center(
+              child: SyncRingButton(
+                appState: appState,
+                sync: sync,
+                onTap: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 120));
+    }
+
+    // 1. Pure silent vault download while LOCKED: animates amber ring, tooltip reveals ZERO vault words
+    appState.isVaultUnlocked = false;
+    sync.status = makeSnap(vaultDn: 1);
+    await pumpDial();
+    expect(sync.isVaultDownloading, isTrue);
+    expect(sync.isDownloading, isFalse);
+    final lockedTooltip =
+        tester.widget<Tooltip>(find.byType(Tooltip)).message ?? '';
+    expect(lockedTooltip.contains('静默'), isFalse);
+    expect(lockedTooltip.contains('隐私'), isFalse);
+
+    // 2. Unlock Vault -> tooltip now shows neutral percentage without leaking any filename
+    appState.isVaultUnlocked = true;
+    await pumpDial();
+    final unlockedTooltip =
+        tester.widget<Tooltip>(find.byType(Tooltip)).message ?? '';
+    expect(unlockedTooltip.contains('静默下载 60%'), isTrue);
+
+    // 3. Opposite-direction concurrent (normal upload + silent vault download)
+    sync.status = makeSnap(normUp: 1, vaultDn: 1);
+    await pumpDial();
+    final oppTooltip =
+        tester.widget<Tooltip>(find.byType(Tooltip)).message ?? '';
+    expect(oppTooltip.contains('上传'), isTrue);
+    expect(oppTooltip.contains('静默下载 60%'), isTrue);
+
+    // 4. All-4 simultaneous (normal upload + normal download + silent vault upload + silent vault download)
+    sync.status = makeSnap(normUp: 1, normDn: 1, vaultUp: 1, vaultDn: 1);
+    await pumpDial();
+    await tester.pump(const Duration(milliseconds: 220));
+    final all4Tooltip =
+        tester.widget<Tooltip>(find.byType(Tooltip)).message ?? '';
+    expect(all4Tooltip.contains('上传'), isTrue);
+    expect(all4Tooltip.contains('下载'), isTrue);
+    expect(all4Tooltip.contains('静默上传 75%'), isTrue);
+    expect(all4Tooltip.contains('静默下载 60%'), isTrue);
+
+    // 5. Return cleanly to idle -> animations & frame pacer unsubscribe cleanly
+    sync.status = makeSnap();
+    await pumpDial();
+    await tester.pumpAndSettle();
+    sync.dispose();
   });
 }

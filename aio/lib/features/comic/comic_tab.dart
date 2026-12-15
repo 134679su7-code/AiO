@@ -14,6 +14,7 @@ import 'package:aio/features/comic/comic_reader_page.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/sync/pending_offline_section.dart';
 import 'package:aio/features/sync/sync_controller.dart';
+import 'package:aio/features/vault/vault_ui.dart';
 import 'package:aio/src/rust/api/models.dart';
 
 enum _ComicView { recent, collection, folders }
@@ -87,6 +88,7 @@ class _ComicTabState extends State<ComicTab> {
           series: series,
           appState: widget.appState,
           music: widget.music,
+          sync: widget.sync,
           initialManageChapters: manageChapters,
         ),
       ),
@@ -227,6 +229,12 @@ class _ComicTabState extends State<ComicTab> {
             ),
             if (isVault)
               ListTile(
+                leading: const Icon(Icons.enhanced_encryption_outlined),
+                title: const Text('隐私互传给其他设备…'),
+                onTap: () => Navigator.pop(ctx, 'vault_send'),
+              ),
+            if (isVault)
+              ListTile(
                 leading: const Icon(Icons.drive_file_move_rtl_outlined),
                 title: const Text('移出到公开书库'),
                 onTap: () => Navigator.pop(ctx, 'export_public'),
@@ -274,6 +282,14 @@ class _ComicTabState extends State<ComicTab> {
       _openComicDetail(series);
     } else if (choice == 'open') {
       _openComicReader(series);
+    } else if (choice == 'vault_send') {
+      await VaultSendDeviceSheet.show(
+        context,
+        sync: widget.sync,
+        category: 'comic',
+        itemId: series.id,
+        displayTitle: series.title,
+      );
     } else if (choice == 'export_public') {
       await _exportVaultComic(series);
     } else if (choice == 'reveal') {
@@ -296,6 +312,8 @@ class _ComicTabState extends State<ComicTab> {
         const PopupMenuItem(value: 'edit', child: Text('编辑信息与封面')),
         const PopupMenuItem(value: 'detail', child: Text('查看详情')),
         const PopupMenuItem(value: 'open', child: Text('直接阅读')),
+        if (isVault)
+          const PopupMenuItem(value: 'vault_send', child: Text('隐私互传给其他设备…')),
         if (isVault)
           const PopupMenuItem(value: 'export_public', child: Text('移出到公开书库')),
         if (Platform.isWindows && !isVault)
@@ -323,6 +341,14 @@ class _ComicTabState extends State<ComicTab> {
       _openComicDetail(series);
     } else if (choice == 'open') {
       _openComicReader(series);
+    } else if (choice == 'vault_send') {
+      await VaultSendDeviceSheet.show(
+        context,
+        sync: widget.sync,
+        category: 'comic',
+        itemId: series.id,
+        displayTitle: series.title,
+      );
     } else if (choice == 'export_public') {
       await _exportVaultComic(series);
     } else if (choice == 'reveal') {

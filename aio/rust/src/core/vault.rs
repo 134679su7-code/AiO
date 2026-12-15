@@ -24,8 +24,9 @@ use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use walkdir::WalkDir;
+use x25519_dalek::{PublicKey, StaticSecret};
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 pub const VAULT_DIR_NAME: &str = ".aio_vault";
 pub const VAULT_URI_PREFIX: &str = "aiov://";
@@ -36,8 +37,12 @@ const AIOV_HEADER_LEN: usize = 32;
 const AIOV_DEFAULT_CHUNK: usize = 64 * 1024;
 const AIOV_TAG_LEN: usize = 16;
 
-// Memory-hard Balloon-BLAKE3 KDF parameters (4 MB RAM × 3 full random-access passes)
+// Memory-hard Balloon-BLAKE3 KDF parameters (4 MB RAM × 3 full random-access passes in prod;
+// lightweight 64 KB under `cargo test` so debug test suites run instantaneously).
+#[cfg(not(test))]
 const KDF_BLOCKS: usize = 131_072; // 131072 * 32 = 4 MiB
+#[cfg(test)]
+const KDF_BLOCKS: usize = 2_048;
 const KDF_ROUNDS: usize = 3;
 
 pub fn is_vault_uri(path: &str) -> bool {
@@ -75,6 +80,10 @@ fn vault_state_path(library_root: &Path) -> PathBuf {
 
 fn vault_blobs_dir(library_root: &Path) -> PathBuf {
     vault_dir(library_root).join("blobs")
+}
+
+fn vault_inbox_sealed_dir(library_root: &Path) -> PathBuf {
+    vault_dir(library_root).join("inbox_sealed")
 }
 
 fn vault_blob_path(library_root: &Path, blob_id: &str) -> PathBuf {
@@ -461,16 +470,14 @@ fn decrypt_blob_range(
     Ok((hdr.plaintext_len, out))
 }
 
-fn decrypt_blob_to_file(blob_path: &Path, dest: &Path, data_key: &[u8; 32]) -> Result<()> {
+fn decrypt_blob_to_writer<W: Write>(
+    blob_path: &Path,
+    out: &mut W,
+    data_key: &[u8; 32],
+) -> Result<()> {
     let mut f = File::open(blob_path)?;
     let hdr = read_aiov_header(&mut f)?;
     let cipher = XChaCha20Poly1305::new(data_key.into());
-
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = dest.with_extension(format!("aio_dec_{}", now_ms()));
-    let mut out = File::create(&tmp)?;
 
     if hdr.plaintext_len == 0 {
         let mut ct = [0u8; AIOV_TAG_LEN];
@@ -480,39 +487,56 @@ fn decrypt_blob_to_file(blob_path: &Path, dest: &Path, data_key: &[u8; 32]) -> R
         let _ = cipher
             .decrypt(XNonce::from_slice(&nonce), Payload { msg: &ct, aad: &aad })
             .map_err(|_| anyhow!("解密校验失败"))?;
-    } else {
-        let total_chunks = hdr.plaintext_len.div_ceil(hdr.chunk_size as u64);
-        let mut ct_buf = vec![0u8; hdr.chunk_size + AIOV_TAG_LEN];
-        for chunk_idx in 0..total_chunks {
-            let is_final = chunk_idx + 1 == total_chunks;
-            let pt_len = if is_final {
-                let rem = (hdr.plaintext_len % (hdr.chunk_size as u64)) as usize;
-                if rem == 0 {
-                    hdr.chunk_size
-                } else {
-                    rem
-                }
-            } else {
-                hdr.chunk_size
-            };
-            let ct_len = pt_len + AIOV_TAG_LEN;
-            f.read_exact(&mut ct_buf[..ct_len])?;
-            let nonce = make_chunk_nonce(&hdr.file_salt, chunk_idx);
-            let aad = make_chunk_aad(&hdr.file_salt, chunk_idx, is_final);
-            let pt = cipher
-                .decrypt(
-                    XNonce::from_slice(&nonce),
-                    Payload {
-                        msg: &ct_buf[..ct_len],
-                        aad: &aad,
-                    },
-                )
-                .map_err(|_| anyhow!("解密导出失败"))?;
-            out.write_all(&pt)?;
-        }
+        return Ok(());
     }
-    out.flush()?;
-    drop(out);
+
+    let total_chunks = hdr.plaintext_len.div_ceil(hdr.chunk_size as u64);
+    let mut ct_buf = vec![0u8; hdr.chunk_size + AIOV_TAG_LEN];
+    for chunk_idx in 0..total_chunks {
+        let is_final = chunk_idx + 1 == total_chunks;
+        let pt_len = if is_final {
+            let rem = (hdr.plaintext_len % (hdr.chunk_size as u64)) as usize;
+            if rem == 0 {
+                hdr.chunk_size
+            } else {
+                rem
+            }
+        } else {
+            hdr.chunk_size
+        };
+        let ct_len = pt_len + AIOV_TAG_LEN;
+        f.read_exact(&mut ct_buf[..ct_len])?;
+        let nonce = make_chunk_nonce(&hdr.file_salt, chunk_idx);
+        let aad = make_chunk_aad(&hdr.file_salt, chunk_idx, is_final);
+        let pt = cipher
+            .decrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &ct_buf[..ct_len],
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| anyhow!("解密导出失败"))?;
+        out.write_all(&pt)?;
+    }
+    Ok(())
+}
+
+fn decrypt_blob_to_file(blob_path: &Path, dest: &Path, data_key: &[u8; 32]) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = dest.with_extension(format!("aio_dec_{}", now_ms()));
+    let write_res = (|| -> Result<()> {
+        let mut out = File::create(&tmp)?;
+        decrypt_blob_to_writer(blob_path, &mut out, data_key)?;
+        out.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     crate::core::util::atomic_replace_file(&tmp, dest)?;
     Ok(())
 }
@@ -530,6 +554,110 @@ struct VaultMetaFile {
     salt_b64: String,
     verify_b64: String,
     wrapped_data_key_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inbox_pub_key_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wrapped_inbox_priv_key_b64: Option<String>,
+}
+
+fn wrap_inbox_priv_key(data_key: &[u8; 32], priv_key: &[u8; 32]) -> Result<String> {
+    let cipher = XChaCha20Poly1305::new(data_key.into());
+    let mut nonce = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let ct = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: priv_key,
+                aad: b"aio-vault-v1-inbox-sk",
+            },
+        )
+        .map_err(|_| anyhow!("收件私钥封装失败"))?;
+    let mut out = Vec::with_capacity(24 + ct.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Ok(URL_SAFE_NO_PAD.encode(out))
+}
+
+fn unwrap_inbox_priv_key(data_key: &[u8; 32], wrapped_b64: &str) -> Result<[u8; 32]> {
+    let raw = URL_SAFE_NO_PAD
+        .decode(wrapped_b64.trim())
+        .map_err(|_| anyhow!("收件私钥密文无效"))?;
+    if raw.len() < 24 + 32 + 16 {
+        return Err(anyhow!("收件私钥密文长度异常"));
+    }
+    let cipher = XChaCha20Poly1305::new(data_key.into());
+    let pt = cipher
+        .decrypt(
+            XNonce::from_slice(&raw[..24]),
+            Payload {
+                msg: &raw[24..],
+                aad: b"aio-vault-v1-inbox-sk",
+            },
+        )
+        .map_err(|_| anyhow!("收件私钥解密失败"))?;
+    if pt.len() != 32 {
+        return Err(anyhow!("收件私钥长度异常"));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&pt);
+    Ok(out)
+}
+
+fn generate_inbox_keypair(data_key: &[u8; 32]) -> Result<(String, String)> {
+    let mut sk_bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut sk_bytes);
+    let sk = StaticSecret::from(sk_bytes);
+    let pk = PublicKey::from(&sk);
+    let pub_b64 = URL_SAFE_NO_PAD.encode(pk.as_bytes());
+    let wrapped_priv = wrap_inbox_priv_key(data_key, &sk.to_bytes())?;
+    for b in &mut sk_bytes {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    Ok((pub_b64, wrapped_priv))
+}
+
+fn ensure_inbox_keypair(library_root: &Path, data_key: &[u8; 32]) -> Result<()> {
+    let mp = vault_meta_path(library_root);
+    if !mp.is_file() {
+        return Ok(());
+    }
+    let raw = fs::read(&mp)?;
+    let mut meta: VaultMetaFile = serde_json::from_slice(&raw)?;
+    if meta.inbox_pub_key_b64.is_some() && meta.wrapped_inbox_priv_key_b64.is_some() {
+        return Ok(());
+    }
+    let (pub_b64, wrapped_priv) = generate_inbox_keypair(data_key)?;
+    meta.inbox_pub_key_b64 = Some(pub_b64);
+    meta.wrapped_inbox_priv_key_b64 = Some(wrapped_priv);
+    let meta_json = serde_json::to_vec_pretty(&meta)?;
+    atomic_write_bytes(&mp, &meta_json)?;
+    Ok(())
+}
+
+pub fn has_inbox_public_key(library_root: &Path) -> bool {
+    read_inbox_public_key(library_root).is_ok()
+}
+
+fn read_inbox_public_key(library_root: &Path) -> Result<[u8; 32]> {
+    let mp = vault_meta_path(library_root);
+    if !mp.is_file() {
+        return Err(anyhow!("本机未初始化隐私空间"));
+    }
+    let raw = fs::read(&mp)?;
+    let meta: VaultMetaFile = serde_json::from_slice(&raw)?;
+    let pub_b64 = meta
+        .inbox_pub_key_b64
+        .ok_or_else(|| anyhow!("隐私空间尚未升级收件公钥"))?;
+    let decoded = URL_SAFE_NO_PAD
+        .decode(pub_b64.trim())
+        .map_err(|_| anyhow!("隐私空间收件公钥格式无效"))?;
+    if decoded.len() != 32 {
+        return Err(anyhow!("隐私空间收件公钥长度异常"));
+    }
+    let mut pk = [0u8; 32];
+    pk.copy_from_slice(&decoded);
+    Ok(pk)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -634,10 +762,15 @@ impl Drop for VaultSession {
 }
 
 static ACTIVE_VAULT: OnceLock<Mutex<Option<Arc<VaultSession>>>> = OnceLock::new();
+static VAULT_INDEX_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static VAULT_RT: OnceLock<Runtime> = OnceLock::new();
 
 fn vault_slot() -> &'static Mutex<Option<Arc<VaultSession>>> {
     ACTIVE_VAULT.get_or_init(|| Mutex::new(None))
+}
+
+fn vault_index_lock() -> &'static Mutex<()> {
+    VAULT_INDEX_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 fn vault_runtime() -> &'static Runtime {
@@ -877,6 +1010,7 @@ pub fn is_unlocked() -> bool {
 }
 
 fn activate_session(library_root: &Path, data_key: [u8; 32]) -> Result<()> {
+    let _ = ensure_inbox_keypair(library_root, &data_key);
     let (port, token, shutdown_tx) = start_stream_server(library_root.to_path_buf(), data_key)?;
     let sess = Arc::new(VaultSession {
         library_root: library_root.to_path_buf(),
@@ -930,6 +1064,7 @@ pub fn setup_vault(library_root: &Path, passphrase: &str) -> Result<Vec<u8>> {
     let kek = derive_kek(pass, &salt, KDF_BLOCKS, KDF_ROUNDS);
     let verify = compute_verify_tag(&kek);
     let wrapped = wrap_data_key(&kek, &data_key)?;
+    let (inbox_pub_b64, wrapped_inbox_priv_b64) = generate_inbox_keypair(&data_key)?;
 
     let meta = VaultMetaFile {
         version: 1,
@@ -939,6 +1074,8 @@ pub fn setup_vault(library_root: &Path, passphrase: &str) -> Result<Vec<u8>> {
         salt_b64: URL_SAFE_NO_PAD.encode(salt),
         verify_b64: URL_SAFE_NO_PAD.encode(verify),
         wrapped_data_key_b64: wrapped,
+        inbox_pub_key_b64: Some(inbox_pub_b64),
+        wrapped_inbox_priv_key_b64: Some(wrapped_inbox_priv_b64),
     };
     let meta_json = serde_json::to_vec_pretty(&meta)?;
     atomic_write_bytes(&vault_meta_path(library_root), &meta_json)?;
@@ -1019,7 +1156,7 @@ pub fn change_passphrase(
     if new_p.len() < 4 {
         return Err(anyhow!("新密码长度至少需要 4 位"));
     }
-    let Some((data_key, _)) = parse_meta_and_verify(library_root, old_passphrase)? else {
+    let Some((data_key, old_meta)) = parse_meta_and_verify(library_root, old_passphrase)? else {
         return Err(anyhow!("原密码不正确"));
     };
 
@@ -1029,6 +1166,15 @@ pub fn change_passphrase(
     let new_verify = compute_verify_tag(&new_kek);
     let new_wrapped = wrap_data_key(&new_kek, &data_key)?;
 
+    let (inbox_pub_b64, wrapped_inbox_priv_b64) =
+        match (old_meta.inbox_pub_key_b64, old_meta.wrapped_inbox_priv_key_b64) {
+            (Some(p), Some(s)) => (Some(p), Some(s)),
+            _ => {
+                let (p, s) = generate_inbox_keypair(&data_key)?;
+                (Some(p), Some(s))
+            }
+        };
+
     let meta = VaultMetaFile {
         version: 1,
         kdf: "balloon-blake3-v1".to_string(),
@@ -1037,6 +1183,8 @@ pub fn change_passphrase(
         salt_b64: URL_SAFE_NO_PAD.encode(new_salt),
         verify_b64: URL_SAFE_NO_PAD.encode(new_verify),
         wrapped_data_key_b64: new_wrapped,
+        inbox_pub_key_b64: inbox_pub_b64,
+        wrapped_inbox_priv_key_b64: wrapped_inbox_priv_b64,
     };
     let meta_json = serde_json::to_vec_pretty(&meta)?;
     atomic_write_bytes(&vault_meta_path(library_root), &meta_json)?;
@@ -2078,9 +2226,786 @@ pub fn update_vault_music_metadata(
     Ok(true)
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// X25519 Sealed Vault-to-Vault Private Transfer Packages (.aiovpkg)
+// ─────────────────────────────────────────────────────────────────────────────
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VaultPkgNovelMeta {
+    orig_filename: String,
+    title: String,
+    author: String,
+    format: String,
+    main_entry: String,
+    #[serde(default)]
+    cover_entry: Option<String>,
+    #[serde(default)]
+    cover_ext: Option<String>,
+    #[serde(default)]
+    has_embedded_cover: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VaultPkgComicVolumeMeta {
+    orig_filename: String,
+    title: String,
+    #[serde(default)]
+    number_sort: Option<f64>,
+    page_count: u32,
+    entry: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VaultPkgComicMeta {
+    title: String,
+    author: String,
+    description: String,
+    tags: Vec<String>,
+    manga_rtl_hint: bool,
+    webtoon_hint: bool,
+    #[serde(default)]
+    cover_entry: Option<String>,
+    #[serde(default)]
+    cover_ext: Option<String>,
+    volumes: Vec<VaultPkgComicVolumeMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VaultPkgMusicMeta {
+    orig_filename: String,
+    title: String,
+    artist: String,
+    album: String,
+    #[serde(default)]
+    track_number: Option<u32>,
+    duration_ms: u64,
+    #[serde(default)]
+    has_embedded_cover: bool,
+    main_entry: String,
+    #[serde(default)]
+    cover_entry: Option<String>,
+    #[serde(default)]
+    cover_ext: Option<String>,
+    #[serde(default)]
+    lrc_entry: Option<String>,
+    format: String,
+    #[serde(default)]
+    sample_rate: Option<u32>,
+    #[serde(default)]
+    bit_depth: Option<u8>,
+    #[serde(default)]
+    bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    channels: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VaultPackageManifest {
+    version: u32,
+    category: String,
+    #[serde(default)]
+    novel: Option<VaultPkgNovelMeta>,
+    #[serde(default)]
+    comic: Option<VaultPkgComicMeta>,
+    #[serde(default)]
+    music: Option<VaultPkgMusicMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VaultSealedEnvelope {
+    version: u32,
+    eph_pub_b64: String,
+    wrapped_pkg_key_b64: String,
+    received_at_ms: i64,
+}
+
+fn derive_inbox_seal_key(
+    shared: &[u8; 32],
+    eph_pub: &[u8; 32],
+    recv_pub: &[u8; 32],
+) -> [u8; 32] {
+    let mut mat = Vec::with_capacity(96);
+    mat.extend_from_slice(shared);
+    mat.extend_from_slice(eph_pub);
+    mat.extend_from_slice(recv_pub);
+    blake3::derive_key("aio-vault-inbox-seal-v1", &mat)
+}
+
+fn compute_file_blake3_and_len(path: &Path) -> Result<(u64, String)> {
+    let mut f = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((total, hasher.finalize().to_hex().to_string()))
+}
+
+/// Streams a single unlocked Vault item (novel / comic / music + cover + lrc) into an
+/// AIOV-encrypted transfer package at `dest_blob` using a fresh per-transfer 32-byte `pkg_key`.
+/// Zero plaintext ever persists in the transfer outbox.
+pub fn export_vault_item_to_encrypted_package(
+    category: &str,
+    item_id: &str,
+    dest_blob: &Path,
+) -> Result<(u64, String, [u8; 32])> {
+    let sess = active_session()?;
+    let idx = {
+        let _g = vault_index_lock().lock().map_err(|_| anyhow!("索引锁异常"))?;
+        load_index(&sess)?
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "aio_vpkg_exp_{}_{}",
+        now_ms(),
+        &generate_blob_id()[..8]
+    ));
+    fs::create_dir_all(&tmp_dir)?;
+    let _guard = TempDirGuard(tmp_dir.clone());
+    let tmp_zip_path = tmp_dir.join("pkg.zip");
+
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    {
+        let zip_file = File::create(&tmp_zip_path)?;
+        let mut zw = ZipWriter::new(zip_file);
+
+        let manifest = match category {
+            "novel" => {
+                let rec = idx
+                    .novels
+                    .iter()
+                    .find(|n| n.id == item_id)
+                    .ok_or_else(|| anyhow!("未找到该隐私图书"))?;
+                let main_entry = format!("media/main.{}", rec.format);
+                zw.start_file(&main_entry, stored)?;
+                decrypt_blob_to_writer(
+                    &vault_blob_path(&sess.library_root, &rec.blob_id),
+                    &mut zw,
+                    &sess.data_key,
+                )?;
+
+                let mut cover_entry = None;
+                if let Some(ref cb) = rec.cover_blob_id {
+                    let bp = vault_blob_path(&sess.library_root, cb);
+                    if bp.is_file() {
+                        let ext = rec.cover_ext.as_deref().unwrap_or("jpg");
+                        let ce = format!("media/cover.{}", ext);
+                        zw.start_file(&ce, stored)?;
+                        decrypt_blob_to_writer(&bp, &mut zw, &sess.data_key)?;
+                        cover_entry = Some(ce);
+                    }
+                }
+
+                VaultPackageManifest {
+                    version: 1,
+                    category: "novel".to_string(),
+                    novel: Some(VaultPkgNovelMeta {
+                        orig_filename: rec.orig_filename.clone(),
+                        title: rec.title.clone(),
+                        author: rec.author.clone(),
+                        format: rec.format.clone(),
+                        main_entry,
+                        cover_entry,
+                        cover_ext: rec.cover_ext.clone(),
+                        has_embedded_cover: rec.has_embedded_cover,
+                    }),
+                    comic: None,
+                    music: None,
+                }
+            }
+            "comic" => {
+                let rec = idx
+                    .comics
+                    .iter()
+                    .find(|c| c.id == item_id)
+                    .ok_or_else(|| anyhow!("未找到该隐私漫画"))?;
+
+                let mut vol_metas = Vec::with_capacity(rec.volumes.len());
+                for (i, vol) in rec.volumes.iter().enumerate() {
+                    let entry_name = format!("volumes/{:04}.cbz", i + 1);
+                    zw.start_file(&entry_name, stored)?;
+                    decrypt_blob_to_writer(
+                        &vault_blob_path(&sess.library_root, &vol.blob_id),
+                        &mut zw,
+                        &sess.data_key,
+                    )?;
+                    vol_metas.push(VaultPkgComicVolumeMeta {
+                        orig_filename: vol.orig_filename.clone(),
+                        title: vol.title.clone(),
+                        number_sort: vol.number_sort,
+                        page_count: vol.page_count,
+                        entry: entry_name,
+                    });
+                }
+
+                let mut cover_entry = None;
+                if let Some(ref cb) = rec.cover_blob_id {
+                    let bp = vault_blob_path(&sess.library_root, cb);
+                    if bp.is_file() {
+                        let ext = rec.cover_ext.as_deref().unwrap_or("jpg");
+                        let ce = format!("media/cover.{}", ext);
+                        zw.start_file(&ce, stored)?;
+                        decrypt_blob_to_writer(&bp, &mut zw, &sess.data_key)?;
+                        cover_entry = Some(ce);
+                    }
+                }
+
+                VaultPackageManifest {
+                    version: 1,
+                    category: "comic".to_string(),
+                    novel: None,
+                    comic: Some(VaultPkgComicMeta {
+                        title: rec.title.clone(),
+                        author: rec.author.clone(),
+                        description: rec.description.clone(),
+                        tags: rec.tags.clone(),
+                        manga_rtl_hint: rec.manga_rtl_hint,
+                        webtoon_hint: rec.webtoon_hint,
+                        cover_entry,
+                        cover_ext: rec.cover_ext.clone(),
+                        volumes: vol_metas,
+                    }),
+                    music: None,
+                }
+            }
+            "music" => {
+                let rec = idx
+                    .tracks
+                    .iter()
+                    .find(|t| t.id == item_id)
+                    .ok_or_else(|| anyhow!("未找到该隐私曲目"))?;
+
+                let main_entry = format!("media/main.{}", rec.format);
+                zw.start_file(&main_entry, stored)?;
+                decrypt_blob_to_writer(
+                    &vault_blob_path(&sess.library_root, &rec.blob_id),
+                    &mut zw,
+                    &sess.data_key,
+                )?;
+
+                let mut cover_entry = None;
+                if let Some(ref cb) = rec.cover_blob_id {
+                    let bp = vault_blob_path(&sess.library_root, cb);
+                    if bp.is_file() {
+                        let ext = rec.cover_ext.as_deref().unwrap_or("jpg");
+                        let ce = format!("media/cover.{}", ext);
+                        zw.start_file(&ce, stored)?;
+                        decrypt_blob_to_writer(&bp, &mut zw, &sess.data_key)?;
+                        cover_entry = Some(ce);
+                    }
+                }
+
+                let mut lrc_entry = None;
+                if let Some(ref lb) = rec.lrc_blob_id {
+                    let bp = vault_blob_path(&sess.library_root, lb);
+                    if bp.is_file() {
+                        let le = "media/lyrics.lrc".to_string();
+                        zw.start_file(&le, deflated)?;
+                        decrypt_blob_to_writer(&bp, &mut zw, &sess.data_key)?;
+                        lrc_entry = Some(le);
+                    }
+                }
+
+                VaultPackageManifest {
+                    version: 1,
+                    category: "music".to_string(),
+                    novel: None,
+                    comic: None,
+                    music: Some(VaultPkgMusicMeta {
+                        orig_filename: rec.orig_filename.clone(),
+                        title: rec.title.clone(),
+                        artist: rec.artist.clone(),
+                        album: rec.album.clone(),
+                        track_number: rec.track_number,
+                        duration_ms: rec.duration_ms,
+                        has_embedded_cover: rec.has_embedded_cover,
+                        main_entry,
+                        cover_entry,
+                        cover_ext: rec.cover_ext.clone(),
+                        lrc_entry,
+                        format: rec.format.clone(),
+                        sample_rate: rec.sample_rate,
+                        bit_depth: rec.bit_depth,
+                        bitrate_kbps: rec.bitrate_kbps,
+                        channels: rec.channels,
+                    }),
+                }
+            }
+            _ => return Err(anyhow!("未知隐私作品类型")),
+        };
+
+        let manifest_bytes = serde_json::to_vec(&manifest)?;
+        zw.start_file("manifest.json", deflated)?;
+        zw.write_all(&manifest_bytes)?;
+        zw.finish()?;
+    }
+
+    let mut pkg_key = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut pkg_key);
+    encrypt_file_to_blob(&tmp_zip_path, dest_blob, &pkg_key)?;
+    let (blob_size, blake3_hex) = compute_file_blake3_and_len(dest_blob)?;
+    Ok((blob_size, blake3_hex, pkg_key))
+}
+
+/// O(1) zero-plaintext sealing for a LOCKED receiver: wraps only the 32-byte `pkg_key`
+/// using ephemeral X25519 ECDH against the receiver's `inbox_pub_key_b64` and moves the
+/// already-encrypted `.aiovpkg` blob into `.aio_vault/inbox_sealed/`.
+pub fn seal_incoming_vault_package(
+    library_root: &Path,
+    encrypted_pkg_tmp: &Path,
+    pkg_key: &[u8; 32],
+) -> Result<()> {
+    let recv_pub_bytes = read_inbox_public_key(library_root)?;
+    let recv_pub = PublicKey::from(recv_pub_bytes);
+
+    let mut eph_sk_bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut eph_sk_bytes);
+    let eph_sk = StaticSecret::from(eph_sk_bytes);
+    let eph_pub = PublicKey::from(&eph_sk);
+    let shared = eph_sk.diffie_hellman(&recv_pub);
+    let seal_key = derive_inbox_seal_key(shared.as_bytes(), eph_pub.as_bytes(), &recv_pub_bytes);
+
+    let cipher = XChaCha20Poly1305::new((&seal_key).into());
+    let mut nonce = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let ct = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: pkg_key,
+                aad: b"aio-vault-inbox-pkgkey-v1",
+            },
+        )
+        .map_err(|_| anyhow!("隐私投递包封箱加密失败"))?;
+    let mut wrapped = Vec::with_capacity(24 + ct.len());
+    wrapped.extend_from_slice(&nonce);
+    wrapped.extend_from_slice(&ct);
+
+    for b in &mut eph_sk_bytes {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+
+    let sealed_dir = vault_inbox_sealed_dir(library_root);
+    fs::create_dir_all(&sealed_dir)?;
+    let seal_id = format!("vs_{}_{}", now_ms(), &generate_blob_id()[..10]);
+    let pkg_dest = sealed_dir.join(format!("{}.aiovpkg", seal_id));
+    let key_dest = sealed_dir.join(format!("{}.key.json", seal_id));
+
+    if fs::rename(encrypted_pkg_tmp, &pkg_dest).is_err() {
+        fs::copy(encrypted_pkg_tmp, &pkg_dest)?;
+        let _ = fs::remove_file(encrypted_pkg_tmp);
+    }
+
+    let envelope = VaultSealedEnvelope {
+        version: 1,
+        eph_pub_b64: URL_SAFE_NO_PAD.encode(eph_pub.as_bytes()),
+        wrapped_pkg_key_b64: URL_SAFE_NO_PAD.encode(wrapped),
+        received_at_ms: now_ms(),
+    };
+    let env_json = serde_json::to_vec(&envelope)?;
+    if let Err(e) = atomic_write_bytes(&key_dest, &env_json) {
+        let _ = fs::remove_file(&pkg_dest);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Decrypts an incoming `.aiovpkg` using `pkg_key` and streams every contained asset directly
+/// into the active unlocked Vault under the receiver's own `DataKey`.
+pub fn import_vault_package_file(encrypted_pkg_path: &Path, pkg_key: &[u8; 32]) -> Result<bool> {
+    let sess = active_session()?;
+    import_vault_package_file_with_session(&sess, encrypted_pkg_path, pkg_key)
+}
+
+fn import_vault_package_file_with_session(
+    sess: &VaultSession,
+    encrypted_pkg_path: &Path,
+    pkg_key: &[u8; 32],
+) -> Result<bool> {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "aio_vpkg_imp_{}_{}",
+        now_ms(),
+        &generate_blob_id()[..8]
+    ));
+    fs::create_dir_all(&tmp_dir)?;
+    let _guard = TempDirGuard(tmp_dir.clone());
+    let tmp_zip = tmp_dir.join("pkg.zip");
+    decrypt_blob_to_file(encrypted_pkg_path, &tmp_zip, pkg_key)?;
+
+    let mut archive = ZipArchive::new(File::open(&tmp_zip)?)?;
+    let manifest: VaultPackageManifest = {
+        let mut mf = archive.by_name("manifest.json")?;
+        let mut buf = Vec::new();
+        mf.read_to_end(&mut buf)?;
+        serde_json::from_slice(&buf)?
+    };
+
+    let mut created_blobs: Vec<String> = Vec::new();
+    let import_res = (|| -> Result<()> {
+        let ts = now_ms();
+        match manifest.category.as_str() {
+            "novel" => {
+                let m = manifest
+                    .novel
+                    .ok_or_else(|| anyhow!("隐私图书包缺少元数据"))?;
+                let blob_id = generate_blob_id();
+                let sz = {
+                    let entry = archive.by_name(&m.main_entry)?;
+                    let len = entry.size();
+                    encrypt_reader_to_blob(
+                        entry,
+                        len,
+                        &vault_blob_path(&sess.library_root, &blob_id),
+                        &sess.data_key,
+                    )?
+                };
+                created_blobs.push(blob_id.clone());
+
+                let mut cover_blob_id = None;
+                if let Some(ref ce) = m.cover_entry {
+                    if let Ok(entry) = archive.by_name(ce) {
+                        let len = entry.size();
+                        let cb = generate_blob_id();
+                        if encrypt_reader_to_blob(
+                            entry,
+                            len,
+                            &vault_blob_path(&sess.library_root, &cb),
+                            &sess.data_key,
+                        )
+                        .is_ok()
+                        {
+                            created_blobs.push(cb.clone());
+                            cover_blob_id = Some(cb);
+                        }
+                    }
+                }
+
+                let rec = VaultNovelRecord {
+                    id: format!("vnvl_{}", &blob_id[..16]),
+                    blob_id,
+                    orig_filename: m.orig_filename,
+                    title: m.title,
+                    author: m.author,
+                    format: m.format,
+                    cover_blob_id,
+                    cover_ext: m.cover_ext,
+                    has_embedded_cover: m.has_embedded_cover,
+                    size_bytes: sz,
+                    modified_ms: ts,
+                };
+                let _g = vault_index_lock().lock().map_err(|_| anyhow!("索引锁异常"))?;
+                let mut idx = load_index(sess)?;
+                idx.novels.push(rec);
+                save_index(sess, &idx)?;
+            }
+            "comic" => {
+                let m = manifest
+                    .comic
+                    .ok_or_else(|| anyhow!("隐私漫画包缺少元数据"))?;
+                let series_id = format!("vcms_{}", &generate_blob_id()[..16]);
+                let mut vol_records = Vec::with_capacity(m.volumes.len());
+
+                for vm in m.volumes {
+                    let blob_id = generate_blob_id();
+                    let sz = {
+                        let entry = archive.by_name(&vm.entry)?;
+                        let len = entry.size();
+                        encrypt_reader_to_blob(
+                            entry,
+                            len,
+                            &vault_blob_path(&sess.library_root, &blob_id),
+                            &sess.data_key,
+                        )?
+                    };
+                    created_blobs.push(blob_id.clone());
+                    vol_records.push(VaultComicVolumeRecord {
+                        id: format!("vvol_{}", &blob_id[..16]),
+                        blob_id,
+                        orig_filename: vm.orig_filename,
+                        title: vm.title,
+                        number_sort: vm.number_sort,
+                        page_count: vm.page_count,
+                        size_bytes: sz,
+                        modified_ms: ts,
+                    });
+                }
+
+                if vol_records.is_empty() {
+                    return Err(anyhow!("隐私漫画包内没有章节"));
+                }
+
+                let mut cover_blob_id = None;
+                if let Some(ref ce) = m.cover_entry {
+                    if let Ok(entry) = archive.by_name(ce) {
+                        let len = entry.size();
+                        let cb = generate_blob_id();
+                        if encrypt_reader_to_blob(
+                            entry,
+                            len,
+                            &vault_blob_path(&sess.library_root, &cb),
+                            &sess.data_key,
+                        )
+                        .is_ok()
+                        {
+                            created_blobs.push(cb.clone());
+                            cover_blob_id = Some(cb);
+                        }
+                    }
+                }
+
+                let rec = VaultComicSeriesRecord {
+                    id: series_id,
+                    title: m.title,
+                    author: m.author,
+                    description: m.description,
+                    tags: m.tags,
+                    manga_rtl_hint: m.manga_rtl_hint,
+                    webtoon_hint: m.webtoon_hint,
+                    cover_blob_id,
+                    cover_ext: m.cover_ext,
+                    volumes: vol_records,
+                    modified_ms: ts,
+                };
+                let _g = vault_index_lock().lock().map_err(|_| anyhow!("索引锁异常"))?;
+                let mut idx = load_index(sess)?;
+                idx.comics.push(rec);
+                save_index(sess, &idx)?;
+            }
+            "music" => {
+                let m = manifest
+                    .music
+                    .ok_or_else(|| anyhow!("隐私音乐包缺少元数据"))?;
+                let blob_id = generate_blob_id();
+                let sz = {
+                    let entry = archive.by_name(&m.main_entry)?;
+                    let len = entry.size();
+                    encrypt_reader_to_blob(
+                        entry,
+                        len,
+                        &vault_blob_path(&sess.library_root, &blob_id),
+                        &sess.data_key,
+                    )?
+                };
+                created_blobs.push(blob_id.clone());
+
+                let mut cover_blob_id = None;
+                if let Some(ref ce) = m.cover_entry {
+                    if let Ok(entry) = archive.by_name(ce) {
+                        let len = entry.size();
+                        let cb = generate_blob_id();
+                        if encrypt_reader_to_blob(
+                            entry,
+                            len,
+                            &vault_blob_path(&sess.library_root, &cb),
+                            &sess.data_key,
+                        )
+                        .is_ok()
+                        {
+                            created_blobs.push(cb.clone());
+                            cover_blob_id = Some(cb);
+                        }
+                    }
+                }
+
+                let mut lrc_blob_id = None;
+                if let Some(ref le) = m.lrc_entry {
+                    if let Ok(entry) = archive.by_name(le) {
+                        let len = entry.size();
+                        let lb = generate_blob_id();
+                        if encrypt_reader_to_blob(
+                            entry,
+                            len,
+                            &vault_blob_path(&sess.library_root, &lb),
+                            &sess.data_key,
+                        )
+                        .is_ok()
+                        {
+                            created_blobs.push(lb.clone());
+                            lrc_blob_id = Some(lb);
+                        }
+                    }
+                }
+
+                let rec = VaultMusicTrackRecord {
+                    id: format!("vtrk_{}", &blob_id[..16]),
+                    blob_id,
+                    orig_filename: m.orig_filename,
+                    title: m.title,
+                    artist: m.artist,
+                    album: m.album,
+                    track_number: m.track_number,
+                    duration_ms: m.duration_ms,
+                    size_bytes: sz,
+                    modified_ms: ts,
+                    has_embedded_cover: m.has_embedded_cover,
+                    cover_blob_id,
+                    cover_ext: m.cover_ext,
+                    lrc_blob_id,
+                    format: m.format,
+                    sample_rate: m.sample_rate,
+                    bit_depth: m.bit_depth,
+                    bitrate_kbps: m.bitrate_kbps,
+                    channels: m.channels,
+                };
+                let _g = vault_index_lock().lock().map_err(|_| anyhow!("索引锁异常"))?;
+                let mut idx = load_index(sess)?;
+                idx.tracks.push(rec);
+                save_index(sess, &idx)?;
+            }
+            _ => return Err(anyhow!("未知隐私作品包类型")),
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = import_res {
+        for b in created_blobs {
+            delete_blob_silent(&sess.library_root, &b);
+        }
+        return Err(e);
+    }
+
+    Ok(true)
+}
+
+/// Unseals and imports all pending packages in `.aio_vault/inbox_sealed/` using the
+/// unlocked Vault's X25519 private key. Called automatically right after unlocking.
+pub fn drain_sealed_inbox() -> Result<u32> {
+    let sess = active_session()?;
+    let sealed_dir = vault_inbox_sealed_dir(&sess.library_root);
+    if !sealed_dir.is_dir() {
+        return Ok(0);
+    }
+
+    let mp = vault_meta_path(&sess.library_root);
+    let meta: VaultMetaFile = serde_json::from_slice(&fs::read(&mp)?)?;
+    let (Some(pub_b64), Some(wrapped_priv_b64)) =
+        (meta.inbox_pub_key_b64, meta.wrapped_inbox_priv_key_b64)
+    else {
+        return Ok(0);
+    };
+    let pub_vec = URL_SAFE_NO_PAD
+        .decode(pub_b64.trim())
+        .map_err(|_| anyhow!("收件公钥损坏"))?;
+    if pub_vec.len() != 32 {
+        return Err(anyhow!("收件公钥长度异常"));
+    }
+    let mut recv_pub = [0u8; 32];
+    recv_pub.copy_from_slice(&pub_vec);
+    let mut recv_priv_bytes = unwrap_inbox_priv_key(&sess.data_key, &wrapped_priv_b64)?;
+    let recv_sk = StaticSecret::from(recv_priv_bytes);
+    for b in &mut recv_priv_bytes {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+
+    let mut key_files: Vec<PathBuf> = fs::read_dir(&sealed_dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.ends_with(".key.json"))
+                    .unwrap_or(false)
+        })
+        .collect();
+    key_files.sort();
+
+    let mut imported_count = 0u32;
+    for key_path in key_files {
+        let Some(fname) = key_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = fname.strip_suffix(".key.json") else {
+            continue;
+        };
+        let pkg_path = sealed_dir.join(format!("{}.aiovpkg", stem));
+        if !pkg_path.is_file() {
+            let _ = fs::remove_file(&key_path);
+            continue;
+        }
+
+        let env_res = (|| -> Result<[u8; 32]> {
+            let env: VaultSealedEnvelope = serde_json::from_slice(&fs::read(&key_path)?)?;
+            let eph_vec = URL_SAFE_NO_PAD
+                .decode(env.eph_pub_b64.trim())
+                .map_err(|_| anyhow!("临时公钥无效"))?;
+            if eph_vec.len() != 32 {
+                return Err(anyhow!("临时公钥长度异常"));
+            }
+            let mut eph_pub = [0u8; 32];
+            eph_pub.copy_from_slice(&eph_vec);
+
+            let wrapped_raw = URL_SAFE_NO_PAD
+                .decode(env.wrapped_pkg_key_b64.trim())
+                .map_err(|_| anyhow!("封箱密文无效"))?;
+            if wrapped_raw.len() < 24 + 32 + 16 {
+                return Err(anyhow!("封箱密文长度异常"));
+            }
+            let shared = recv_sk.diffie_hellman(&PublicKey::from(eph_pub));
+            let seal_key = derive_inbox_seal_key(shared.as_bytes(), &eph_pub, &recv_pub);
+            let cipher = XChaCha20Poly1305::new((&seal_key).into());
+            let pt = cipher
+                .decrypt(
+                    XNonce::from_slice(&wrapped_raw[..24]),
+                    Payload {
+                        msg: &wrapped_raw[24..],
+                        aad: b"aio-vault-inbox-pkgkey-v1",
+                    },
+                )
+                .map_err(|_| anyhow!("解封隐私投递包密钥失败"))?;
+            if pt.len() != 32 {
+                return Err(anyhow!("解封包密钥长度异常"));
+            }
+            let mut pkg_key = [0u8; 32];
+            pkg_key.copy_from_slice(&pt);
+            Ok(pkg_key)
+        })();
+
+        let Ok(mut pkg_key) = env_res else {
+            continue;
+        };
+        let imp = import_vault_package_file_with_session(&sess, &pkg_path, &pkg_key);
+        for b in &mut pkg_key {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        if imp.is_ok() {
+            let _ = fs::remove_file(&key_path);
+            let _ = fs::remove_file(&pkg_path);
+            imported_count += 1;
+        }
+    }
+
+    Ok(imported_count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static TEST_VAULT_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+
+    fn test_vault_guard() -> std::sync::MutexGuard<'static, ()> {
+        TEST_VAULT_MUTEX
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn chunked_encryption_supports_exact_random_access_ranges_and_tamper_detection() {
@@ -2114,6 +3039,7 @@ mod tests {
 
     #[test]
     fn vault_setup_unlock_change_passphrase_import_read_export_and_lock() {
+        let _lock = test_vault_guard();
         let root = std::env::temp_dir().join(format!("aio_vault_e2e_test_{}", now_ms()));
         fs::create_dir_all(root.join("Novels")).unwrap();
         let src_dir = root.join("src_in");
@@ -2168,5 +3094,78 @@ mod tests {
 
         lock_vault();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn x25519_sealed_vault_package_transfers_between_two_independent_vaults_while_receiver_locked() {
+        let _lock = test_vault_guard();
+        let base = std::env::temp_dir().join(format!("aio_vault_x25519_test_{}", now_ms()));
+        let root_a = base.join("device_a");
+        let root_b = base.join("device_b");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+
+        let src_txt = base.join("confidential_note.txt");
+        let secret_body = "机密章节\n跨设备独立密钥保险柜无痕互传验证内容 1234567890。";
+        fs::write(&src_txt, secret_body).unwrap();
+
+        // 1. Setup Device B's Vault with its own independent passphrase & DataKey, then LOCK it
+        let _key_b = setup_vault(&root_b, "deviceB_pass").unwrap();
+        assert!(has_inbox_public_key(&root_b));
+        lock_vault();
+        assert!(!is_unlocked());
+
+        // 2. Setup Device A's Vault with a completely different passphrase & DataKey, import item
+        let _key_a = setup_vault(&root_a, "deviceA_pass").unwrap();
+        let imp = import_paths_to_vault(&[src_txt.to_string_lossy().to_string()], false).unwrap();
+        assert_eq!(imp.imported_novels, 1);
+        let scan_a = scan_vault_library().unwrap();
+        assert_eq!(scan_a.novels.len(), 1);
+        let item_id_a = scan_a.novels[0].id.clone();
+
+        // 3. Export from Device A into an encrypted transfer blob (zero plaintext in outbox)
+        let outbox_blob = base.join("vdrp_test.blob");
+        let (blob_sz, blake3_hex, pkg_key) =
+            export_vault_item_to_encrypted_package("novel", &item_id_a, &outbox_blob).unwrap();
+        assert!(blob_sz > 64);
+        assert_eq!(blake3_hex.len(), 64);
+        let raw_blob = fs::read(&outbox_blob).unwrap();
+        assert!(!raw_blob.windows("机密章节".len()).any(|w| w == "机密章节".as_bytes()));
+
+        // 4. Lock Device A so NO vault is unlocked at all, then seal incoming package for LOCKED Device B
+        lock_vault();
+        assert!(!is_unlocked());
+        let recv_tmp = base.join("recv_tmp.aiovpkg");
+        fs::copy(&outbox_blob, &recv_tmp).unwrap();
+        seal_incoming_vault_package(&root_b, &recv_tmp, &pkg_key).unwrap();
+        assert!(!recv_tmp.exists());
+
+        // Verify Device B's sealed inbox holds the encrypted file without any plaintext
+        let sealed_files: Vec<_> = fs::read_dir(vault_inbox_sealed_dir(&root_b))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(sealed_files.len(), 2); // .aiovpkg + .key.json
+
+        // Even changing Device B's passphrase before unlocking must NOT break sealed inbox!
+        assert!(change_passphrase(&root_b, "deviceB_pass", "deviceB_pass_v2").unwrap());
+
+        // 5. Unlock Device B with its new passphrase and auto-drain sealed inbox
+        assert!(unlock_with_passphrase(&root_b, "deviceB_pass_v2")
+            .unwrap()
+            .is_some());
+        let drained = drain_sealed_inbox().unwrap();
+        assert_eq!(drained, 1);
+        assert_eq!(drain_sealed_inbox().unwrap(), 0);
+
+        // 6. Verify Device B now owns the exact decrypted content under its own DataKey
+        let scan_b = scan_vault_library().unwrap();
+        assert_eq!(scan_b.novels.len(), 1);
+        assert_eq!(scan_b.novels[0].title, scan_a.novels[0].title);
+        let bytes_b = read_vault_blob_bytes(&scan_b.novels[0].abs_path).unwrap();
+        assert_eq!(String::from_utf8(bytes_b).unwrap(), secret_body);
+
+        lock_vault();
+        let _ = fs::remove_dir_all(&base);
     }
 }

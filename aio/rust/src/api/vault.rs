@@ -42,6 +42,10 @@ pub fn vault_lock() -> bool {
     vault::lock_vault()
 }
 
+pub fn vault_drain_sealed_inbox() -> Result<u32> {
+    vault::drain_sealed_inbox()
+}
+
 pub fn vault_destroy(root_path: String, passphrase: String) -> Result<bool> {
     vault::destroy_vault(Path::new(&root_path), &passphrase)
 }

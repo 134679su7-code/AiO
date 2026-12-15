@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 656984065;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 577113221;
 
 // Section: executor
 
@@ -1769,6 +1769,47 @@ fn wire__crate__api__sync__sync_update_device_name_impl(
         },
     )
 }
+fn wire__crate__api__sync__sync_vault_drop_send_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "sync_vault_drop_send",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_category = <String>::sse_decode(&mut deserializer);
+            let api_item_id = <String>::sse_decode(&mut deserializer);
+            let api_target_device_ids = <Vec<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok = crate::api::sync::sync_vault_drop_send(
+                            api_category,
+                            api_item_id,
+                            api_target_device_ids,
+                        )?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__media__update_comic_series_metadata_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -2038,6 +2079,40 @@ fn wire__crate__api__vault__vault_destroy_impl(
                     (move || {
                         let output_ok =
                             crate::api::vault::vault_destroy(api_root_path, api_passphrase)?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__vault__vault_drain_sealed_inbox_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "vault_drain_sealed_inbox",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok = crate::api::vault::vault_drain_sealed_inbox()?;
                         std::result::Result::Ok(output_ok)
                     })(),
                 )
@@ -3503,6 +3578,13 @@ impl SseDecode for crate::api::sync::SyncStatusSnapshot {
         let mut var_uploadDoneBytes = <u64>::sse_decode(deserializer);
         let mut var_uploadTotalBytes = <u64>::sse_decode(deserializer);
         let mut var_uploadRouteKind = <String>::sse_decode(deserializer);
+        let mut var_vaultIncomingSeq = <u64>::sse_decode(deserializer);
+        let mut var_vaultActiveDownloadCount = <u32>::sse_decode(deserializer);
+        let mut var_vaultActiveUploadCount = <u32>::sse_decode(deserializer);
+        let mut var_vaultDownloadDoneBytes = <u64>::sse_decode(deserializer);
+        let mut var_vaultDownloadTotalBytes = <u64>::sse_decode(deserializer);
+        let mut var_vaultUploadDoneBytes = <u64>::sse_decode(deserializer);
+        let mut var_vaultUploadTotalBytes = <u64>::sse_decode(deserializer);
         return crate::api::sync::SyncStatusSnapshot {
             running: var_running,
             phase: var_phase,
@@ -3529,6 +3611,13 @@ impl SseDecode for crate::api::sync::SyncStatusSnapshot {
             upload_done_bytes: var_uploadDoneBytes,
             upload_total_bytes: var_uploadTotalBytes,
             upload_route_kind: var_uploadRouteKind,
+            vault_incoming_seq: var_vaultIncomingSeq,
+            vault_active_download_count: var_vaultActiveDownloadCount,
+            vault_active_upload_count: var_vaultActiveUploadCount,
+            vault_download_done_bytes: var_vaultDownloadDoneBytes,
+            vault_download_total_bytes: var_vaultDownloadTotalBytes,
+            vault_upload_done_bytes: var_vaultUploadDoneBytes,
+            vault_upload_total_bytes: var_vaultUploadTotalBytes,
         };
     }
 }
@@ -3681,74 +3770,81 @@ fn pde_ffi_dispatcher_primary_impl(
         48 => {
             wire__crate__api__sync__sync_update_device_name_impl(port, ptr, rust_vec_len, data_len)
         }
-        49 => wire__crate__api__media__update_comic_series_metadata_impl(
+        49 => wire__crate__api__sync__sync_vault_drop_send_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__media__update_comic_series_metadata_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        50 => wire__crate__api__media__update_epub_metadata_impl(port, ptr, rust_vec_len, data_len),
-        51 => {
+        51 => wire__crate__api__media__update_epub_metadata_impl(port, ptr, rust_vec_len, data_len),
+        52 => {
             wire__crate__api__media__update_music_metadata_impl(port, ptr, rust_vec_len, data_len)
         }
-        52 => {
+        53 => {
             wire__crate__api__vault__vault_change_passphrase_impl(port, ptr, rust_vec_len, data_len)
         }
-        53 => wire__crate__api__vault__vault_delete_item_impl(port, ptr, rust_vec_len, data_len),
-        54 => wire__crate__api__vault__vault_destroy_impl(port, ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__vault__vault_export_item_to_public_impl(
+        54 => wire__crate__api__vault__vault_delete_item_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__vault__vault_destroy_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__vault__vault_drain_sealed_inbox_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        56 => wire__crate__api__vault__vault_get_stream_url_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__vault__vault_import_paths_impl(port, ptr, rust_vec_len, data_len),
-        58 => wire__crate__api__vault__vault_is_configured_impl(port, ptr, rust_vec_len, data_len),
-        59 => wire__crate__api__vault__vault_is_unlocked_impl(port, ptr, rust_vec_len, data_len),
-        60 => wire__crate__api__vault__vault_lock_impl(port, ptr, rust_vec_len, data_len),
-        61 => wire__crate__api__vault__vault_materialize_temp_pdf_impl(
+        57 => wire__crate__api__vault__vault_export_item_to_public_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        62 => {
+        58 => wire__crate__api__vault__vault_get_stream_url_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__api__vault__vault_import_paths_impl(port, ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__vault__vault_is_configured_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__vault__vault_is_unlocked_impl(port, ptr, rust_vec_len, data_len),
+        62 => wire__crate__api__vault__vault_lock_impl(port, ptr, rust_vec_len, data_len),
+        63 => wire__crate__api__vault__vault_materialize_temp_pdf_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        64 => {
             wire__crate__api__vault__vault_read_state_json_impl(port, ptr, rust_vec_len, data_len)
         }
-        63 => wire__crate__api__vault__vault_scan_library_impl(port, ptr, rust_vec_len, data_len),
-        64 => wire__crate__api__vault__vault_setup_impl(port, ptr, rust_vec_len, data_len),
-        65 => wire__crate__api__vault__vault_unlock_with_passphrase_impl(
+        65 => wire__crate__api__vault__vault_scan_library_impl(port, ptr, rust_vec_len, data_len),
+        66 => wire__crate__api__vault__vault_setup_impl(port, ptr, rust_vec_len, data_len),
+        67 => wire__crate__api__vault__vault_unlock_with_passphrase_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        66 => wire__crate__api__vault__vault_unlock_with_raw_key_impl(
+        68 => wire__crate__api__vault__vault_unlock_with_raw_key_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        67 => wire__crate__api__vault__vault_update_comic_metadata_impl(
+        69 => wire__crate__api__vault__vault_update_comic_metadata_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        68 => wire__crate__api__vault__vault_update_epub_metadata_impl(
+        70 => wire__crate__api__vault__vault_update_epub_metadata_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        69 => wire__crate__api__vault__vault_update_music_metadata_impl(
+        71 => wire__crate__api__vault__vault_update_music_metadata_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        70 => {
+        72 => {
             wire__crate__api__vault__vault_write_state_json_impl(port, ptr, rust_vec_len, data_len)
         }
         _ => unreachable!(),
@@ -4379,6 +4475,15 @@ impl flutter_rust_bridge::IntoDart for crate::api::sync::SyncStatusSnapshot {
             self.upload_done_bytes.into_into_dart().into_dart(),
             self.upload_total_bytes.into_into_dart().into_dart(),
             self.upload_route_kind.into_into_dart().into_dart(),
+            self.vault_incoming_seq.into_into_dart().into_dart(),
+            self.vault_active_download_count
+                .into_into_dart()
+                .into_dart(),
+            self.vault_active_upload_count.into_into_dart().into_dart(),
+            self.vault_download_done_bytes.into_into_dart().into_dart(),
+            self.vault_download_total_bytes.into_into_dart().into_dart(),
+            self.vault_upload_done_bytes.into_into_dart().into_dart(),
+            self.vault_upload_total_bytes.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -5026,6 +5131,13 @@ impl SseEncode for crate::api::sync::SyncStatusSnapshot {
         <u64>::sse_encode(self.upload_done_bytes, serializer);
         <u64>::sse_encode(self.upload_total_bytes, serializer);
         <String>::sse_encode(self.upload_route_kind, serializer);
+        <u64>::sse_encode(self.vault_incoming_seq, serializer);
+        <u32>::sse_encode(self.vault_active_download_count, serializer);
+        <u32>::sse_encode(self.vault_active_upload_count, serializer);
+        <u64>::sse_encode(self.vault_download_done_bytes, serializer);
+        <u64>::sse_encode(self.vault_download_total_bytes, serializer);
+        <u64>::sse_encode(self.vault_upload_done_bytes, serializer);
+        <u64>::sse_encode(self.vault_upload_total_bytes, serializer);
     }
 }
 

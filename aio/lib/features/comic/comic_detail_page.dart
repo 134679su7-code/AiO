@@ -10,6 +10,8 @@ import 'package:aio/core/widgets/stable_safe_area.dart';
 import 'package:aio/features/comic/comic_category_dialogs.dart';
 import 'package:aio/features/comic/comic_reader_page.dart';
 import 'package:aio/features/music/music_controller.dart';
+import 'package:aio/features/sync/sync_controller.dart';
+import 'package:aio/features/vault/vault_ui.dart';
 import 'package:aio/src/rust/api/models.dart';
 
 typedef ComicJumpResult = ({
@@ -48,6 +50,7 @@ class ComicDetailPage extends StatefulWidget {
   final ComicSeries series;
   final AioAppState appState;
   final MusicController music;
+  final SyncController? sync;
   final bool fromReader;
   final bool initialManageChapters;
 
@@ -56,6 +59,7 @@ class ComicDetailPage extends StatefulWidget {
     required this.series,
     required this.appState,
     required this.music,
+    this.sync,
     this.fromReader = false,
     this.initialManageChapters = false,
   });
@@ -810,7 +814,15 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                                 color: scheme.onSurfaceVariant,
                               ),
                               onSelected: (v) async {
-                                if (v == 'export_public') {
+                                if (v == 'vault_send' && widget.sync != null) {
+                                  await VaultSendDeviceSheet.show(
+                                    context,
+                                    sync: widget.sync!,
+                                    category: 'comic',
+                                    itemId: s.id,
+                                    displayTitle: s.title,
+                                  );
+                                } else if (v == 'export_public') {
                                   await widget.appState.exportVaultItemToPublic(
                                     'comic',
                                     s.id,
@@ -840,6 +852,11 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                               itemBuilder: (_) {
                                 final isVault = s.id.startsWith('vcms_');
                                 return [
+                                  if (isVault && widget.sync != null)
+                                    const PopupMenuItem(
+                                      value: 'vault_send',
+                                      child: Text('隐私互传给其他设备…'),
+                                    ),
                                   if (isVault)
                                     const PopupMenuItem(
                                       value: 'export_public',

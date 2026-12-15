@@ -12,6 +12,7 @@ import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/music/music_playlist_dialogs.dart';
 import 'package:aio/features/sync/pending_offline_section.dart';
 import 'package:aio/features/sync/sync_controller.dart';
+import 'package:aio/features/vault/vault_ui.dart';
 import 'package:aio/src/rust/api/models.dart';
 
 enum _MusicView { all, favorites, playlist, recent, artists, albums, folders }
@@ -209,6 +210,8 @@ class _MusicTabState extends State<MusicTab> {
         const PopupMenuItem(value: 'edit', child: Text('编辑信息与封面')),
         const PopupMenuItem(value: 'info', child: Text('音频详情')),
         if (isVault)
+          const PopupMenuItem(value: 'vault_send', child: Text('隐私互传给其他设备…')),
+        if (isVault)
           const PopupMenuItem(value: 'export_public', child: Text('移出到公开书库')),
         if (Platform.isWindows && !isVault)
           const PopupMenuItem(value: 'reveal', child: Text('在资源管理器中显示')),
@@ -285,6 +288,12 @@ class _MusicTabState extends State<MusicTab> {
             ),
             if (isVault)
               ListTile(
+                leading: const Icon(Icons.enhanced_encryption_outlined),
+                title: const Text('隐私互传给其他设备…'),
+                onTap: () => Navigator.pop(ctx, 'vault_send'),
+              ),
+            if (isVault)
+              ListTile(
                 leading: const Icon(Icons.drive_file_move_rtl_outlined),
                 title: const Text('移出到公开书库'),
                 onTap: () => Navigator.pop(ctx, 'export_public'),
@@ -349,6 +358,14 @@ class _MusicTabState extends State<MusicTab> {
         track,
         hasLoadedLyrics: widget.music.currentTrack?.id == track.id &&
             widget.music.lyrics.isNotEmpty,
+      );
+    } else if (action == 'vault_send') {
+      await VaultSendDeviceSheet.show(
+        context,
+        sync: widget.sync,
+        category: 'music',
+        itemId: track.id,
+        displayTitle: track.title,
       );
     } else if (action == 'export_public') {
       try {

@@ -6,7 +6,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/features/music/music_controller.dart';
+import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/src/rust/api/models.dart';
+import 'package:aio/src/rust/api/sync.dart';
 
 /// Pure single-line parser for the Quick Drop `::passphrase` unlock command.
 /// Multi-line text (e.g. Markdown notes or code snippets) and `#` headings are NEVER intercepted.
@@ -977,6 +979,311 @@ class VaultSettingsCard extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Device picker sheet for silent Vault-to-Vault encrypted transfer (Scheme A).
+/// Always requires explicit selection of target device(s); never writes drop history or public library.
+class VaultSendDeviceSheet extends StatefulWidget {
+  final SyncController sync;
+  final String category;
+  final String itemId;
+  final String displayTitle;
+
+  const VaultSendDeviceSheet({
+    super.key,
+    required this.sync,
+    required this.category,
+    required this.itemId,
+    required this.displayTitle,
+  });
+
+  static Future<void> show(
+    BuildContext context, {
+    required SyncController sync,
+    required String category,
+    required String itemId,
+    required String displayTitle,
+  }) async {
+    if (!sync.isEnabled || !sync.isRunning) {
+      AioToast.show(
+        context,
+        '请先在「设置」中连接私有云后再使用隐私互传',
+        tone: AioToastTone.warning,
+      );
+      return;
+    }
+    if (sync.otherDevices.isEmpty) {
+      AioToast.show(
+        context,
+        '暂无其他已配对设备，请先配对目标设备',
+        tone: AioToastTone.warning,
+      );
+      return;
+    }
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      useSafeArea: true,
+      builder: (ctx) => VaultSendDeviceSheet(
+        sync: sync,
+        category: category,
+        itemId: itemId,
+        displayTitle: displayTitle,
+      ),
+    );
+  }
+
+  @override
+  State<VaultSendDeviceSheet> createState() => _VaultSendDeviceSheetState();
+}
+
+class _VaultSendDeviceSheetState extends State<VaultSendDeviceSheet> {
+  final Set<String> _selectedIds = {};
+  bool _sending = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // Pre-select the single peer if only one other device exists (still visible & editable).
+    final others = widget.sync.otherDevices;
+    if (others.length == 1) {
+      _selectedIds.add(others.first.deviceId);
+    }
+  }
+
+  IconData _deviceIcon(String type) {
+    switch (type) {
+      case 'pc':
+        return Icons.laptop_windows_rounded;
+      case 'tablet':
+        return Icons.tablet_android_rounded;
+      default:
+        return Icons.phone_android_rounded;
+    }
+  }
+
+  Future<void> _send() async {
+    if (_sending || _selectedIds.isEmpty) return;
+    setState(() => _sending = true);
+    try {
+      await widget.sync.sendVaultItem(
+        category: widget.category,
+        itemId: widget.itemId,
+        targetDeviceIds: _selectedIds.toList(),
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop();
+      AioToast.show(
+        context,
+        '已发起静默隐私互传（留意左下角琥珀金圆环进度）',
+        tone: AioToastTone.success,
+        icon: Icons.enhanced_encryption_outlined,
+        duration: const Duration(milliseconds: 2600),
+      );
+    } catch (e) {
+      if (mounted) {
+        AioToast.show(
+          context,
+          '发起失败：${e.toString().replaceFirst('Exception: ', '')}',
+          tone: AioToastTone.error,
+          duration: const Duration(milliseconds: 2800),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final amber = isDark ? const Color(0xFFFFB340) : const Color(0xFFD97706);
+
+    return AnimatedBuilder(
+      animation: widget.sync,
+      builder: (context, _) {
+        final devices = widget.sync.otherDevices;
+        final validIds = devices.map((d) => d.deviceId).toSet();
+        _selectedIds.removeWhere((id) => !validIds.contains(id));
+
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Icon(Icons.enhanced_encryption_outlined, color: amber, size: 20),
+                    const SizedBox(width: 8),
+                    const Expanded(
+                      child: Text(
+                        '隐私互传给其他设备',
+                        style: TextStyle(fontSize: 16.5, fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '《${widget.displayTitle}》将直发至所选设备的隐私空间：不经公开书库、不留互传记录；对方锁定时也可静默封箱暂存，解锁后自动入库。',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    height: 1.5,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 280),
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: devices.length,
+                    separatorBuilder: (_, _) => const SizedBox(height: 6),
+                    itemBuilder: (ctx, i) {
+                      final SyncDeviceInfo dev = devices[i];
+                      final selected = _selectedIds.contains(dev.deviceId);
+                      return InkWell(
+                        borderRadius: BorderRadius.circular(12),
+                        onTap: _sending
+                            ? null
+                            : () {
+                                setState(() {
+                                  if (selected) {
+                                    _selectedIds.remove(dev.deviceId);
+                                  } else {
+                                    _selectedIds.add(dev.deviceId);
+                                  }
+                                });
+                              },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(12),
+                            color: selected
+                                ? amber.withValues(alpha: isDark ? 0.14 : 0.10)
+                                : scheme.surfaceContainerHighest.withValues(alpha: 0.45),
+                            border: Border.all(
+                              color: selected
+                                  ? amber.withValues(alpha: 0.65)
+                                  : scheme.outlineVariant.withValues(alpha: 0.4),
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                _deviceIcon(dev.deviceType),
+                                size: 20,
+                                color: selected ? amber : scheme.onSurfaceVariant,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      dev.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Row(
+                                      children: [
+                                        Container(
+                                          width: 7,
+                                          height: 7,
+                                          decoration: BoxDecoration(
+                                            shape: BoxShape.circle,
+                                            color: dev.online
+                                                ? const Color(0xFF30D158)
+                                                : scheme.outline,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 5),
+                                        Text(
+                                          dev.online ? '在线 · 立即静默直传' : '离线 · 对方上线后自动直传',
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            color: scheme.onSurfaceVariant,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              Checkbox(
+                                value: selected,
+                                activeColor: amber,
+                                onChanged: _sending
+                                    ? null
+                                    : (v) {
+                                        setState(() {
+                                          if (v == true) {
+                                            _selectedIds.add(dev.deviceId);
+                                          } else {
+                                            _selectedIds.remove(dev.deviceId);
+                                          }
+                                        });
+                                      },
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    TextButton(
+                      onPressed: _sending ? null : () => Navigator.of(context).pop(),
+                      child: const Text('取消'),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: amber,
+                        foregroundColor: isDark ? const Color(0xFF1A1200) : Colors.white,
+                      ),
+                      onPressed:
+                          (_sending || _selectedIds.isEmpty) ? null : _send,
+                      icon: _sending
+                          ? const SizedBox(
+                              width: 15,
+                              height: 15,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.send_rounded, size: 17),
+                      label: Text(
+                        _sending
+                            ? '加密打包中…'
+                            : (_selectedIds.isEmpty
+                                ? '请选择目标设备'
+                                : '静默发送（${_selectedIds.length} 台）'),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 }

@@ -54,6 +54,9 @@ Future<bool> vaultChangePassphrase({
 
 Future<bool> vaultLock() => RustLib.instance.api.crateApiVaultVaultLock();
 
+Future<int> vaultDrainSealedInbox() =>
+    RustLib.instance.api.crateApiVaultVaultDrainSealedInbox();
+
 Future<bool> vaultDestroy({
   required String rootPath,
   required String passphrase,

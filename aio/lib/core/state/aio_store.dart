@@ -778,6 +778,7 @@ class AioAppState extends ChangeNotifier {
   LibraryScanResult? vaultLibrary;
   bool isVaultConfigured = false;
   bool isVaultUnlocked = false;
+  int lastDrainedVaultInboxCount = 0;
   bool isScanning = false;
   String? lastError;
 
@@ -1192,6 +1193,12 @@ class AioAppState extends ChangeNotifier {
           }
           if (ok) {
             isVaultUnlocked = true;
+            try {
+              lastDrainedVaultInboxCount =
+                  await rust_vault.vaultDrainSealedInbox();
+            } catch (_) {
+              lastDrainedVaultInboxCount = 0;
+            }
             await _loadVaultStateFromDisk();
             vaultLibrary = await rust_vault.vaultScanLibrary();
             return;
@@ -1230,6 +1237,11 @@ class AioAppState extends ChangeNotifier {
     await _sealAndPersistVaultSession(rawKey);
     isVaultConfigured = true;
     isVaultUnlocked = true;
+    try {
+      lastDrainedVaultInboxCount = await rust_vault.vaultDrainSealedInbox();
+    } catch (_) {
+      lastDrainedVaultInboxCount = 0;
+    }
     await _loadVaultStateFromDisk();
     vaultLibrary = await rust_vault.vaultScanLibrary();
     notifyListeners();
@@ -1258,6 +1270,7 @@ class AioAppState extends ChangeNotifier {
     } catch (_) {}
     await _clearPersistedVaultSession();
     isVaultUnlocked = false;
+    lastDrainedVaultInboxCount = 0;
     vaultLibrary = null;
     _clearVaultMemoryState();
     _coverCache.removeWhere(

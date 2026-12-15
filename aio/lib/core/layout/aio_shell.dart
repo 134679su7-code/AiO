@@ -76,6 +76,7 @@ class _AioShellState extends State<AioShell>
       }
     };
     widget.sync.onIncomingDropReceived = _handleIncomingDropReceived;
+    widget.sync.onVaultIncomingReceived = _handleVaultIncomingReceived;
     widget.updater.onUpdateReadyToInstall = _handleUpdateReadyToInstall;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
@@ -122,6 +123,7 @@ class _AioShellState extends State<AioShell>
     WidgetsBinding.instance.removeObserver(this);
     widget.music.onPlaybackError = null;
     widget.sync.onIncomingDropReceived = null;
+    widget.sync.onVaultIncomingReceived = null;
     widget.updater.onUpdateReadyToInstall = null;
     QuickDropPlatform.dispose();
     if (Platform.isWindows) {
@@ -296,6 +298,17 @@ class _AioShellState extends State<AioShell>
       onTap: () {
         if (mounted) _openSyncQueue(initialTab: 0);
       },
+    );
+  }
+
+  void _handleVaultIncomingReceived() {
+    if (!mounted || !widget.appState.isVaultUnlocked) return;
+    AioToast.show(
+      context,
+      '隐私空间已静默收到新作品',
+      tone: AioToastTone.success,
+      icon: Icons.lock_open_rounded,
+      duration: const Duration(milliseconds: 2200),
     );
   }
 

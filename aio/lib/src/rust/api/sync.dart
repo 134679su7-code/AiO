@@ -93,6 +93,18 @@ Future<List<DropTransferItem>> syncDropSendFiles({
   absPaths: absPaths,
 );
 
+/// Silently packages an unlocked Vault item with a per-transfer encryption key and dispatches it
+/// directly to explicitly chosen paired device(s) without touching drop history or public library.
+Future<bool> syncVaultDropSend({
+  required String category,
+  required String itemId,
+  required List<String> targetDeviceIds,
+}) => RustLib.instance.api.crateApiSyncSyncVaultDropSend(
+  category: category,
+  itemId: itemId,
+  targetDeviceIds: targetDeviceIds,
+);
+
 /// Cancels a pending Quick Drop on the coordinator and immediately cleans its local outbox blob.
 Future<bool> syncDropCancel({required String dropId}) =>
     RustLib.instance.api.crateApiSyncSyncDropCancel(dropId: dropId);
@@ -470,6 +482,18 @@ class SyncStatusSnapshot {
   /// "direct" | "relay" | ""
   final String uploadRouteKind;
 
+  /// Incremented ONLY when a silent vault package is imported directly into an UNLOCKED vault.
+  final BigInt vaultIncomingSeq;
+
+  /// Separate silent vault transfer progress tracks (drives amber-gold SyncRingButton animation
+  /// independently from normal library sync & Quick Drop for full simultaneous transfer support).
+  final int vaultActiveDownloadCount;
+  final int vaultActiveUploadCount;
+  final BigInt vaultDownloadDoneBytes;
+  final BigInt vaultDownloadTotalBytes;
+  final BigInt vaultUploadDoneBytes;
+  final BigInt vaultUploadTotalBytes;
+
   const SyncStatusSnapshot({
     required this.running,
     required this.phase,
@@ -496,6 +520,13 @@ class SyncStatusSnapshot {
     required this.uploadDoneBytes,
     required this.uploadTotalBytes,
     required this.uploadRouteKind,
+    required this.vaultIncomingSeq,
+    required this.vaultActiveDownloadCount,
+    required this.vaultActiveUploadCount,
+    required this.vaultDownloadDoneBytes,
+    required this.vaultDownloadTotalBytes,
+    required this.vaultUploadDoneBytes,
+    required this.vaultUploadTotalBytes,
   });
 
   static Future<SyncStatusSnapshot> default_() =>
@@ -527,7 +558,14 @@ class SyncStatusSnapshot {
       downloadRouteKind.hashCode ^
       uploadDoneBytes.hashCode ^
       uploadTotalBytes.hashCode ^
-      uploadRouteKind.hashCode;
+      uploadRouteKind.hashCode ^
+      vaultIncomingSeq.hashCode ^
+      vaultActiveDownloadCount.hashCode ^
+      vaultActiveUploadCount.hashCode ^
+      vaultDownloadDoneBytes.hashCode ^
+      vaultDownloadTotalBytes.hashCode ^
+      vaultUploadDoneBytes.hashCode ^
+      vaultUploadTotalBytes.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -558,7 +596,14 @@ class SyncStatusSnapshot {
           downloadRouteKind == other.downloadRouteKind &&
           uploadDoneBytes == other.uploadDoneBytes &&
           uploadTotalBytes == other.uploadTotalBytes &&
-          uploadRouteKind == other.uploadRouteKind;
+          uploadRouteKind == other.uploadRouteKind &&
+          vaultIncomingSeq == other.vaultIncomingSeq &&
+          vaultActiveDownloadCount == other.vaultActiveDownloadCount &&
+          vaultActiveUploadCount == other.vaultActiveUploadCount &&
+          vaultDownloadDoneBytes == other.vaultDownloadDoneBytes &&
+          vaultDownloadTotalBytes == other.vaultDownloadTotalBytes &&
+          vaultUploadDoneBytes == other.vaultUploadDoneBytes &&
+          vaultUploadTotalBytes == other.vaultUploadTotalBytes;
 }
 
 class SyncTransferItem {

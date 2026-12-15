@@ -41,6 +41,13 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     uploadDoneBytes: BigInt.zero,
     uploadTotalBytes: BigInt.zero,
     uploadRouteKind: '',
+    vaultIncomingSeq: BigInt.zero,
+    vaultActiveDownloadCount: 0,
+    vaultActiveUploadCount: 0,
+    vaultDownloadDoneBytes: BigInt.zero,
+    vaultDownloadTotalBytes: BigInt.zero,
+    vaultUploadDoneBytes: BigInt.zero,
+    vaultUploadTotalBytes: BigInt.zero,
   );
 
   Timer? _pollTimer;
@@ -48,6 +55,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
   Timer? _pushDebounce;
   BigInt _lastLibrarySeq = BigInt.zero;
   BigInt _lastIncomingDropSeq = BigInt.zero;
+  BigInt _lastVaultIncomingSeq = BigInt.zero;
   int _lastAppliedRemoteRev = 0;
   bool _busy = false;
   bool _suppressScanTrigger = false;
@@ -62,6 +70,9 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Fired whenever a brand-new incoming Quick Drop (text, image, or file) completes.
   void Function(rust_sync.DropTransferItem item)? onIncomingDropReceived;
+
+  /// Fired ONLY when the local Vault is unlocked and a silent Vault transfer just arrived.
+  void Function()? onVaultIncomingReceived;
 
   /// Increments ONLY when [status.running] or [status.pendingOfflineItems] actually
   /// changes, preventing NovelTab/ComicTab/MusicTab from rebuilding on 320ms transfer ticks.
@@ -174,6 +185,8 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       .length;
   bool get isDownloading => status.activeDownloadCount > 0;
   bool get isUploading => status.activeUploadCount > 0;
+  bool get isVaultDownloading => status.vaultActiveDownloadCount > 0;
+  bool get isVaultUploading => status.vaultActiveUploadCount > 0;
   double get downloadProgress {
     final total = status.downloadTotalBytes.toDouble();
     if (total <= 0) return 0.0;
@@ -184,6 +197,18 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     final total = status.uploadTotalBytes.toDouble();
     if (total <= 0) return 0.0;
     return (status.uploadDoneBytes.toDouble() / total).clamp(0.0, 1.0);
+  }
+
+  double get vaultDownloadProgress {
+    final total = status.vaultDownloadTotalBytes.toDouble();
+    if (total <= 0) return 0.0;
+    return (status.vaultDownloadDoneBytes.toDouble() / total).clamp(0.0, 1.0);
+  }
+
+  double get vaultUploadProgress {
+    final total = status.vaultUploadTotalBytes.toDouble();
+    if (total <= 0) return 0.0;
+    return (status.vaultUploadDoneBytes.toDouble() / total).clamp(0.0, 1.0);
   }
 
   int get activeTransferCount => status.transferTasks
@@ -645,6 +670,22 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     return items;
   }
 
+  Future<void> sendVaultItem({
+    required String category,
+    required String itemId,
+    required List<String> targetDeviceIds,
+  }) async {
+    await rust_sync.syncVaultDropSend(
+      category: category,
+      itemId: itemId,
+      targetDeviceIds: targetDeviceIds,
+    );
+    if (status.running) {
+      _startPolling(const Duration(milliseconds: 320));
+    }
+    await _pollOnce();
+  }
+
   Future<void> cancelDrop(String dropId) async {
     await rust_sync.syncDropCancel(dropId: dropId);
     DropThumbCache.forgetThumb(appState.configDirPath, dropId: dropId);
@@ -711,6 +752,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     _applyStatus(snap);
     _lastLibrarySeq = snap.libraryChangedSeq;
     _lastIncomingDropSeq = snap.latestIncomingDropSeq;
+    _lastVaultIncomingSeq = snap.vaultIncomingSeq;
     _scheduleDropThumbnails(snap.dropItems);
 
     // Persist newly generated stable Ed25519 iroh identity key locally
@@ -761,6 +803,13 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
         next.uploadDoneBytes != status.uploadDoneBytes ||
         next.uploadTotalBytes != status.uploadTotalBytes ||
         next.uploadRouteKind != status.uploadRouteKind ||
+        next.vaultIncomingSeq != status.vaultIncomingSeq ||
+        next.vaultActiveDownloadCount != status.vaultActiveDownloadCount ||
+        next.vaultActiveUploadCount != status.vaultActiveUploadCount ||
+        next.vaultDownloadDoneBytes != status.vaultDownloadDoneBytes ||
+        next.vaultDownloadTotalBytes != status.vaultDownloadTotalBytes ||
+        next.vaultUploadDoneBytes != status.vaultUploadDoneBytes ||
+        next.vaultUploadTotalBytes != status.vaultUploadTotalBytes ||
         _devicesStateChanged(status.devices, next.devices) ||
         _transfersChanged(status.transferTasks, next.transferTasks) ||
         dropsChanged;
@@ -796,6 +845,8 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       final hasActiveTraffic = next.phase == 'syncing' ||
           next.activeDownloadCount > 0 ||
           next.activeUploadCount > 0 ||
+          next.vaultActiveDownloadCount > 0 ||
+          next.vaultActiveUploadCount > 0 ||
           hasActiveDropTransfer;
       final desired = hasActiveTraffic
           ? const Duration(milliseconds: 320)
@@ -820,6 +871,17 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       if (newestIncoming != null) {
         try {
           onIncomingDropReceived?.call(newestIncoming);
+        } catch (_) {}
+      }
+    }
+
+    // 0b. If a silent Vault transfer arrived while Vault is unlocked, refresh Vault shelf quietly
+    if (next.vaultIncomingSeq > _lastVaultIncomingSeq) {
+      _lastVaultIncomingSeq = next.vaultIncomingSeq;
+      if (appState.isVaultUnlocked) {
+        try {
+          await appState.refreshVaultLibrary();
+          onVaultIncomingReceived?.call();
         } catch (_) {}
       }
     }

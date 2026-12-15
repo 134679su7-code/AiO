@@ -3,8 +3,9 @@ use crate::api::sync::{
     SyncStatusSnapshot, SyncTransferItem,
 };
 use crate::core::sync::{crypto, drop as quick_drop, p2p};
-use crate::core::{comic, util};
+use crate::core::{comic, util, vault};
 use anyhow::{anyhow, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use iroh::Endpoint;
 use serde::{Deserialize, Serialize};
@@ -354,8 +355,13 @@ struct GlobalDropHistory {
 static ACTIVE_SESSION: OnceLock<Mutex<Option<Arc<ActiveSession>>>> = OnceLock::new();
 static LATEST_STATUS: OnceLock<Mutex<SyncStatusSnapshot>> = OnceLock::new();
 static GLOBAL_DROP_HISTORY: OnceLock<Mutex<GlobalDropHistory>> = OnceLock::new();
+static COMPLETED_SILENT_VAULT_DROPS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static DROP_SEND_GEN: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_DROP_SENDS: AtomicU64 = AtomicU64::new(0);
+
+fn completed_silent_drops() -> &'static Mutex<HashSet<String>> {
+    COMPLETED_SILENT_VAULT_DROPS.get_or_init(|| Mutex::new(HashSet::new()))
+}
 
 /// RAII fence around `drop_send_text` / `drop_send_files` so an in-flight `GET /api/v1/drop/list`
 /// that started BEFORE `POST /api/v1/drop/create` can NEVER mistake the brand-new drop for a
@@ -453,6 +459,7 @@ struct ActiveUploadState {
     total_bytes: u64,
     route_kind: String,
     drop_id: Option<String>,
+    is_vault: bool,
 }
 
 #[derive(Default)]
@@ -461,6 +468,9 @@ struct UploadTracker {
     burst_done: u64,
     burst_total: u64,
     last_finished: Option<Instant>,
+    vault_burst_done: u64,
+    vault_burst_total: u64,
+    vault_last_finished: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -470,8 +480,8 @@ struct ActiveDropDownload {
     route_kind: String,
 }
 
-/// Coordinates download counters across library sync and concurrent Quick Drop receives
-/// so the Duo status ring reflects combined progress & route without clobbering.
+/// Coordinates download counters across library sync, Quick Drop, and silent Vault transfers
+/// so normal progress and amber-gold silent Vault progress track independently in parallel.
 #[derive(Default)]
 struct DownloadTracker {
     lib_active_count: u32,
@@ -479,6 +489,7 @@ struct DownloadTracker {
     lib_total_bytes: u64,
     lib_route_kind: String,
     drop_active: HashMap<String, ActiveDropDownload>,
+    vault_active: HashMap<String, ActiveDropDownload>,
 }
 
 impl DownloadTracker {
@@ -506,17 +517,36 @@ impl DownloadTracker {
         }
         (count, done, total, route)
     }
+
+    fn snapshot_vault_totals(&self) -> (u32, u64, u64) {
+        let count = self.vault_active.len() as u32;
+        if count == 0 {
+            return (0, 0, 0);
+        }
+        let done: u64 = self.vault_active.values().map(|d| d.done_bytes).sum();
+        let total: u64 = self
+            .vault_active
+            .values()
+            .map(|d| d.total_bytes)
+            .sum::<u64>()
+            .max(done);
+        (count, done, total)
+    }
 }
 
 fn apply_download_tracker_to_status(tracker: &Arc<Mutex<DownloadTracker>>) {
     let Ok(tr) = tracker.lock() else { return };
     let (count, done, total, route) = tr.snapshot_totals();
+    let (v_count, v_done, v_total) = tr.snapshot_vault_totals();
     drop(tr);
     update_status(|s| {
         s.active_download_count = count;
         s.download_done_bytes = done;
         s.download_total_bytes = total;
         s.download_route_kind = route;
+        s.vault_active_download_count = v_count;
+        s.vault_download_done_bytes = v_done;
+        s.vault_download_total_bytes = v_total;
     });
 }
 
@@ -542,9 +572,9 @@ fn infer_category_and_title(rel_path: &str) -> (String, String) {
     (category, title)
 }
 
-fn pick_upload_route(active: &HashMap<String, ActiveUploadState>) -> String {
+fn pick_normal_upload_route(active: &HashMap<String, ActiveUploadState>) -> String {
     let mut found_direct = false;
-    for st in active.values() {
+    for st in active.values().filter(|s| !s.is_vault) {
         if st.route_kind == "relay" {
             return "relay".to_string();
         }
@@ -557,6 +587,56 @@ fn pick_upload_route(active: &HashMap<String, ActiveUploadState>) -> String {
     } else {
         String::new()
     }
+}
+
+fn snapshot_upload_tracks(tr: &UploadTracker) -> (u32, u64, u64, String, u32, u64, u64) {
+    let norm_count = tr.active.values().filter(|a| !a.is_vault).count() as u32;
+    let (norm_done, norm_total, norm_route) = if norm_count == 0 {
+        (0u64, 0u64, String::new())
+    } else {
+        let d = tr.burst_done
+            + tr.active
+                .values()
+                .filter(|a| !a.is_vault)
+                .map(|a| a.sent_bytes)
+                .sum::<u64>();
+        let t = tr.burst_total
+            + tr.active
+                .values()
+                .filter(|a| !a.is_vault)
+                .map(|a| a.total_bytes)
+                .sum::<u64>();
+        (d, t.max(d), pick_normal_upload_route(&tr.active))
+    };
+
+    let vault_count = tr.active.values().filter(|a| a.is_vault).count() as u32;
+    let (vault_done, vault_total) = if vault_count == 0 {
+        (0u64, 0u64)
+    } else {
+        let d = tr.vault_burst_done
+            + tr.active
+                .values()
+                .filter(|a| a.is_vault)
+                .map(|a| a.sent_bytes)
+                .sum::<u64>();
+        let t = tr.vault_burst_total
+            + tr.active
+                .values()
+                .filter(|a| a.is_vault)
+                .map(|a| a.total_bytes)
+                .sum::<u64>();
+        (d, t.max(d))
+    };
+
+    (
+        norm_count,
+        norm_done,
+        norm_total,
+        norm_route,
+        vault_count,
+        vault_done,
+        vault_total,
+    )
 }
 
 fn handle_upload_event(
@@ -574,7 +654,24 @@ fn handle_upload_event(
             resumed_offset,
             route_kind,
         } => {
-            if tr.active.is_empty() {
+            let drop_id_opt = quick_drop::extract_drop_id_from_outbox_rel(&rel_path);
+            let is_vault = drop_id_opt
+                .as_deref()
+                .map(quick_drop::is_vault_drop_id)
+                .unwrap_or(false);
+
+            if is_vault {
+                if !tr.active.values().any(|a| a.is_vault) {
+                    let expired = tr
+                        .vault_last_finished
+                        .map(|t| t.elapsed() > Duration::from_millis(2500))
+                        .unwrap_or(true);
+                    if expired {
+                        tr.vault_burst_done = 0;
+                        tr.vault_burst_total = 0;
+                    }
+                }
+            } else if !tr.active.values().any(|a| !a.is_vault) {
                 let expired = tr
                     .last_finished
                     .map(|t| t.elapsed() > Duration::from_millis(2500))
@@ -584,7 +681,7 @@ fn handle_upload_event(
                     tr.burst_total = 0;
                 }
             }
-            let drop_id_opt = quick_drop::extract_drop_id_from_outbox_rel(&rel_path);
+
             tr.active.insert(
                 transfer_id.clone(),
                 ActiveUploadState {
@@ -592,27 +689,44 @@ fn handle_upload_event(
                     total_bytes,
                     route_kind: route_kind.clone(),
                     drop_id: drop_id_opt.clone(),
+                    is_vault,
                 },
             );
+            let (
+                active_count,
+                done_sum,
+                total_sum,
+                agg_route,
+                v_count,
+                v_done,
+                v_total,
+            ) = snapshot_upload_tracks(&tr);
+            drop(tr);
+
+            if is_vault {
+                update_status(|s| {
+                    s.vault_active_upload_count = v_count;
+                    s.vault_upload_done_bytes = v_done;
+                    s.vault_upload_total_bytes = v_total;
+                });
+                return;
+            }
+
             let peer_name = peer_names
                 .read()
                 .ok()
                 .and_then(|m| m.get(&remote_node_id).cloned())
                 .unwrap_or_else(|| "其他设备".to_string());
             let (category, title) = infer_category_and_title(&rel_path);
-            let active_count = tr.active.len() as u32;
-            let done_sum: u64 =
-                tr.burst_done + tr.active.values().map(|a| a.sent_bytes).sum::<u64>();
-            let total_sum: u64 =
-                tr.burst_total + tr.active.values().map(|a| a.total_bytes).sum::<u64>();
-            let agg_route = pick_upload_route(&tr.active);
-            drop(tr);
 
             update_status(|s| {
                 s.active_upload_count = active_count;
                 s.upload_done_bytes = done_sum;
-                s.upload_total_bytes = total_sum.max(done_sum);
+                s.upload_total_bytes = total_sum;
                 s.upload_route_kind = agg_route;
+                s.vault_active_upload_count = v_count;
+                s.vault_upload_done_bytes = v_done;
+                s.vault_upload_total_bytes = v_total;
                 if let Some(did) = drop_id_opt {
                     if let Some(d) = s.drop_items.iter_mut().find(|d| d.drop_id == did) {
                         d.state = "transferring".to_string();
@@ -656,6 +770,7 @@ fn handle_upload_event(
             route_kind,
         } => {
             let mut drop_id_opt = None;
+            let mut is_vault = false;
             if let Some(entry) = tr.active.get_mut(&transfer_id) {
                 entry.sent_bytes = sent_bytes;
                 if total_bytes > 0 {
@@ -665,20 +780,36 @@ fn handle_upload_event(
                     entry.route_kind = route_kind.clone();
                 }
                 drop_id_opt = entry.drop_id.clone();
+                is_vault = entry.is_vault;
             }
-            let active_count = tr.active.len() as u32;
-            let done_sum: u64 =
-                tr.burst_done + tr.active.values().map(|a| a.sent_bytes).sum::<u64>();
-            let total_sum: u64 =
-                tr.burst_total + tr.active.values().map(|a| a.total_bytes).sum::<u64>();
-            let agg_route = pick_upload_route(&tr.active);
+            let (
+                active_count,
+                done_sum,
+                total_sum,
+                agg_route,
+                v_count,
+                v_done,
+                v_total,
+            ) = snapshot_upload_tracks(&tr);
             drop(tr);
+
+            if is_vault {
+                update_status(|s| {
+                    s.vault_active_upload_count = v_count;
+                    s.vault_upload_done_bytes = v_done;
+                    s.vault_upload_total_bytes = v_total;
+                });
+                return;
+            }
 
             update_status(|s| {
                 s.active_upload_count = active_count;
                 s.upload_done_bytes = done_sum;
-                s.upload_total_bytes = total_sum.max(done_sum);
+                s.upload_total_bytes = total_sum;
                 s.upload_route_kind = agg_route;
+                s.vault_active_upload_count = v_count;
+                s.vault_upload_done_bytes = v_done;
+                s.vault_upload_total_bytes = v_total;
                 if let Some(did) = drop_id_opt {
                     if let Some(d) = s.drop_items.iter_mut().find(|d| d.drop_id == did) {
                         d.state = "transferring".to_string();
@@ -716,28 +847,51 @@ fn handle_upload_event(
             error,
         } => {
             let removed_entry = tr.active.remove(&transfer_id);
+            let is_vault = removed_entry.as_ref().map(|e| e.is_vault).unwrap_or(false);
             let drop_id_opt = removed_entry.and_then(|e| e.drop_id);
-            if ok {
-                let completed_sz = total_bytes.max(sent_bytes);
-                tr.burst_done += completed_sz;
-                tr.burst_total += completed_sz;
-            }
-            tr.last_finished = Some(Instant::now());
-            let active_count = tr.active.len() as u32;
-            let (done_sum, total_sum, agg_route) = if active_count == 0 {
-                (0u64, 0u64, String::new())
+            if is_vault {
+                if ok {
+                    let completed_sz = total_bytes.max(sent_bytes);
+                    tr.vault_burst_done += completed_sz;
+                    tr.vault_burst_total += completed_sz;
+                }
+                tr.vault_last_finished = Some(Instant::now());
             } else {
-                let d = tr.burst_done + tr.active.values().map(|a| a.sent_bytes).sum::<u64>();
-                let t = tr.burst_total + tr.active.values().map(|a| a.total_bytes).sum::<u64>();
-                (d, t.max(d), pick_upload_route(&tr.active))
-            };
+                if ok {
+                    let completed_sz = total_bytes.max(sent_bytes);
+                    tr.burst_done += completed_sz;
+                    tr.burst_total += completed_sz;
+                }
+                tr.last_finished = Some(Instant::now());
+            }
+            let (
+                active_count,
+                done_sum,
+                total_sum,
+                agg_route,
+                v_count,
+                v_done,
+                v_total,
+            ) = snapshot_upload_tracks(&tr);
             drop(tr);
+
+            if is_vault {
+                update_status(|s| {
+                    s.vault_active_upload_count = v_count;
+                    s.vault_upload_done_bytes = v_done;
+                    s.vault_upload_total_bytes = v_total;
+                });
+                return;
+            }
 
             update_status(|s| {
                 s.active_upload_count = active_count;
                 s.upload_done_bytes = done_sum;
                 s.upload_total_bytes = total_sum;
                 s.upload_route_kind = agg_route;
+                s.vault_active_upload_count = v_count;
+                s.vault_upload_done_bytes = v_done;
+                s.vault_upload_total_bytes = v_total;
                 if let Some(did) = drop_id_opt {
                     if let Some(d) = s.drop_items.iter_mut().find(|d| d.drop_id == did) {
                         if d.state != "completed" {
@@ -868,6 +1022,7 @@ pub fn stop_sync() -> Result<bool> {
         let key_hex = s.iroh_secret_key_hex.clone();
         let kept_drops = s.drop_items.clone();
         let drop_seq = s.latest_incoming_drop_seq;
+        let vault_seq = s.vault_incoming_seq;
         *s = SyncStatusSnapshot {
             running: false,
             phase: "disconnected".to_string(),
@@ -877,6 +1032,7 @@ pub fn stop_sync() -> Result<bool> {
             remote_state_revision: rev,
             drop_items: kept_drops,
             latest_incoming_drop_seq: drop_seq,
+            vault_incoming_seq: vault_seq,
             ..Default::default()
         };
     });
@@ -1033,6 +1189,12 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
             s.upload_done_bytes = 0;
             s.upload_total_bytes = 0;
             s.upload_route_kind.clear();
+            s.vault_active_download_count = 0;
+            s.vault_active_upload_count = 0;
+            s.vault_download_done_bytes = 0;
+            s.vault_download_total_bytes = 0;
+            s.vault_upload_done_bytes = 0;
+            s.vault_upload_total_bytes = 0;
             if s.remote_state_revision < config_for_rt.last_applied_state_revision {
                 s.remote_state_revision = config_for_rt.last_applied_state_revision;
             }
@@ -1457,6 +1619,7 @@ pub fn drop_send_text(target_device_ids: Vec<String>, text: String) -> Result<Dr
             content_hash: hash,
             text_body: Some(text.clone()),
             outbox_rel_path: String::new(),
+            vault_pkg_key_b64: None,
         };
         let enc = crypto::encrypt_json(&session.config.family_key, &meta)?;
         (
@@ -1479,6 +1642,7 @@ pub fn drop_send_text(target_device_ids: Vec<String>, text: String) -> Result<Dr
             content_hash: hash,
             text_body: None,
             outbox_rel_path: rel,
+            vault_pkg_key_b64: None,
         };
         let enc = crypto::encrypt_json(&session.config.family_key, &meta)?;
         ("file".to_string(), fname, None, sz, enc, true)
@@ -1610,6 +1774,7 @@ pub fn drop_send_files(
             content_hash,
             text_body: None,
             outbox_rel_path: outbox_rel,
+            vault_pkg_key_b64: None,
         };
         let enc_meta = match crypto::encrypt_json(&session.config.family_key, &meta) {
             Ok(enc) => enc,
@@ -1690,6 +1855,104 @@ pub fn drop_send_files(
 
     session.drop_notify.notify_one();
     Ok(created_items)
+}
+
+/// Silently packages an unlocked Vault work into an AIOV-encrypted transfer blob and sends it
+/// directly to explicitly chosen paired device(s) — zero drop history, zero public library files.
+pub fn vault_drop_send(
+    category: String,
+    item_id: String,
+    target_device_ids: Vec<String>,
+) -> Result<bool> {
+    if !vault::is_unlocked() {
+        return Err(anyhow!("隐私空间尚未解锁"));
+    }
+    let targets: Vec<String> = target_device_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if targets.is_empty() {
+        return Err(anyhow!("请至少选择一台目标接收设备"));
+    }
+    let session = {
+        let slot = session_slot()
+            .lock()
+            .map_err(|_| anyhow!("同步锁状态异常"))?;
+        slot.clone()
+    }
+    .ok_or_else(|| anyhow!("请先连接私有云后再使用隐私互传"))?;
+
+    let _send_fence = DropSendFence::enter();
+    let drop_id = quick_drop::generate_vault_drop_id();
+    let lib_root = PathBuf::from(&session.config.library_root);
+    let outbox_abs = quick_drop::outbox_abs_path(&lib_root, &drop_id);
+
+    let (size_bytes, content_hash, mut pkg_key) =
+        vault::export_vault_item_to_encrypted_package(&category, &item_id, &outbox_abs)?;
+    let pkg_key_b64 = URL_SAFE_NO_PAD.encode(pkg_key);
+    for b in &mut pkg_key {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+
+    let outbox_rel = quick_drop::outbox_rel_path(&drop_id);
+    let meta = quick_drop::DecryptedDropMeta {
+        filename: "vault_pkg.bin".to_string(),
+        kind: "vault_pkg".to_string(),
+        size_bytes,
+        content_hash,
+        text_body: None,
+        outbox_rel_path: outbox_rel,
+        vault_pkg_key_b64: Some(pkg_key_b64),
+    };
+    let enc_meta = match crypto::encrypt_json(&session.config.family_key, &meta) {
+        Ok(enc) => enc,
+        Err(e) => {
+            quick_drop::remove_outbox_blob(&lib_root, &drop_id);
+            return Err(e);
+        }
+    };
+
+    // Wire `kind` stays "file" so existing coordinator deployments require zero server changes
+    // and cannot even distinguish silent vault drops from regular file drops.
+    let req_body = CreateDropReqWire {
+        drop_id: drop_id.clone(),
+        from_device_id: session.config.device_id.clone(),
+        target_device_ids: targets,
+        kind: "file".to_string(),
+        enc_meta,
+        size_bytes,
+    };
+    let url = format!("{}/api/v1/drop/create", session.config.server_url);
+    let bearer = format!("Bearer {}", session.auth_token);
+
+    let send_res: Result<()> = runtime().block_on(async {
+        let resp = session
+            .http_client()
+            .post(&url)
+            .header("Authorization", &bearer)
+            .json(&req_body)
+            .send()
+            .await?;
+        if resp.status() == reqwest::StatusCode::BAD_REQUEST {
+            return Err(anyhow!("所选接收设备不可用或已离线注销"));
+        }
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(anyhow!("私有云服务端版本过旧，暂不支持隐私互传"));
+        }
+        if !resp.status().is_success() {
+            return Err(anyhow!("发起隐私互传失败: HTTP {}", resp.status().as_u16()));
+        }
+        Ok(())
+    });
+
+    if let Err(e) = send_res {
+        quick_drop::remove_outbox_blob(&lib_root, &drop_id);
+        return Err(e);
+    }
+
+    session.drop_notify.notify_one();
+    Ok(true)
 }
 
 pub fn drop_cancel(drop_id: String) -> Result<bool> {
@@ -1805,6 +2068,12 @@ fn revoke_self_session(session: &Arc<ActiveSession>) {
         s.upload_done_bytes = 0;
         s.upload_total_bytes = 0;
         s.upload_route_kind.clear();
+        s.vault_active_download_count = 0;
+        s.vault_active_upload_count = 0;
+        s.vault_download_done_bytes = 0;
+        s.vault_download_total_bytes = 0;
+        s.vault_upload_done_bytes = 0;
+        s.vault_upload_total_bytes = 0;
         s.last_error = Some("本机已被其他设备注销".to_string());
     });
 }
@@ -2255,6 +2524,40 @@ async fn perform_drop_cycle(
         session.drop_notify.notify_one();
     }
 
+    // 1b. Auto-purge completed silent vault outbox blobs (`vdrp_*.blob`) once absent from a
+    // fresh `/api/v1/drop/list` snapshot and past a 15-second safety age threshold.
+    if list_snapshot_fresh {
+        let outbox_dir = lib_root.join(".aio-transfer").join("outbox");
+        if let Ok(entries) = fs::read_dir(&outbox_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let Some(id) = name
+                    .strip_suffix(".blob")
+                    .filter(|s| quick_drop::is_vault_drop_id(s))
+                else {
+                    continue;
+                };
+                if server_map.contains_key(id) {
+                    continue;
+                }
+                let old_enough = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|age| age >= Duration::from_secs(15))
+                    .unwrap_or(false);
+                if old_enough {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+
     for cancel_id in missing_blob_cancels {
         let _ = session
             .http_client()
@@ -2309,6 +2612,152 @@ async fn perform_drop_cycle(
         else {
             continue;
         };
+
+        // 3-vault. Silent Vault-to-Vault encrypted package transfer (Scheme A: X25519 Sealed Box).
+        // Zero drop history, zero `Library/Inbox/`, zero locked-state toasts, dedicated amber-gold ring track.
+        if meta.kind == "vault_pkg" {
+            let already_done = completed_silent_drops()
+                .lock()
+                .map(|set| set.contains(&rec.drop_id))
+                .unwrap_or(false);
+            if already_done {
+                ack_drop_on_server(session, &rec.drop_id).await;
+                continue;
+            }
+            // Device has never initialized a Vault: quietly opt out without pulling payload bytes.
+            if !vault::is_configured(&lib_root) {
+                cancel_drop_for_self_on_server(session, &rec.drop_id).await;
+                continue;
+            }
+            let unlocked_before = vault::is_unlocked();
+            // Upgrade safety: if this device has a v50 vault not yet unlocked once since upgrading,
+            // wait silently without ACKing or canceling until the user unlocks once to mint X25519 keys.
+            if !unlocked_before && !vault::has_inbox_public_key(&lib_root) {
+                continue;
+            }
+            let Some(sender_addr) = online_peer_addrs.get(&rec.from_device_id) else {
+                // Sender offline -> silently wait, NEVER insert a waiting card into `drop_items`!
+                continue;
+            };
+            let pkg_key_opt: Option<[u8; 32]> = meta.vault_pkg_key_b64.as_deref().and_then(|b64| {
+                let raw = URL_SAFE_NO_PAD.decode(b64.trim()).ok()?;
+                if raw.len() != 32 {
+                    return None;
+                }
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&raw);
+                Some(k)
+            });
+            let Some(mut pkg_key) = pkg_key_opt else {
+                cancel_drop_for_self_on_server(session, &rec.drop_id).await;
+                continue;
+            };
+
+            let expected_size = meta.size_bytes.max(rec.size_bytes);
+            let remote_rel = if meta.outbox_rel_path.is_empty() {
+                quick_drop::outbox_rel_path(&rec.drop_id)
+            } else {
+                meta.outbox_rel_path.clone()
+            };
+            let tmp_dir = lib_root.join(".aio_tmp");
+            let _ = fs::create_dir_all(&tmp_dir);
+            let tmp_dest = tmp_dir.join(format!("vdrop_{}.aiovpkg", rec.drop_id));
+
+            if let Ok(mut tr) = session.download_tracker.lock() {
+                tr.vault_active.insert(
+                    rec.drop_id.clone(),
+                    ActiveDropDownload {
+                        done_bytes: 0,
+                        total_bytes: expected_size,
+                        route_kind: String::new(),
+                    },
+                );
+            }
+            apply_download_tracker_to_status(&session.download_tracker);
+
+            let drop_id_cb = rec.drop_id.clone();
+            let dl_tracker_cb = session.download_tracker.clone();
+            let pull_res = p2p::pull_file_to_dest(
+                &session.endpoint,
+                &session.conn_pool,
+                sender_addr,
+                Some(cfg.relay_url.as_str()),
+                &lib_root,
+                &remote_rel,
+                &tmp_dest,
+                &meta.content_hash,
+                |done_bytes, total_bytes, _speed_bps, route_kind| {
+                    if let Ok(mut tr) = dl_tracker_cb.lock() {
+                        if let Some(slot) = tr.vault_active.get_mut(&drop_id_cb) {
+                            slot.done_bytes = done_bytes;
+                            if total_bytes > 0 {
+                                slot.total_bytes = total_bytes;
+                            }
+                            if !route_kind.is_empty() {
+                                slot.route_kind = route_kind.to_string();
+                            }
+                        }
+                    }
+                    apply_download_tracker_to_status(&dl_tracker_cb);
+                },
+            )
+            .await;
+
+            if let Ok(mut tr) = session.download_tracker.lock() {
+                tr.vault_active.remove(&rec.drop_id);
+            }
+            apply_download_tracker_to_status(&session.download_tracker);
+
+            match pull_res {
+                Ok(_) => {
+                    let lib_root_op = lib_root.clone();
+                    let tmp_dest_op = tmp_dest.clone();
+                    let key_op = pkg_key;
+                    let ingest_res = tokio::task::spawn_blocking(move || -> Result<bool> {
+                        if vault::is_unlocked() {
+                            vault::import_vault_package_file(&tmp_dest_op, &key_op)?;
+                            let _ = fs::remove_file(&tmp_dest_op);
+                            Ok(true) // imported live into unlocked vault
+                        } else {
+                            vault::seal_incoming_vault_package(&lib_root_op, &tmp_dest_op, &key_op)?;
+                            Ok(false) // sealed O(1) into inbox_sealed/ while locked
+                        }
+                    })
+                    .await;
+
+                    for b in &mut pkg_key {
+                        unsafe { std::ptr::write_volatile(b, 0) };
+                    }
+
+                    match ingest_res {
+                        Ok(Ok(imported_live)) => {
+                            if let Ok(mut set) = completed_silent_drops().lock() {
+                                set.insert(rec.drop_id.clone());
+                            }
+                            if imported_live {
+                                update_status(|s| {
+                                    s.vault_incoming_seq += 1;
+                                });
+                            }
+                            ack_drop_on_server(session, &rec.drop_id).await;
+                        }
+                        _ => {
+                            let _ = fs::remove_file(&tmp_dest);
+                        }
+                    }
+                }
+                Err(e) => {
+                    for b in &mut pkg_key {
+                        unsafe { std::ptr::write_volatile(b, 0) };
+                    }
+                    let _ = fs::remove_file(&tmp_dest);
+                    if is_permanent_missing_blob_error(&e.to_string()) {
+                        cancel_drop_for_self_on_server(session, &rec.drop_id).await;
+                    }
+                }
+            }
+            continue;
+        }
 
         let from_name = device_name_map
             .get(&rec.from_device_id)
@@ -4850,8 +5299,18 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    static TEST_STATUS_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+
+    fn test_status_guard() -> std::sync::MutexGuard<'static, ()> {
+        TEST_STATUS_MUTEX
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn upload_tracker_tracks_active_and_resets_cleanly() {
+        let _guard = test_status_guard();
         let tracker = Arc::new(Mutex::new(UploadTracker::default()));
         let peers = Arc::new(std::sync::RwLock::new(HashMap::from([(
             "node_phone".to_string(),
@@ -4935,6 +5394,148 @@ mod tests {
         assert!(is_permanent_missing_blob_error("发送端拒绝或未找到暂存文件: 文件不存在"));
         assert!(!is_permanent_missing_blob_error("连接对端超时"));
         assert!(!is_permanent_missing_blob_error("P2P/中继连接失败: reset"));
+    }
+
+    #[test]
+    fn simultaneous_normal_and_silent_vault_transfers_track_independently_with_zero_history_leak() {
+        let _guard = test_status_guard();
+        let up_tracker = Arc::new(Mutex::new(UploadTracker::default()));
+        let dl_tracker = Arc::new(Mutex::new(DownloadTracker::default()));
+        let peers = Arc::new(std::sync::RwLock::new(HashMap::from([(
+            "node_tablet".to_string(),
+            "Android Tablet".to_string(),
+        )])));
+
+        // Reset snapshot counters before test
+        update_status(|s| {
+            s.transfer_tasks.clear();
+            s.drop_items.clear();
+            s.active_upload_count = 0;
+            s.upload_done_bytes = 0;
+            s.upload_total_bytes = 0;
+            s.vault_active_upload_count = 0;
+            s.vault_upload_done_bytes = 0;
+            s.vault_upload_total_bytes = 0;
+            s.active_download_count = 0;
+            s.download_done_bytes = 0;
+            s.download_total_bytes = 0;
+            s.vault_active_download_count = 0;
+            s.vault_download_done_bytes = 0;
+            s.vault_download_total_bytes = 0;
+        });
+
+        // 1. Start simultaneous normal upload + silent vault upload (`vdrp_*`)
+        handle_upload_event(
+            p2p::UploadEvent::Started {
+                transfer_id: "up_norm_sim".into(),
+                remote_node_id: "node_tablet".into(),
+                rel_path: "Novels/PublicBook.epub".into(),
+                total_bytes: 2000,
+                resumed_offset: 500,
+                route_kind: "direct".into(),
+            },
+            &up_tracker,
+            &peers,
+        );
+        handle_upload_event(
+            p2p::UploadEvent::Started {
+                transfer_id: "up_vault_sim".into(),
+                remote_node_id: "node_tablet".into(),
+                rel_path: ".aio-transfer/outbox/vdrp_12345_abcd.blob".into(),
+                total_bytes: 5000,
+                resumed_offset: 1000,
+                route_kind: "relay".into(),
+            },
+            &up_tracker,
+            &peers,
+        );
+
+        // 2. Start simultaneous normal download + silent vault download
+        {
+            let mut tr = dl_tracker.lock().unwrap();
+            tr.lib_active_count = 1;
+            tr.lib_done_bytes = 300;
+            tr.lib_total_bytes = 1200;
+            tr.lib_route_kind = "direct".into();
+            tr.vault_active.insert(
+                "vdrp_99999_beef".into(),
+                ActiveDropDownload {
+                    done_bytes: 2500,
+                    total_bytes: 10000,
+                    route_kind: "relay".into(),
+                },
+            );
+        }
+        apply_download_tracker_to_status(&dl_tracker);
+
+        let st = get_status();
+        // Normal tracks remain isolated (route stays direct, not polluted by vault relay!)
+        assert_eq!(st.active_upload_count, 1);
+        assert_eq!(st.upload_done_bytes, 500);
+        assert_eq!(st.upload_total_bytes, 2000);
+        assert_eq!(st.upload_route_kind, "direct");
+        assert_eq!(st.active_download_count, 1);
+        assert_eq!(st.download_done_bytes, 300);
+        assert_eq!(st.download_total_bytes, 1200);
+        assert_eq!(st.download_route_kind, "direct");
+
+        // Silent vault tracks report their own exact independent bytes!
+        assert_eq!(st.vault_active_upload_count, 1);
+        assert_eq!(st.vault_upload_done_bytes, 1000);
+        assert_eq!(st.vault_upload_total_bytes, 5000);
+        assert_eq!(st.vault_active_download_count, 1);
+        assert_eq!(st.vault_download_done_bytes, 2500);
+        assert_eq!(st.vault_download_total_bytes, 10000);
+
+        // ZERO leakage into `transfer_tasks` or `drop_items`!
+        assert!(!st.transfer_tasks.iter().any(|t| t.item_id == "up_vault_sim"));
+        assert!(st.drop_items.is_empty());
+
+        // 3. Finish normal upload while silent vault upload keeps running -> vault keeps animating!
+        handle_upload_event(
+            p2p::UploadEvent::Finished {
+                transfer_id: "up_norm_sim".into(),
+                ok: true,
+                sent_bytes: 2000,
+                total_bytes: 2000,
+                route_kind: "direct".into(),
+                error: None,
+            },
+            &up_tracker,
+            &peers,
+        );
+        let st2 = get_status();
+        assert_eq!(st2.active_upload_count, 0);
+        assert_eq!(st2.vault_active_upload_count, 1);
+        assert_eq!(st2.vault_upload_done_bytes, 1000);
+
+        // 4. Finish silent vault upload & download -> everything returns cleanly to 0
+        handle_upload_event(
+            p2p::UploadEvent::Finished {
+                transfer_id: "up_vault_sim".into(),
+                ok: true,
+                sent_bytes: 5000,
+                total_bytes: 5000,
+                route_kind: "relay".into(),
+                error: None,
+            },
+            &up_tracker,
+            &peers,
+        );
+        {
+            let mut tr = dl_tracker.lock().unwrap();
+            tr.lib_active_count = 0;
+            tr.lib_done_bytes = 0;
+            tr.lib_total_bytes = 0;
+            tr.vault_active.clear();
+        }
+        apply_download_tracker_to_status(&dl_tracker);
+
+        let st3 = get_status();
+        assert_eq!(st3.vault_active_upload_count, 0);
+        assert_eq!(st3.vault_active_download_count, 0);
+        assert_eq!(st3.active_download_count, 0);
+        clear_completed_transfers();
     }
 
     #[test]

@@ -58,6 +58,10 @@ class _SyncRingButtonState extends State<SyncRingButton>
   double _toUpProgress = 0;
   double _fromDownProgress = 0;
   double _toDownProgress = 0;
+  double _fromVaultUpProgress = 0;
+  double _toVaultUpProgress = 0;
+  double _fromVaultDownProgress = 0;
+  double _toVaultDownProgress = 0;
   double _fromUpShare = 0.5;
   double _toUpShare = 0.5;
 
@@ -145,11 +149,15 @@ class _SyncRingButtonState extends State<SyncRingButton>
     final st = sync.status;
     final isUploading = sync.isEnabled && sync.isUploading;
     final isDownloading = sync.isEnabled && sync.isDownloading;
+    final isVaultUploading = sync.isEnabled && sync.isVaultUploading;
+    final isVaultDownloading = sync.isEnabled && sync.isVaultDownloading;
+    final hasAnyUpload = isUploading || isVaultUploading;
+    final hasAnyDownload = isDownloading || isVaultDownloading;
     final isReconnecting =
         sync.isEnabled && !sync.isOnline && (st.running || st.phase == 'connecting');
     final needsFlow = _tickerModeEnabled &&
         WindowChrome.isRenderActiveNotifier.value &&
-        (isUploading || isDownloading || isReconnecting);
+        (hasAnyUpload || hasAnyDownload || isReconnecting);
 
     if (needsFlow) {
       _setPacerSubscribed(true);
@@ -162,17 +170,21 @@ class _SyncRingButtonState extends State<SyncRingButton>
 
     final nextUpProg = isUploading ? sync.uploadProgress : 0.0;
     final nextDnProg = isDownloading ? sync.downloadProgress : 0.0;
+    final nextVaultUpProg = isVaultUploading ? sync.vaultUploadProgress : 0.0;
+    final nextVaultDnProg = isVaultDownloading ? sync.vaultDownloadProgress : 0.0;
 
-    final upVol = st.uploadTotalBytes.toDouble();
-    final dnVol = st.downloadTotalBytes.toDouble();
+    final upVol = (isUploading ? st.uploadTotalBytes.toDouble() : 0.0) +
+        (isVaultUploading ? st.vaultUploadTotalBytes.toDouble() : 0.0);
+    final dnVol = (isDownloading ? st.downloadTotalBytes.toDouble() : 0.0) +
+        (isVaultDownloading ? st.vaultDownloadTotalBytes.toDouble() : 0.0);
     final double nextUpShare;
-    if (isUploading && isDownloading) {
+    if (hasAnyUpload && hasAnyDownload) {
       final sum = upVol + dnVol;
       final raw = sum > 0 ? upVol / sum : 0.5;
       nextUpShare = raw.clamp(0.20, 0.80);
-    } else if (isUploading) {
+    } else if (hasAnyUpload) {
       nextUpShare = 1.0;
-    } else if (isDownloading) {
+    } else if (hasAnyDownload) {
       nextUpShare = 0.0;
     } else {
       nextUpShare = 0.5;
@@ -180,20 +192,28 @@ class _SyncRingButtonState extends State<SyncRingButton>
 
     final changed = (nextUpProg - _toUpProgress).abs() > 0.002 ||
         (nextDnProg - _toDownProgress).abs() > 0.002 ||
+        (nextVaultUpProg - _toVaultUpProgress).abs() > 0.002 ||
+        (nextVaultDnProg - _toVaultDownProgress).abs() > 0.002 ||
         (nextUpShare - _toUpShare).abs() > 0.002;
 
     if (immediate) {
       _fromUpProgress = _toUpProgress = nextUpProg;
       _fromDownProgress = _toDownProgress = nextDnProg;
+      _fromVaultUpProgress = _toVaultUpProgress = nextVaultUpProg;
+      _fromVaultDownProgress = _toVaultDownProgress = nextVaultDnProg;
       _fromUpShare = _toUpShare = nextUpShare;
       _morphCtrl.value = 1.0;
     } else if (changed) {
       final t = Curves.easeOutCubic.transform(_morphCtrl.value);
       _fromUpProgress = _lerp(_fromUpProgress, _toUpProgress, t);
       _fromDownProgress = _lerp(_fromDownProgress, _toDownProgress, t);
+      _fromVaultUpProgress = _lerp(_fromVaultUpProgress, _toVaultUpProgress, t);
+      _fromVaultDownProgress = _lerp(_fromVaultDownProgress, _toVaultDownProgress, t);
       _fromUpShare = _lerp(_fromUpShare, _toUpShare, t);
       _toUpProgress = nextUpProg;
       _toDownProgress = nextDnProg;
+      _toVaultUpProgress = nextVaultUpProg;
+      _toVaultDownProgress = nextVaultDnProg;
       _toUpShare = nextUpShare;
       _morphCtrl.forward(from: 0.0);
     }
@@ -256,7 +276,10 @@ class _SyncRingButtonState extends State<SyncRingButton>
     }
     final up = sync.isUploading;
     final dn = sync.isDownloading;
-    if (up || dn) {
+    final showVaultText = widget.appState.isVaultUnlocked;
+    final vUp = showVaultText && sync.isVaultUploading;
+    final vDn = showVaultText && sync.isVaultDownloading;
+    if (up || dn || vUp || vDn) {
       final parts = <String>[];
       if (up) {
         parts.add(
@@ -267,6 +290,12 @@ class _SyncRingButtonState extends State<SyncRingButton>
         parts.add(
           '下载 ${_fmtBytesShort(st.downloadDoneBytes)}/${_fmtBytesShort(st.downloadTotalBytes)} (${_routeLabel(st.downloadRouteKind)})',
         );
+      }
+      if (vUp) {
+        parts.add('静默上传 ${(sync.vaultUploadProgress * 100).round()}%');
+      }
+      if (vDn) {
+        parts.add('静默下载 ${(sync.vaultDownloadProgress * 100).round()}%');
       }
       return parts.join(' · ');
     }
@@ -293,6 +322,8 @@ class _SyncRingButtonState extends State<SyncRingButton>
     final cloudOnline = cloudEnabled && sync.isOnline;
     final isUploading = cloudEnabled && sync.isUploading;
     final isDownloading = cloudEnabled && sync.isDownloading;
+    final isVaultUploading = cloudEnabled && sync.isVaultUploading;
+    final isVaultDownloading = cloudEnabled && sync.isVaultDownloading;
     final isReconnecting =
         cloudEnabled && !cloudOnline && (st.running || st.phase == 'connecting');
     final deviceDots =
@@ -317,6 +348,10 @@ class _SyncRingButtonState extends State<SyncRingButton>
                   final mt = Curves.easeOutCubic.transform(_morphCtrl.value);
                   final upProg = _lerp(_fromUpProgress, _toUpProgress, mt);
                   final dnProg = _lerp(_fromDownProgress, _toDownProgress, mt);
+                  final vUpProg =
+                      _lerp(_fromVaultUpProgress, _toVaultUpProgress, mt);
+                  final vDnProg =
+                      _lerp(_fromVaultDownProgress, _toVaultDownProgress, mt);
                   final upShare = _lerp(_fromUpShare, _toUpShare, mt);
 
                   return CustomPaint(
@@ -331,8 +366,12 @@ class _SyncRingButtonState extends State<SyncRingButton>
                       isReconnecting: isReconnecting,
                       isUploading: isUploading,
                       isDownloading: isDownloading,
+                      isVaultUploading: isVaultUploading,
+                      isVaultDownloading: isVaultDownloading,
                       uploadProgress: upProg,
                       downloadProgress: dnProg,
+                      vaultUploadProgress: vUpProg,
+                      vaultDownloadProgress: vDnProg,
                       uploadShare: upShare,
                       uploadRouteKind: st.uploadRouteKind,
                       downloadRouteKind: st.downloadRouteKind,
@@ -439,8 +478,12 @@ class _SyncRingPainter extends CustomPainter {
   final bool isReconnecting;
   final bool isUploading;
   final bool isDownloading;
+  final bool isVaultUploading;
+  final bool isVaultDownloading;
   final double uploadProgress;
   final double downloadProgress;
+  final double vaultUploadProgress;
+  final double vaultDownloadProgress;
   final double uploadShare;
   final String uploadRouteKind;
   final String downloadRouteKind;
@@ -456,8 +499,12 @@ class _SyncRingPainter extends CustomPainter {
     required this.isReconnecting,
     required this.isUploading,
     required this.isDownloading,
+    required this.isVaultUploading,
+    required this.isVaultDownloading,
     required this.uploadProgress,
     required this.downloadProgress,
+    required this.vaultUploadProgress,
+    required this.vaultDownloadProgress,
     required this.uploadShare,
     required this.uploadRouteKind,
     required this.downloadRouteKind,
@@ -472,12 +519,19 @@ class _SyncRingPainter extends CustomPainter {
   Color get _blueColor => const Color(0xFF0A84FF);
   Color get _probingColor =>
       isDark ? const Color(0xFF64D2FF) : const Color(0xFF32ADE6);
+  Color get _vaultAmberColor =>
+      isDark ? const Color(0xFFFFB340) : const Color(0xFFD97706);
   Color get _redColor =>
       isDark ? const Color(0xFFFF453A) : const Color(0xFFFF3B30);
   Color get _grayCenterColor =>
       isDark ? const Color(0xFF8E8E93) : const Color(0xFF98989D);
   Color get _grayDotColor =>
       isDark ? const Color(0xFF5A5A60) : const Color(0xFFBCBCC2);
+
+  bool get _hasAnyUpload => isUploading || isVaultUploading;
+  bool get _hasAnyDownload => isDownloading || isVaultDownloading;
+  bool get _hasSameDirConcurrent =>
+      (isUploading && isVaultUploading) || (isDownloading && isVaultDownloading);
 
   Color _routeColor(String kind) {
     if (kind == 'direct') return _greenColor;
@@ -526,9 +580,10 @@ class _SyncRingPainter extends CustomPainter {
     // Dynamically reaches up to meet the outermost dots with the exact same visual clear gap.
     _drawBottomProgressArc(canvas, center, radius, ringStroke, geom);
 
-    // 3. CENTER ZONE: Animated transfer arrows OR live status dot
-    if (isUploading || isDownloading) {
-      _drawAnimatedArrows(canvas, center, radius - ringStroke - 1.6);
+    // 3. CENTER ZONE: Animated transfer arrows / amber double-chevrons OR live status dot
+    if (_hasAnyUpload || _hasAnyDownload) {
+      final clipInset = _hasSameDirConcurrent ? 3.8 : 1.6;
+      _drawAnimatedArrows(canvas, center, radius - ringStroke - clipInset);
     } else if (cloudOnline) {
       _drawCenterDot(
         canvas,
@@ -584,6 +639,87 @@ class _SyncRingPainter extends CustomPainter {
     }
   }
 
+  void _drawDirectionalSegment({
+    required Canvas canvas,
+    required Rect outerRect,
+    required Rect innerRect,
+    required double startDeg,
+    required double spanDeg,
+    required double outerStroke,
+    required double innerStroke,
+    required Paint trackPaint,
+    required bool hasNormal,
+    required double normalProgress,
+    required Color normalColor,
+    required bool hasVault,
+    required double vaultProgress,
+    required double minFill,
+  }) {
+    canvas.drawArc(
+      outerRect,
+      _deg(startDeg),
+      _deg(-spanDeg),
+      false,
+      trackPaint,
+    );
+
+    if (hasNormal) {
+      final fill = normalProgress.clamp(minFill, 1.0);
+      canvas.drawArc(
+        outerRect,
+        _deg(startDeg),
+        _deg(-spanDeg * fill),
+        false,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = outerStroke
+          ..strokeCap = StrokeCap.round
+          ..color = normalColor,
+      );
+      if (hasVault) {
+        // Same-direction simultaneous normal + silent vault transfer:
+        // draw a crisp concentric inner amber-gold micro-arc in parallel!
+        canvas.drawArc(
+          innerRect,
+          _deg(startDeg),
+          _deg(-spanDeg),
+          false,
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = innerStroke
+            ..strokeCap = StrokeCap.round
+            ..color = _vaultAmberColor.withValues(alpha: isDark ? 0.22 : 0.20),
+        );
+        final vFill = vaultProgress.clamp(0.08, 1.0);
+        canvas.drawArc(
+          innerRect,
+          _deg(startDeg),
+          _deg(-spanDeg * vFill),
+          false,
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = innerStroke
+            ..strokeCap = StrokeCap.round
+            ..color = _vaultAmberColor,
+        );
+      }
+    } else if (hasVault) {
+      // Pure silent vault transfer on this direction: warm amber-gold outer arc!
+      final vFill = vaultProgress.clamp(minFill, 1.0);
+      canvas.drawArc(
+        outerRect,
+        _deg(startDeg),
+        _deg(-spanDeg * vFill),
+        false,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = outerStroke
+          ..strokeCap = StrokeCap.round
+          ..color = _vaultAmberColor,
+      );
+    }
+  }
+
   void _drawBottomProgressArc(
     Canvas canvas,
     Offset center,
@@ -595,6 +731,9 @@ class _SyncRingPainter extends CustomPainter {
     final sweepMag = geom.arcSweepMagnitudeDeg;
     final totalSweepDeg = -sweepMag;
     final rect = Rect.fromCircle(center: center, radius: radius);
+    final innerStroke = (strokeWidth * 0.64).clamp(1.3, 1.65);
+    final innerRadius = math.max(6.0, radius - strokeWidth - 1.4);
+    final innerRect = Rect.fromCircle(center: center, radius: innerRadius);
 
     final trackPaint = Paint()
       ..style = PaintingStyle.stroke
@@ -603,7 +742,7 @@ class _SyncRingPainter extends CustomPainter {
       ..color = trackColor;
 
     // Disconnected state: subtle bottom track + gentle red sweep while reconnecting
-    if (!cloudOnline && !isUploading && !isDownloading) {
+    if (!cloudOnline && !_hasAnyUpload && !_hasAnyDownload) {
       canvas.drawArc(
         rect,
         _deg(startDeg),
@@ -633,7 +772,7 @@ class _SyncRingPainter extends CustomPainter {
     }
 
     // Idle online state: clean quiet bottom arc
-    if (!isUploading && !isDownloading) {
+    if (!_hasAnyUpload && !_hasAnyDownload) {
       canvas.drawArc(
         rect,
         _deg(startDeg),
@@ -644,34 +783,48 @@ class _SyncRingPainter extends CustomPainter {
       return;
     }
 
-    // Active single-direction transfer: one continuous bottom arc
-    if (isUploading != isDownloading) {
-      canvas.drawArc(
-        rect,
-        _deg(startDeg),
-        _deg(totalSweepDeg),
-        false,
-        trackPaint,
-      );
-      final prog = (isUploading ? uploadProgress : downloadProgress).clamp(0.05, 1.0);
-      final routeColor =
-          _routeColor(isUploading ? uploadRouteKind : downloadRouteKind);
-      canvas.drawArc(
-        rect,
-        _deg(startDeg),
-        _deg(totalSweepDeg * prog),
-        false,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = strokeWidth
-          ..strokeCap = StrokeCap.round
-          ..color = routeColor,
-      );
+    // Active single-direction transfer (normal, pure vault, or same-direction concurrent)
+    if (_hasAnyUpload != _hasAnyDownload) {
+      if (_hasAnyUpload) {
+        _drawDirectionalSegment(
+          canvas: canvas,
+          outerRect: rect,
+          innerRect: innerRect,
+          startDeg: startDeg,
+          spanDeg: sweepMag,
+          outerStroke: strokeWidth,
+          innerStroke: innerStroke,
+          trackPaint: trackPaint,
+          hasNormal: isUploading,
+          normalProgress: uploadProgress,
+          normalColor: _routeColor(uploadRouteKind),
+          hasVault: isVaultUploading,
+          vaultProgress: vaultUploadProgress,
+          minFill: 0.05,
+        );
+      } else {
+        _drawDirectionalSegment(
+          canvas: canvas,
+          outerRect: rect,
+          innerRect: innerRect,
+          startDeg: startDeg,
+          spanDeg: sweepMag,
+          outerStroke: strokeWidth,
+          innerStroke: innerStroke,
+          trackPaint: trackPaint,
+          hasNormal: isDownloading,
+          normalProgress: downloadProgress,
+          normalColor: _routeColor(downloadRouteKind),
+          hasVault: isVaultDownloading,
+          vaultProgress: vaultDownloadProgress,
+          minFill: 0.05,
+        );
+      }
       return;
     }
 
     // Active bidirectional transfer: two proportional segments separated by the same visual clear gap
-    // Left = Upload (↑), Right = Download (↓)
+    // Left = Upload (↑ / ⌃), Right = Download (↓ / ⌄)
     final gapDeg = geom.arcSplitGapDeg;
     final usableDeg = math.max(20.0, sweepMag - gapDeg);
     final upSpanDeg = usableDeg * uploadShare;
@@ -680,46 +833,38 @@ class _SyncRingPainter extends CustomPainter {
     final upStartDeg = startDeg;
     final dnStartDeg = startDeg - upSpanDeg - gapDeg;
 
-    // Upload trough + progress fill (Left segment)
-    canvas.drawArc(
-      rect,
-      _deg(upStartDeg),
-      _deg(-upSpanDeg),
-      false,
-      trackPaint,
-    );
-    final upFill = uploadProgress.clamp(0.08, 1.0);
-    canvas.drawArc(
-      rect,
-      _deg(upStartDeg),
-      _deg(-upSpanDeg * upFill),
-      false,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = strokeWidth
-        ..strokeCap = StrokeCap.round
-        ..color = _routeColor(uploadRouteKind),
+    _drawDirectionalSegment(
+      canvas: canvas,
+      outerRect: rect,
+      innerRect: innerRect,
+      startDeg: upStartDeg,
+      spanDeg: upSpanDeg,
+      outerStroke: strokeWidth,
+      innerStroke: innerStroke,
+      trackPaint: trackPaint,
+      hasNormal: isUploading,
+      normalProgress: uploadProgress,
+      normalColor: _routeColor(uploadRouteKind),
+      hasVault: isVaultUploading,
+      vaultProgress: vaultUploadProgress,
+      minFill: 0.08,
     );
 
-    // Download trough + progress fill (Right segment)
-    canvas.drawArc(
-      rect,
-      _deg(dnStartDeg),
-      _deg(-dnSpanDeg),
-      false,
-      trackPaint,
-    );
-    final dnFill = downloadProgress.clamp(0.08, 1.0);
-    canvas.drawArc(
-      rect,
-      _deg(dnStartDeg),
-      _deg(-dnSpanDeg * dnFill),
-      false,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = strokeWidth
-        ..strokeCap = StrokeCap.round
-        ..color = _routeColor(downloadRouteKind),
+    _drawDirectionalSegment(
+      canvas: canvas,
+      outerRect: rect,
+      innerRect: innerRect,
+      startDeg: dnStartDeg,
+      spanDeg: dnSpanDeg,
+      outerStroke: strokeWidth,
+      innerStroke: innerStroke,
+      trackPaint: trackPaint,
+      hasNormal: isDownloading,
+      normalProgress: downloadProgress,
+      normalColor: _routeColor(downloadRouteKind),
+      hasVault: isVaultDownloading,
+      vaultProgress: vaultDownloadProgress,
+      minFill: 0.08,
     );
   }
 
@@ -741,65 +886,181 @@ class _SyncRingPainter extends CustomPainter {
   }
 
   void _drawAnimatedArrows(Canvas canvas, Offset center, double clipRadius) {
+    final safeClip = math.max(5.5, clipRadius);
     canvas.save();
     canvas.clipPath(
-      Path()..addOval(Rect.fromCircle(center: center, radius: clipRadius)),
+      Path()..addOval(Rect.fromCircle(center: center, radius: safeClip)),
     );
 
-    final travel = clipRadius * 1.45;
-    final dual = isUploading && isDownloading;
-    final arrowHalfHeight = dual ? clipRadius * 0.36 : clipRadius * 0.42;
-    final arrowWing = dual ? clipRadius * 0.22 : clipRadius * 0.28;
-    final strokeW = dual ? 1.75 : 2.0;
+    final travel = safeClip * 1.45;
+    final dual = _hasAnyUpload && _hasAnyDownload;
+    final arrowHalfHeight = dual ? safeClip * 0.36 : safeClip * 0.42;
+    final arrowWing = dual ? safeClip * 0.22 : safeClip * 0.28;
+    final strokeW = dual ? 1.7 : 1.95;
 
     if (dual) {
-      // Left: Upload ↑ (glides upward), Right: Download ↓ (glides downward)
-      final xOffset = clipRadius * 0.31;
-      _drawConveyorArrow(
+      // Left: Upload (↑ normal / ⌃ vault), Right: Download (↓ normal / ⌄ vault)
+      final xOffset = safeClip * 0.31;
+      _drawDirectionGlyph(
         canvas,
         Offset(center.dx - xOffset, center.dy),
         upward: true,
+        hasNormal: isUploading,
+        normalColor: _routeColor(uploadRouteKind),
+        hasVault: isVaultUploading,
         travel: travel,
         halfH: arrowHalfHeight,
         wing: arrowWing,
         strokeWidth: strokeW,
-        color: _routeColor(uploadRouteKind),
+        haloRadius: safeClip * 0.40,
       );
-      _drawConveyorArrow(
+      _drawDirectionGlyph(
         canvas,
         Offset(center.dx + xOffset, center.dy),
         upward: false,
+        hasNormal: isDownloading,
+        normalColor: _routeColor(downloadRouteKind),
+        hasVault: isVaultDownloading,
         travel: travel,
         halfH: arrowHalfHeight,
         wing: arrowWing,
         strokeWidth: strokeW,
-        color: _routeColor(downloadRouteKind),
+        haloRadius: safeClip * 0.40,
       );
-    } else if (isUploading) {
-      _drawConveyorArrow(
+    } else if (_hasAnyUpload) {
+      _drawDirectionGlyph(
         canvas,
         center,
         upward: true,
+        hasNormal: isUploading,
+        normalColor: _routeColor(uploadRouteKind),
+        hasVault: isVaultUploading,
         travel: travel,
         halfH: arrowHalfHeight,
         wing: arrowWing,
         strokeWidth: strokeW,
-        color: _routeColor(uploadRouteKind),
+        haloRadius: safeClip * 0.56,
       );
     } else {
-      _drawConveyorArrow(
+      _drawDirectionGlyph(
         canvas,
         center,
         upward: false,
+        hasNormal: isDownloading,
+        normalColor: _routeColor(downloadRouteKind),
+        hasVault: isVaultDownloading,
         travel: travel,
         halfH: arrowHalfHeight,
         wing: arrowWing,
         strokeWidth: strokeW,
-        color: _routeColor(downloadRouteKind),
+        haloRadius: safeClip * 0.56,
       );
     }
 
     canvas.restore();
+  }
+
+  void _drawDirectionGlyph(
+    Canvas canvas,
+    Offset origin, {
+    required bool upward,
+    required bool hasNormal,
+    required Color normalColor,
+    required bool hasVault,
+    required double travel,
+    required double halfH,
+    required double wing,
+    required double strokeWidth,
+    required double haloRadius,
+  }) {
+    if (hasNormal && hasVault) {
+      // Same-direction concurrent: gentle amber breathing core halo behind normal arrow
+      final breath = 0.5 + 0.5 * math.sin(flowPhase * math.pi * 2);
+      canvas.drawCircle(
+        origin,
+        haloRadius * (0.90 + 0.12 * breath),
+        Paint()
+          ..color = _vaultAmberColor.withValues(
+            alpha: (isDark ? 0.16 : 0.14) + 0.14 * breath,
+          ),
+      );
+      _drawConveyorArrow(
+        canvas,
+        origin,
+        upward: upward,
+        travel: travel,
+        halfH: halfH,
+        wing: wing,
+        strokeWidth: strokeWidth,
+        color: normalColor,
+      );
+    } else if (hasNormal) {
+      _drawConveyorArrow(
+        canvas,
+        origin,
+        upward: upward,
+        travel: travel,
+        halfH: halfH,
+        wing: wing,
+        strokeWidth: strokeWidth,
+        color: normalColor,
+      );
+    } else if (hasVault) {
+      _drawConveyorDoubleChevron(
+        canvas,
+        origin,
+        upward: upward,
+        travel: travel,
+        wing: wing * 1.06,
+        strokeWidth: strokeWidth * 0.94,
+        color: _vaultAmberColor,
+      );
+    }
+  }
+
+  /// Draws a bespoke warm amber-gold double-chevron (`⌃` / `⌄`) conveyor animation
+  /// reserved exclusively for silent Vault transfers so the owner can tell at a glance
+  /// that a silent encrypted transfer is running (never mistaken for a stuck sync bug).
+  void _drawConveyorDoubleChevron(
+    Canvas canvas,
+    Offset origin, {
+    required bool upward,
+    required double travel,
+    required double wing,
+    required double strokeWidth,
+    required Color color,
+  }) {
+    final dir = upward ? -1.0 : 1.0;
+    final breath = 0.80 + 0.20 * (0.5 + 0.5 * math.sin(flowPhase * math.pi * 2));
+    final pairGap = wing * 0.96;
+
+    for (final offsetPhase in [flowPhase, flowPhase - 1.0]) {
+      final norm = offsetPhase + 0.5;
+      final dy = (norm - 0.5) * travel * dir;
+      final distRatio = (dy.abs() / (travel * 0.65)).clamp(0.0, 1.0);
+      final baseAlpha = (1.0 - distRatio * distRatio).clamp(0.0, 1.0) * breath;
+      if (baseAlpha <= 0.02) continue;
+
+      final leadTipY = origin.dy + dy + (upward ? -pairGap * 0.5 : pairGap * 0.5);
+      final trailTipY = leadTipY - dir * pairGap;
+
+      for (final (tipY, mult) in [(leadTipY, 1.0), (trailTipY, 0.56)]) {
+        final wingY = upward ? tipY + wing : tipY - wing;
+        final path = Path()
+          ..moveTo(origin.dx - wing, wingY)
+          ..lineTo(origin.dx, tipY)
+          ..lineTo(origin.dx + wing, wingY);
+        canvas.drawPath(
+          path,
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = strokeWidth
+            ..strokeCap = StrokeCap.round
+            ..strokeJoin = StrokeJoin.round
+            ..color = color.withValues(alpha: (baseAlpha * mult).clamp(0.0, 1.0)),
+        );
+      }
+    }
   }
 
   /// Draws a seamless dual-phase conveyor arrow gliding smoothly inside the clipped center.
@@ -855,8 +1116,12 @@ class _SyncRingPainter extends CustomPainter {
         old.isReconnecting != isReconnecting ||
         old.isUploading != isUploading ||
         old.isDownloading != isDownloading ||
+        old.isVaultUploading != isVaultUploading ||
+        old.isVaultDownloading != isVaultDownloading ||
         old.uploadProgress != uploadProgress ||
         old.downloadProgress != downloadProgress ||
+        old.vaultUploadProgress != vaultUploadProgress ||
+        old.vaultDownloadProgress != vaultDownloadProgress ||
         old.uploadShare != uploadShare ||
         old.uploadRouteKind != uploadRouteKind ||
         old.downloadRouteKind != downloadRouteKind ||

@@ -126,6 +126,16 @@ pub struct SyncStatusSnapshot {
     pub upload_total_bytes: u64,
     /// "direct" | "relay" | ""
     pub upload_route_kind: String,
+    /// Incremented ONLY when a silent vault package is imported directly into an UNLOCKED vault.
+    pub vault_incoming_seq: u64,
+    /// Separate silent vault transfer progress tracks (drives amber-gold SyncRingButton animation
+    /// independently from normal library sync & Quick Drop for full simultaneous transfer support).
+    pub vault_active_download_count: u32,
+    pub vault_active_upload_count: u32,
+    pub vault_download_done_bytes: u64,
+    pub vault_download_total_bytes: u64,
+    pub vault_upload_done_bytes: u64,
+    pub vault_upload_total_bytes: u64,
 }
 
 impl Default for SyncStatusSnapshot {
@@ -156,6 +166,13 @@ impl Default for SyncStatusSnapshot {
             upload_done_bytes: 0,
             upload_total_bytes: 0,
             upload_route_kind: String::new(),
+            vault_incoming_seq: 0,
+            vault_active_download_count: 0,
+            vault_active_upload_count: 0,
+            vault_download_done_bytes: 0,
+            vault_download_total_bytes: 0,
+            vault_upload_done_bytes: 0,
+            vault_upload_total_bytes: 0,
         }
     }
 }
@@ -289,6 +306,16 @@ pub fn sync_drop_send_files(
     abs_paths: Vec<String>,
 ) -> Result<Vec<DropTransferItem>> {
     manager::drop_send_files(target_device_ids, abs_paths)
+}
+
+/// Silently packages an unlocked Vault item with a per-transfer encryption key and dispatches it
+/// directly to explicitly chosen paired device(s) without touching drop history or public library.
+pub fn sync_vault_drop_send(
+    category: String,
+    item_id: String,
+    target_device_ids: Vec<String>,
+) -> Result<bool> {
+    manager::vault_drop_send(category, item_id, target_device_ids)
 }
 
 /// Cancels a pending Quick Drop on the coordinator and immediately cleans its local outbox blob.
