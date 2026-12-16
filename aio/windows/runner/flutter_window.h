@@ -40,7 +40,7 @@ class FlutterWindow : public Win32Window {
  private:
   void StartFramePacerThreadLocked();
   void StopFramePacerThread();
-  void SetFramePacerActive(bool active);
+  bool SetFramePacerActive(bool active);
   void FramePacerLoop();
 
   flutter::DartProject project_;

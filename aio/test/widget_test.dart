@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -1734,6 +1735,39 @@ void main() {
     expect(AioFramePacer.instance.isFallbackTickerActiveForTest, false);
 
     AioFramePacer.instance.resetForTest();
+  });
+
+  testWidgets('AioFramePacer watchdog falls back to Ticker if native runner never delivers ticks',
+      (tester) async {
+    const channel = MethodChannel('com.aio.media.aio/window_chrome');
+    AioFramePacer.instance.resetForTest();
+    WindowChrome.isRenderActiveNotifier.value = true;
+
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'setFramePacerActive') return true;
+      return null;
+    });
+    addTearDown(() {
+      AioFramePacer.instance.resetForTest();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    void noop(int _) {}
+    AioFramePacer.instance.addListener(noop);
+    await tester.pump();
+
+    expect(AioFramePacer.instance.isNativeActiveForTest, isTrue);
+    expect(AioFramePacer.instance.isFallbackTickerActiveForTest, isFalse);
+
+    // Advance past the 1200ms watchdog without delivering any native ticks
+    await tester.pump(const Duration(milliseconds: 1300));
+    expect(AioFramePacer.instance.isNativeActiveForTest, isFalse);
+    expect(AioFramePacer.instance.isFallbackTickerActiveForTest, isTrue);
+
+    AioFramePacer.instance.removeListener(noop);
+    expect(AioFramePacer.instance.isFallbackTickerActiveForTest, isFalse);
   });
 
   testWidgets('DesktopEdgeTurnArrows stay hidden until hovered and fire left/right turn callbacks',

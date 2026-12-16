@@ -400,16 +400,17 @@ void FlutterWindow::StopFramePacerThread() {
   pacer_tick_pending_.store(false, std::memory_order_relaxed);
 }
 
-void FlutterWindow::SetFramePacerActive(bool active) {
+bool FlutterWindow::SetFramePacerActive(bool active) {
   {
     std::lock_guard<std::mutex> lock(pacer_mutex_);
-    if (pacer_stop_) return;
+    if (pacer_stop_) return false;
     pacer_active_ = active;
     if (active) {
       StartFramePacerThreadLocked();
     }
   }
   pacer_cv_.notify_one();
+  return true;
 }
 
 void FlutterWindow::FramePacerLoop() {
@@ -515,6 +516,15 @@ bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
     return false;
   }
+
+  // Win32Window::Create() invokes Destroy() -> OnDestroy() before creating the
+  // window, which sets pacer_stop_ = true. Always re-arm the pacer cleanly here.
+  {
+    std::lock_guard<std::mutex> lock(pacer_mutex_);
+    pacer_stop_ = false;
+    pacer_active_ = false;
+  }
+  pacer_tick_pending_.store(false, std::memory_order_release);
 
   RECT frame = GetClientArea();
 
@@ -694,8 +704,8 @@ bool FlutterWindow::OnCreate() {
           if (const auto* b = std::get_if<bool>(call.arguments())) {
             active = *b;
           }
-          this->SetFramePacerActive(active);
-          result->Success(flutter::EncodableValue(true));
+          bool ok = this->SetFramePacerActive(active);
+          result->Success(flutter::EncodableValue(ok));
         } else if (call.method_name() == "sealVaultSession") {
           if (const auto* bytes =
                   std::get_if<std::vector<uint8_t>>(call.arguments())) {

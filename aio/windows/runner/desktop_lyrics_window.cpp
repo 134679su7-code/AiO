@@ -460,7 +460,6 @@ void DesktopLyricsWindow::RenderLayered() {
 
     const float active_pt =
         (size_level_ <= 0 ? 22.0f : (size_level_ >= 2 ? 31.0f : 26.5f)) * scale;
-    const float preview_pt = active_pt * 0.82f;
     const float trans_pt =
         (size_level_ <= 0 ? 14.5f : (size_level_ >= 2 ? 20.0f : 17.0f)) * scale;
     const float pad_x = (staggered_align_ ? 34.0f : 22.0f) * scale;
@@ -473,30 +472,28 @@ void DesktopLyricsWindow::RenderLayered() {
 
     const Gdiplus::Color active_base(255, 250, 252, 255);
     const Gdiplus::Color active_hi(255, 74, 188, 255);
-    const Gdiplus::Color preview_base(215, 218, 224, 236);
+    const Gdiplus::Color preview_base(195, 206, 214, 228);
     const Gdiplus::Color trans_base(235, 216, 234, 250);
     const Gdiplus::Color trans_hi(255, 112, 208, 255);
 
     if (staggered_align_ && has_bottom) {
-      // Classic monolingual alternating dual-line desktop lyrics (top-left / bottom-right)
+      // Classic monolingual alternating dual-line desktop lyrics (top-left / bottom-right).
+      // Keep identical font size, weight, and outline on both lines so glyphs never shift
+      // position when the active line transitions from preview to singing.
       float half_h = text_avail_h * 0.5f;
       bool top_active = (active_slot_ == 0);
       DrawKaraokeOutlinedText(
-          g, primary_, family,
-          top_active ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular,
-          top_active ? active_pt : preview_pt,
+          g, primary_, family, Gdiplus::FontStyleBold, active_pt,
           Gdiplus::RectF(pad_x, text_top, w - pad_x * 2.0f, half_h),
           Gdiplus::StringAlignmentNear,
           top_active ? active_base : preview_base, active_hi,
-          top_active ? sweep : 0.0f, (top_active ? 3.0f : 2.4f) * scale);
+          top_active ? sweep : 0.0f, 3.0f * scale);
       DrawKaraokeOutlinedText(
-          g, secondary_, family,
-          !top_active ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular,
-          !top_active ? active_pt : preview_pt,
+          g, secondary_, family, Gdiplus::FontStyleBold, active_pt,
           Gdiplus::RectF(pad_x, text_top + half_h, w - pad_x * 2.0f, half_h),
           Gdiplus::StringAlignmentFar,
           !top_active ? active_base : preview_base, active_hi,
-          !top_active ? sweep : 0.0f, (!top_active ? 3.0f : 2.4f) * scale);
+          !top_active ? sweep : 0.0f, 3.0f * scale);
     } else if (has_bottom) {
       // Centered bilingual pair (top original + bottom translation) or title + artist
       float prim_h = text_avail_h * 0.58f;

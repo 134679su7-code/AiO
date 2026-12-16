@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -32,11 +33,14 @@ class AioFramePacer {
   static final AioFramePacer instance = AioFramePacer._();
 
   static const int _minFallbackIntervalUs = 14500;
+  static const Duration _nativeWatchdogTimeout = Duration(milliseconds: 1200);
 
   final Set<AioFrameTickCallback> _listeners = <AioFrameTickCallback>{};
   bool _nativeHandlerAttached = false;
   bool _nativeRequested = false;
   bool _nativeConfirmed = false;
+  bool _nativeTickSeen = false;
+  Timer? _nativeWatchdog;
   int _syncGen = 0;
 
   Ticker? _fallbackTicker;
@@ -72,11 +76,33 @@ class AioFramePacer {
     WindowChrome.setFramePacerTickHandler(_dispatchTick);
   }
 
+  void _cancelWatchdog() {
+    _nativeWatchdog?.cancel();
+    _nativeWatchdog = null;
+  }
+
+  void _armNativeWatchdog(int gen) {
+    _cancelWatchdog();
+    _nativeTickSeen = false;
+    _nativeWatchdog = Timer(_nativeWatchdogTimeout, () {
+      _nativeWatchdog = null;
+      if (gen != _syncGen || !_shouldRun || _nativeTickSeen) return;
+      // Native runner failed to deliver any VBlank ticks within 350ms:
+      // seamlessly fall back to the shared 60 FPS gated Ticker so animations
+      // can NEVER silently stall.
+      _nativeRequested = false;
+      _nativeConfirmed = false;
+      WindowChrome.setFramePacerActive(false);
+      _startFallbackTicker();
+    });
+  }
+
   void _syncRunningState() {
     final wantRun = _shouldRun;
 
     if (!wantRun) {
       _syncGen++;
+      _cancelWatchdog();
       _stopFallbackTicker();
       if (_nativeRequested || _nativeConfirmed) {
         _nativeRequested = false;
@@ -101,6 +127,7 @@ class AioFramePacer {
         if (ok) {
           _stopFallbackTicker();
           _nativeConfirmed = true;
+          _armNativeWatchdog(gen);
         } else {
           // Headless flutter test environment on Windows host (no native runner)
           _nativeRequested = false;
@@ -144,6 +171,10 @@ class AioFramePacer {
 
   void _dispatchTick(int timestampUs) {
     if (!_shouldRun) return;
+    if (_nativeConfirmed && !_nativeTickSeen) {
+      _nativeTickSeen = true;
+      _cancelWatchdog();
+    }
     final snapshot = List<AioFrameTickCallback>.of(_listeners);
     for (final cb in snapshot) {
       if (_listeners.contains(cb)) {
@@ -161,6 +192,8 @@ class AioFramePacer {
   void resetForTest() {
     _listeners.clear();
     _syncGen++;
+    _cancelWatchdog();
+    _nativeTickSeen = false;
     _stopFallbackTicker();
     _fallbackTicker?.dispose();
     _fallbackTicker = null;

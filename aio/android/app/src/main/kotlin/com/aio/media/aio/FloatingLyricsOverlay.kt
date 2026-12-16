@@ -134,7 +134,6 @@ class FloatingLyricsOverlay(
                 2 -> 24f
                 else -> 20.5f
             }
-            val previewSp = activeSp * 0.82f
             val transSp = when (clampedSize) {
                 0 -> 12.5f
                 2 -> 16.5f
@@ -143,7 +142,7 @@ class FloatingLyricsOverlay(
 
             val activeBaseColor = Color.rgb(250, 252, 255)
             val activeHiColor = Color.rgb(74, 188, 255)
-            val previewColor = Color.argb(218, 218, 224, 236)
+            val previewColor = Color.argb(195, 206, 214, 228)
             val transBaseColor = Color.argb(236, 216, 234, 250)
             val transHiColor = Color.rgb(112, 208, 255)
 
@@ -153,30 +152,28 @@ class FloatingLyricsOverlay(
 
             if (staggeredAlign && hasBottom) {
                 val topActive = (this.activeSlot == 0)
+                val boldTypeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                val outlinePx = dp(3.2f).toFloat()
+                // Keep identical font size, weight, and outline on both lines so glyphs
+                // never jump horizontally or vertically when transitioning active lines.
                 topView?.apply {
                     text = primary
                     gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, if (topActive) activeSp else previewSp)
-                    typeface = Typeface.create(
-                        if (topActive) "sans-serif-medium" else "sans-serif",
-                        if (topActive) Typeface.BOLD else Typeface.NORMAL
-                    )
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, activeSp)
+                    typeface = boldTypeface
                     baseFillColor = if (topActive) activeBaseColor else previewColor
                     highlightFillColor = activeHiColor
-                    outlineWidthPx = dp(if (topActive) 3.2f else 2.5f).toFloat()
+                    outlineWidthPx = outlinePx
                 }
                 botView?.apply {
                     text = secondary
                     visibility = View.VISIBLE
                     gravity = Gravity.END or Gravity.CENTER_VERTICAL
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, if (!topActive) activeSp else previewSp)
-                    typeface = Typeface.create(
-                        if (!topActive) "sans-serif-medium" else "sans-serif",
-                        if (!topActive) Typeface.BOLD else Typeface.NORMAL
-                    )
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, activeSp)
+                    typeface = boldTypeface
                     baseFillColor = if (!topActive) activeBaseColor else previewColor
                     highlightFillColor = activeHiColor
-                    outlineWidthPx = dp(if (!topActive) 3.2f else 2.5f).toFloat()
+                    outlineWidthPx = outlinePx
                 }
             } else {
                 topView?.apply {
