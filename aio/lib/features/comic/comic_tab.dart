@@ -63,14 +63,14 @@ class _ComicTabState extends State<ComicTab> {
   List<ComicSeries> _sortByRecent(List<ComicSeries> list) {
     final sorted = List<ComicSeries>.from(list);
     sorted.sort((a, b) {
-      final pa = widget.appState.comicProgress[a.id];
-      final pb = widget.appState.comicProgress[b.id];
-      if (pa != null && pb != null) {
-        final cmp = pb.updatedAtMs.compareTo(pa.updatedAtMs);
+      final ta = widget.appState.latestComicActivityMs(a.id);
+      final tb = widget.appState.latestComicActivityMs(b.id);
+      if (ta > 0 && tb > 0) {
+        final cmp = tb.compareTo(ta);
         if (cmp != 0) return cmp;
-      } else if (pa != null) {
+      } else if (ta > 0) {
         return -1;
-      } else if (pb != null) {
+      } else if (tb > 0) {
         return 1;
       }
       final mCmp = b.modifiedMs.compareTo(a.modifiedMs);
@@ -99,11 +99,20 @@ class _ComicTabState extends State<ComicTab> {
 
   void _openComicReader(ComicSeries series) {
     if (series.volumes.isEmpty) return;
+    final resolved = resolveComicExtras(
+      series,
+      widget.appState.comicExtraGroupsFor(series.id),
+    );
+    final mainVols = resolved.mainVolumes;
+    if (mainVols.isEmpty) {
+      _openComicDetail(series);
+      return;
+    }
     final prog = widget.appState.comicProgress[series.id];
     int volIdx = 0;
     int? pageIdx;
     if (prog != null) {
-      final idx = series.volumes.indexWhere((v) => v.id == prog.volumeId);
+      final idx = mainVols.indexWhere((v) => v.id == prog.volumeId);
       if (idx >= 0) {
         volIdx = idx;
         pageIdx = prog.pageIndex;
@@ -114,7 +123,9 @@ class _ComicTabState extends State<ComicTab> {
         builder: (_) => ComicReaderPage(
           series: series,
           initialVolumeIndex: volIdx,
+          initialVolumeId: mainVols[volIdx].id,
           initialPageIndex: pageIdx,
+          initialExtraGroupId: null,
           appState: widget.appState,
           music: widget.music,
         ),
@@ -511,17 +522,23 @@ class _ComicTabState extends State<ComicTab> {
       itemCount: filtered.length,
       itemBuilder: (_, i) {
         final series = filtered[i];
+        final extraGroups = widget.appState.comicExtraGroupsFor(series.id);
+        final resolved = resolveComicExtras(series, extraGroups);
         final prog = widget.appState.comicProgress[series.id];
-        final overallRatio = computeComicSeriesProgress(series, prog);
+        final overallRatio = computeComicSeriesProgress(
+          series,
+          prog,
+          extraGroups: extraGroups,
+        );
         final pct = (overallRatio * 100).round();
         final coverKey = comicCoverCacheKey(series);
 
         final subtitle = () {
-          if (prog != null) {
-            final volIdx =
-                series.volumes.indexWhere((v) => v.id == prog.volumeId);
-            if (series.volumes.length > 1 && volIdx >= 0) {
-              return '第 ${volIdx + 1}/${series.volumes.length} 话 · $pct%';
+          if (prog != null && resolved.mainVolumes.isNotEmpty) {
+            final mainVols = resolved.mainVolumes;
+            final volIdx = mainVols.indexWhere((v) => v.id == prog.volumeId);
+            if (mainVols.length > 1 && volIdx >= 0) {
+              return '第 ${volIdx + 1}/${mainVols.length} 话 · $pct%';
             }
             return '第 ${prog.pageIndex + 1}/${prog.totalPages} 页 · $pct%';
           }
@@ -566,7 +583,7 @@ class _ComicTabState extends State<ComicTab> {
                           ),
                           child: Text(
                             series.volumes.length > 1
-                                ? '${series.volumes.length} 话'
+                                ? resolved.formatCountLabel()
                                 : '${series.totalPagesHint} 页',
                             style: const TextStyle(
                               color: Colors.white,

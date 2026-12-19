@@ -56,14 +56,14 @@ class _NovelTabState extends State<NovelTab> {
   List<NovelItem> _sortByRecent(List<NovelItem> list) {
     final sorted = List<NovelItem>.from(list);
     sorted.sort((a, b) {
-      final pa = widget.appState.novelProgress[a.id];
-      final pb = widget.appState.novelProgress[b.id];
-      if (pa != null && pb != null) {
-        final cmp = pb.updatedAtMs.compareTo(pa.updatedAtMs);
+      final ta = widget.appState.latestNovelActivityMs(a.id);
+      final tb = widget.appState.latestNovelActivityMs(b.id);
+      if (ta > 0 && tb > 0) {
+        final cmp = tb.compareTo(ta);
         if (cmp != 0) return cmp;
-      } else if (pa != null) {
+      } else if (ta > 0) {
         return -1;
-      } else if (pb != null) {
+      } else if (tb > 0) {
         return 1;
       }
       final mCmp = b.modifiedMs.compareTo(a.modifiedMs);

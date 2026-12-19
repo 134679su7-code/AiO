@@ -61,6 +61,7 @@ class NovelReaderPage extends StatefulWidget {
   final int? initialChapterIndex;
   final double? initialScrollRatio;
   final String? initialHighlightText;
+  final String? initialExtraGroupId;
 
   const NovelReaderPage({
     super.key,
@@ -70,6 +71,7 @@ class NovelReaderPage extends StatefulWidget {
     this.initialChapterIndex,
     this.initialScrollRatio,
     this.initialHighlightText,
+    this.initialExtraGroupId,
   });
 
   @override
@@ -87,6 +89,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
   NovelTocResult? _toc;
   NovelChapterContent? _chapter;
   int _chapterIndex = 0;
+  String? _activeExtraGroupId;
   bool _loading = true;
   String? _error;
 
@@ -189,6 +192,100 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     }
   }
 
+  // --- Logical Extra Scope Helpers ---
+
+  ResolvedNovelExtras _resolvedExtrasFor(NovelTocResult toc) =>
+      resolveNovelExtras(
+        toc.chapters,
+        widget.appState.novelExtraGroupsFor(widget.novel.id),
+      );
+
+  String? _activeExtraGroupName() {
+    final toc = _toc;
+    if (toc == null || _activeExtraGroupId == null) return null;
+    return _resolvedExtrasFor(toc).groupById(_activeExtraGroupId)?.group.name;
+  }
+
+  List<int> _scopeChapterIndices([NovelTocResult? overrideToc]) {
+    final toc = overrideToc ?? _toc;
+    if (toc == null || toc.chapters.isEmpty) return const [];
+    final resolved = _resolvedExtrasFor(toc);
+    if (_activeExtraGroupId != null) {
+      final grp = resolved.groupById(_activeExtraGroupId);
+      if (grp != null && grp.chapters.isNotEmpty) {
+        return [for (final c in grp.chapters) c.index];
+      }
+    }
+    if (resolved.mainChapters.isNotEmpty) {
+      return [for (final c in resolved.mainChapters) c.index];
+    }
+    return [for (final c in toc.chapters) c.index];
+  }
+
+  int _posInScope(int rawIdx, [List<int>? scope]) {
+    final list = scope ?? _scopeChapterIndices();
+    return list.indexOf(rawIdx);
+  }
+
+  int? _nextScopeChapter(int rawIdx, [NovelTocResult? overrideToc]) {
+    final list = _scopeChapterIndices(overrideToc);
+    if (list.isEmpty) return null;
+    final pos = list.indexOf(rawIdx);
+    if (pos >= 0) {
+      return pos + 1 < list.length ? list[pos + 1] : null;
+    }
+    for (final idx in list) {
+      if (idx > rawIdx) return idx;
+    }
+    return null;
+  }
+
+  int? _prevScopeChapter(int rawIdx, [NovelTocResult? overrideToc]) {
+    final list = _scopeChapterIndices(overrideToc);
+    if (list.isEmpty) return null;
+    final pos = list.indexOf(rawIdx);
+    if (pos >= 0) {
+      return pos > 0 ? list[pos - 1] : null;
+    }
+    for (var i = list.length - 1; i >= 0; i--) {
+      if (list[i] < rawIdx) return list[i];
+    }
+    return null;
+  }
+
+  bool _isFirstInScope(int rawIdx) {
+    final list = _scopeChapterIndices();
+    return list.isEmpty || list.first == rawIdx;
+  }
+
+  bool _isLastInScope(int rawIdx) {
+    final list = _scopeChapterIndices();
+    return list.isEmpty || list.last == rawIdx;
+  }
+
+  NovelProgress? _currentScopeSavedProgress() {
+    final gid = _activeExtraGroupId;
+    if (gid != null) {
+      return widget.appState.novelExtraProgressFor(widget.novel.id, gid);
+    }
+    return widget.appState.novelProgress[widget.novel.id];
+  }
+
+  Future<void> _switchScopeAndLoad(
+    String? nextExtraGroupId,
+    int chapterIndex, {
+    double scrollRatio = 0.0,
+  }) async {
+    if (nextExtraGroupId != _activeExtraGroupId) {
+      if (_localDirty && !_inSearchPreview) {
+        _persistProgressNow();
+      }
+      _activeExtraGroupId = nextExtraGroupId;
+      _lastSeenRemoteUpdatedMs = _currentScopeSavedProgress()?.updatedAtMs ?? 0;
+    }
+    await _loadChapter(chapterIndex, scrollRatio: scrollRatio);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -229,11 +326,11 @@ class _NovelReaderPageState extends State<NovelReaderPage>
 
     _autoScrollTicker = createTicker(_onAutoScrollTick);
 
+    _activeExtraGroupId = widget.initialExtraGroupId;
     _scrollCtrl.addListener(_onScroll);
     widget.appState.addListener(_onAppStateChanged);
     widget.music.isPlayingNotifier.addListener(_applyAndroidVolumeIntercept);
-    _lastSeenRemoteUpdatedMs =
-        widget.appState.novelProgress[widget.novel.id]?.updatedAtMs ?? 0;
+    _lastSeenRemoteUpdatedMs = _currentScopeSavedProgress()?.updatedAtMs ?? 0;
 
     _applyAndroidVolumeIntercept();
     _applyReaderBrightness();
@@ -255,14 +352,24 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     // 0ms instant synchronous hydration when book is already in NovelSessionCache
     final cachedToc = NovelSessionCache.instance.peekToc(widget.novel);
     if (cachedToc != null && cachedToc.chapters.isNotEmpty) {
-      final saved = widget.appState.novelProgress[widget.novel.id];
+      final scope = _scopeChapterIndices(cachedToc);
+      final saved = _currentScopeSavedProgress();
       final maxIdx = math.max(0, cachedToc.chapters.length - 1);
-      final targetIdx =
-          (widget.initialChapterIndex ?? saved?.chapterIndex ?? 0)
-              .clamp(0, maxIdx);
+      final int targetIdx;
+      if (widget.initialChapterIndex != null) {
+        targetIdx = widget.initialChapterIndex!.clamp(0, maxIdx);
+      } else if (saved != null && scope.contains(saved.chapterIndex)) {
+        targetIdx = saved.chapterIndex;
+      } else if (scope.isNotEmpty) {
+        targetIdx = scope.first;
+      } else {
+        targetIdx = (saved?.chapterIndex ?? 0).clamp(0, maxIdx);
+      }
       final targetRatio = widget.initialScrollRatio ??
-          (widget.initialChapterIndex == null
-              ? (saved?.scrollRatio ?? 0.0)
+          (widget.initialChapterIndex == null &&
+                  saved != null &&
+                  saved.chapterIndex == targetIdx
+              ? saved.scrollRatio
               : 0.0);
       final cachedCh =
           NovelSessionCache.instance.peekChapter(widget.novel, targetIdx);
@@ -275,18 +382,20 @@ class _NovelReaderPageState extends State<NovelReaderPage>
         _chapterSliverKeys[targetIdx] = _centerSliverKey;
         _fromAnchorChapters.add(cachedCh);
 
-        // Immediately attach adjacent cached chapters so scrolling starts seamless on Frame 0!
-        if (targetIdx + 1 < cachedToc.chapters.length) {
-          final nextCached = NovelSessionCache.instance
-              .peekChapter(widget.novel, targetIdx + 1);
+        // Immediately attach adjacent cached chapters within current scope!
+        final nextIdx = _nextScopeChapter(targetIdx, cachedToc);
+        if (nextIdx != null) {
+          final nextCached =
+              NovelSessionCache.instance.peekChapter(widget.novel, nextIdx);
           if (nextCached != null) {
             _chapterSliverKeys[nextCached.index] = GlobalKey();
             _fromAnchorChapters.add(nextCached);
           }
         }
-        if (targetIdx > 0) {
-          final prevCached = NovelSessionCache.instance
-              .peekChapter(widget.novel, targetIdx - 1);
+        final prevIdx = _prevScopeChapter(targetIdx, cachedToc);
+        if (prevIdx != null) {
+          final prevCached =
+              NovelSessionCache.instance.peekChapter(widget.novel, prevIdx);
           if (prevCached != null) {
             _chapterSliverKeys[prevCached.index] = GlobalKey();
             _beforeChapters.add(prevCached);
@@ -297,7 +406,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
         _pendingScrollRatio = targetRatio.clamp(0.0, 1.0);
         _positionReady = targetRatio <= 0.001;
         _applyPendingPosition();
-        _prefetchNextChapter(targetIdx + 1);
+        if (nextIdx != null) _prefetchNextChapter(nextIdx);
         return;
       }
     }
@@ -317,8 +426,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     _coverAnimCtrl.dispose();
     widget.appState.removeListener(_onAppStateChanged);
     widget.music.isPlayingNotifier.removeListener(_applyAndroidVolumeIntercept);
-    final hasAnyProgress =
-        widget.appState.novelProgress.containsKey(widget.novel.id);
+    final hasAnyProgress = _currentScopeSavedProgress() != null;
     if (!_inSearchPreview && (_localDirty || !hasAnyProgress)) {
       _persistProgressNow();
     }
@@ -371,13 +479,14 @@ class _NovelReaderPageState extends State<NovelReaderPage>
 
   void _onAppStateChanged() {
     if (!mounted || _toc == null || _inSearchPreview) return;
-    final p = widget.appState.novelProgress[widget.novel.id];
+    final p = _currentScopeSavedProgress();
     if (p == null || p.updatedAtMs <= _lastSeenRemoteUpdatedMs) return;
     _lastSeenRemoteUpdatedMs = p.updatedAtMs;
     if (_localDirty) return;
 
-    final maxIdx = math.max(0, _toc!.chapters.length - 1);
-    final remoteIdx = p.chapterIndex.clamp(0, maxIdx);
+    final scope = _scopeChapterIndices();
+    if (!scope.contains(p.chapterIndex)) return;
+    final remoteIdx = p.chapterIndex;
     if (remoteIdx != _chapterIndex) {
       _loadChapter(remoteIdx, scrollRatio: p.scrollRatio);
     } else if (_scrollCtrl.hasClients) {
@@ -454,16 +563,25 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     try {
       final toc = await NovelSessionCache.instance.getOrLoadToc(widget.novel);
       if (!mounted) return;
-      final saved = widget.appState.novelProgress[widget.novel.id];
+      final scope = _scopeChapterIndices(toc);
+      final saved = _currentScopeSavedProgress();
       final maxIdx = math.max(0, toc.chapters.length - 1);
-      final targetIdx =
-          (widget.initialChapterIndex ?? saved?.chapterIndex ?? 0)
-              .clamp(0, maxIdx);
-      final targetRatio =
-          widget.initialScrollRatio ??
-              (widget.initialChapterIndex == null
-                  ? (saved?.scrollRatio ?? 0.0)
-                  : 0.0);
+      final int targetIdx;
+      if (widget.initialChapterIndex != null) {
+        targetIdx = widget.initialChapterIndex!.clamp(0, maxIdx);
+      } else if (saved != null && scope.contains(saved.chapterIndex)) {
+        targetIdx = saved.chapterIndex;
+      } else if (scope.isNotEmpty) {
+        targetIdx = scope.first;
+      } else {
+        targetIdx = (saved?.chapterIndex ?? 0).clamp(0, maxIdx);
+      }
+      final targetRatio = widget.initialScrollRatio ??
+          (widget.initialChapterIndex == null &&
+                  saved != null &&
+                  saved.chapterIndex == targetIdx
+              ? saved.scrollRatio
+              : 0.0);
       setState(() {
         _toc = toc;
         _chapterIndex = targetIdx;
@@ -529,7 +647,8 @@ class _NovelReaderPageState extends State<NovelReaderPage>
         _selectedText = '';
       });
       _applyPendingPosition();
-      _prefetchNextChapter(index + 1);
+      final nextIdx = _nextScopeChapter(index);
+      if (nextIdx != null) _prefetchNextChapter(nextIdx);
       if (saveProgress && !_inSearchPreview) {
         _scheduleSaveProgress();
       }
@@ -562,9 +681,10 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     try {
       final content = await _fetchChapterCached(index);
       NovelChapterContent? nextContent;
-      if (clampedRatio > 0.001 && index + 1 < toc.chapters.length) {
+      final nextIdx = _nextScopeChapter(index);
+      if (clampedRatio > 0.001 && nextIdx != null) {
         try {
-          nextContent = await _fetchChapterCached(index + 1);
+          nextContent = await _fetchChapterCached(nextIdx);
         } catch (_) {}
       }
       if (!mounted) return;
@@ -583,7 +703,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
         _loading = false;
       });
       _applyPendingPosition();
-      _prefetchNextChapter(index + 1);
+      if (nextIdx != null) _prefetchNextChapter(nextIdx);
       if (saveProgress && !_inSearchPreview) {
         _scheduleSaveProgress();
       }
@@ -622,8 +742,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     double chapterHeight,
     double viewportHeight,
   ) {
-    final total = _toc?.chapters.length ?? 1;
-    final isLast = chIdx >= total - 1;
+    final isLast = _isLastInScope(chIdx);
     if (isLast) {
       return math.max(1.0, chapterHeight - viewportHeight);
     }
@@ -738,9 +857,10 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     final hasScroll = _scrollCtrl.hasClients;
     final vp = hasScroll ? _scrollCtrl.position.viewportDimension : 800.0;
 
-    // 1. Seamlessly append next chapter whenever near bottom (or right after anchor load)
+    // 1. Seamlessly append next chapter in current scope whenever near bottom
     final lastLoadedIdx = _fromAnchorChapters.last.index;
-    final needMoreBelow = lastLoadedIdx < toc.chapters.length - 1 &&
+    final nextIdx = _nextScopeChapter(lastLoadedIdx);
+    final needMoreBelow = nextIdx != null &&
         (!hasScroll ||
             _fromAnchorChapters.length == 1 ||
             (_scrollCtrl.position.maxScrollExtent - _scrollCtrl.offset) <
@@ -749,14 +869,15 @@ class _NovelReaderPageState extends State<NovelReaderPage>
       _appendingNext = true;
       var appended = false;
       try {
-        final nextCh = await _fetchChapterCached(lastLoadedIdx + 1);
+        final nextCh = await _fetchChapterCached(nextIdx);
         if (mounted && gen == _streamGeneration) {
           if (!_fromAnchorChapters.any((c) => c.index == nextCh.index)) {
             _chapterSliverKeys.putIfAbsent(nextCh.index, () => GlobalKey());
             setState(() => _fromAnchorChapters.add(nextCh));
             appended = true;
           }
-          _prefetchNextChapter(nextCh.index + 1);
+          final afterNext = _nextScopeChapter(nextCh.index);
+          if (afterNext != null) _prefetchNextChapter(afterNext);
         }
       } catch (_) {
       } finally {
@@ -771,11 +892,12 @@ class _NovelReaderPageState extends State<NovelReaderPage>
       }
     }
 
-    // 2. Seamlessly prepend previous chapter above center (ZERO scroll jump!)
+    // 2. Seamlessly prepend previous chapter in current scope above center (ZERO scroll jump!)
     final firstLoadedIdx = _beforeChapters.isEmpty
         ? _anchorChapterIdx
         : _beforeChapters.last.index;
-    final needMoreAbove = firstLoadedIdx > 0 &&
+    final prevIdx = _prevScopeChapter(firstLoadedIdx);
+    final needMoreAbove = prevIdx != null &&
         (!hasScroll ||
             (_scrollCtrl.offset - _scrollCtrl.position.minScrollExtent) <
                 vp * 1.8);
@@ -783,7 +905,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
       _prependingPrev = true;
       var prepended = false;
       try {
-        final prevCh = await _fetchChapterCached(firstLoadedIdx - 1);
+        final prevCh = await _fetchChapterCached(prevIdx);
         if (mounted && gen == _streamGeneration) {
           if (!_beforeChapters.any((c) => c.index == prevCh.index)) {
             _chapterSliverKeys.putIfAbsent(prevCh.index, () => GlobalKey());
@@ -837,16 +959,21 @@ class _NovelReaderPageState extends State<NovelReaderPage>
   /// of the bidirectional CustomScrollView (zero pixel shift on screen).
   void _pruneFarTailChapters() {
     if (!mounted || _loading || !_positionReady) return;
+    final scope = _scopeChapterIndices();
+    final curPos = _posInScope(_chapterIndex, scope);
+    if (curPos < 0) return;
     const maxTailDistance = 3;
     var changed = false;
 
-    while (_beforeChapters.isNotEmpty &&
-        (_chapterIndex - _beforeChapters.last.index) > maxTailDistance) {
+    while (_beforeChapters.isNotEmpty) {
+      final pos = _posInScope(_beforeChapters.last.index, scope);
+      if (pos >= 0 && (curPos - pos) <= maxTailDistance) break;
       _beforeChapters.removeLast();
       changed = true;
     }
-    while (_fromAnchorChapters.length > 1 &&
-        (_fromAnchorChapters.last.index - _chapterIndex) > maxTailDistance) {
+    while (_fromAnchorChapters.length > 1) {
+      final pos = _posInScope(_fromAnchorChapters.last.index, scope);
+      if (pos >= 0 && (pos - curPos) <= maxTailDistance) break;
       _fromAnchorChapters.removeLast();
       changed = true;
     }
@@ -862,7 +989,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
 
   /// Once scrolling settles after reading 5+ chapters away from the anchor,
   /// silently re-centers the CustomScrollView sliding window around `_chapterIndex`
-  /// keeping only `[cur - 2 .. cur + 2]` (max 5 chapters mounted) at the exact same pixel.
+  /// keeping only `[cur - 2 .. cur + 2]` within the current scope at the exact same pixel.
   void _maybePruneAndReanchorScrollWindow() {
     _pruneFarTailChapters();
     if (!mounted ||
@@ -879,10 +1006,17 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     final g = widget.appState.global;
     if (_usePagedMode(g, MediaQuery.sizeOf(context).width)) return;
 
+    final scope = _scopeChapterIndices();
     final cur = _chapterIndex;
+    final curPos = scope.indexOf(cur);
+    final anchorPos = scope.indexOf(_anchorChapterIdx);
     const reanchorThreshold = 5;
     const windowRadius = 2;
-    if ((cur - _anchorChapterIdx).abs() < reanchorThreshold) return;
+    if (curPos < 0 ||
+        anchorPos < 0 ||
+        (curPos - anchorPos).abs() < reanchorThreshold) {
+      return;
+    }
 
     final bounds = _chapterViewportBounds(cur);
     if (bounds == null) return;
@@ -895,13 +1029,15 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     if (curCh == null) return;
 
     final newBefore = <NovelChapterContent>[
-      for (var i = cur - 1; i >= cur - windowRadius; i--)
-        if (loadedByIdx.containsKey(i)) loadedByIdx[i]!,
+      for (var p = curPos - 1; p >= math.max(0, curPos - windowRadius); p--)
+        if (loadedByIdx.containsKey(scope[p])) loadedByIdx[scope[p]]!,
     ];
     final newFromAnchor = <NovelChapterContent>[
       curCh,
-      for (var i = cur + 1; i <= cur + windowRadius; i++)
-        if (loadedByIdx.containsKey(i)) loadedByIdx[i]!,
+      for (var p = curPos + 1;
+          p <= math.min(scope.length - 1, curPos + windowRadius);
+          p++)
+        if (loadedByIdx.containsKey(scope[p])) loadedByIdx[scope[p]]!,
     ];
 
     final minOffset = newBefore.isEmpty ? 0.0 : -bounds.height;
@@ -1252,17 +1388,33 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     final toc = _toc;
     if (toc == null || toc.chapters.isEmpty) return;
     final ratio = _currentChapterProgressValue();
+    final scope = _scopeChapterIndices(toc);
+    final pos = _posInScope(_chapterIndex, scope);
     _localDirty = false;
-    widget.appState.saveNovelProgress(
-      widget.novel.id,
-      chapterIndex: _chapterIndex,
-      scrollRatio: ratio,
-      charOffset: (ratio * 1000).round(),
-      totalChapters: toc.chapters.length,
-    );
+    final gid = _activeExtraGroupId;
+    if (gid != null) {
+      widget.appState.saveNovelExtraProgress(
+        widget.novel.id,
+        gid,
+        chapterIndex: _chapterIndex,
+        scrollRatio: ratio,
+        charOffset: (ratio * 1000).round(),
+        totalChapters: scope.isNotEmpty ? scope.length : toc.chapters.length,
+        scopePosition: pos >= 0 ? pos : null,
+      );
+    } else {
+      widget.appState.saveNovelProgress(
+        widget.novel.id,
+        chapterIndex: _chapterIndex,
+        scrollRatio: ratio,
+        charOffset: (ratio * 1000).round(),
+        totalChapters: toc.chapters.length,
+        mainPosition: pos >= 0 ? pos : null,
+        mainTotal: scope.isNotEmpty ? scope.length : toc.chapters.length,
+      );
+    }
     _lastSeenRemoteUpdatedMs =
-        widget.appState.novelProgress[widget.novel.id]?.updatedAtMs ??
-            _lastSeenRemoteUpdatedMs;
+        _currentScopeSavedProgress()?.updatedAtMs ?? _lastSeenRemoteUpdatedMs;
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -1295,14 +1447,15 @@ class _NovelReaderPageState extends State<NovelReaderPage>
 
     if (!_scrollCtrl.hasClients) return;
     final pos = _scrollCtrl.position;
-    final toc = _toc;
-    final lastLoadedIdx =
-        _fromAnchorChapters.isNotEmpty ? _fromAnchorChapters.last.index : _chapterIndex;
-    final atTrueBookEnd = toc != null &&
-        lastLoadedIdx >= toc.chapters.length - 1 &&
+    final lastLoadedIdx = _fromAnchorChapters.isNotEmpty
+        ? _fromAnchorChapters.last.index
+        : _chapterIndex;
+    final atTrueBookEnd = _nextScopeChapter(lastLoadedIdx) == null &&
         pos.pixels >= pos.maxScrollExtent - 8;
     if (atTrueBookEnd) {
-      _showToast('已是最后一章');
+      _showToast(
+        _activeExtraGroupName() != null ? '当前番外已是最后一章' : '已是最后一章',
+      );
       return;
     }
     final step = pos.viewportDimension * 0.67;
@@ -1344,8 +1497,8 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     final firstLoadedIdx = _beforeChapters.isNotEmpty
         ? _beforeChapters.last.index
         : _anchorChapterIdx;
-    final atTrueBookStart =
-        firstLoadedIdx <= 0 && pos.pixels <= pos.minScrollExtent + 8;
+    final atTrueBookStart = _prevScopeChapter(firstLoadedIdx) == null &&
+        pos.pixels <= pos.minScrollExtent + 8;
     if (atTrueBookStart) {
       _showToast('已是第一章');
       return;
@@ -1391,25 +1544,29 @@ class _NovelReaderPageState extends State<NovelReaderPage>
   Future<void> _goNextChapter() async {
     final toc = _toc;
     if (toc == null || _turningChapter) return;
-    if (_chapterIndex >= toc.chapters.length - 1) {
+    final nextIdx = _nextScopeChapter(_chapterIndex);
+    if (nextIdx == null) {
       if (_autoReading) _stopAutoRead();
-      _showToast('已是最后一章');
+      _showToast(
+        _activeExtraGroupName() != null ? '当前番外已是最后一章' : '已是最后一章',
+      );
       return;
     }
     _turningChapter = true;
-    await _loadChapter(_chapterIndex + 1, scrollRatio: 0.0);
+    await _loadChapter(nextIdx, scrollRatio: 0.0);
     _turningChapter = false;
   }
 
   Future<void> _goPrevChapter({bool jumpToEnd = false}) async {
     if (_turningChapter) return;
-    if (_chapterIndex <= 0) {
+    final prevIdx = _prevScopeChapter(_chapterIndex);
+    if (prevIdx == null) {
       _showToast('已是第一章');
       return;
     }
     _turningChapter = true;
     await _loadChapter(
-      _chapterIndex - 1,
+      prevIdx,
       scrollRatio: jumpToEnd ? 1.0 : 0.0,
     );
     _turningChapter = false;
@@ -1512,15 +1669,16 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     final speed = widget.appState.global.novelAutoScrollSpeed;
     final next = pos.pixels + speed * dt;
     if (next >= pos.maxScrollExtent - 1.0) {
-      final toc = _toc;
       final lastLoadedIdx = _fromAnchorChapters.isNotEmpty
           ? _fromAnchorChapters.last.index
           : _chapterIndex;
-      if (toc != null && lastLoadedIdx < toc.chapters.length - 1) {
+      if (_nextScopeChapter(lastLoadedIdx) != null) {
         _maybeExtendScrollStream();
       } else {
         _stopAutoRead();
-        _showToast('已是最后一章');
+        _showToast(
+          _activeExtraGroupName() != null ? '当前番外已是最后一章' : '已是最后一章',
+        );
       }
     } else {
       _scrollCtrl.jumpTo(next);
@@ -1764,7 +1922,12 @@ class _NovelReaderPageState extends State<NovelReaderPage>
   }
 
   void _commitPreviewAsProgress() {
+    final toc = _toc;
+    final targetGroupId = toc != null
+        ? _resolvedExtrasFor(toc).chapterToGroupId[_chapterIndex]
+        : _activeExtraGroupId;
     setState(() {
+      _activeExtraGroupId = targetGroupId;
       _inSearchPreview = false;
       _originSnap = null;
       _previewHits = const [];
@@ -1792,6 +1955,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
           appState: widget.appState,
           music: widget.music,
           fromReader: true,
+          initialExtraGroupId: _activeExtraGroupId,
         ),
       ),
     );
@@ -1809,14 +1973,18 @@ class _NovelReaderPageState extends State<NovelReaderPage>
           }
         });
       }
-      await _loadChapter(
+      await _switchScopeAndLoad(
+        res.extraGroupId,
         res.chapterIndex,
         scrollRatio: res.scrollRatio,
       );
     }
   }
 
-  void _openTocSheet(NovelReaderPalette pal) {
+  void _openTocSheet(
+    NovelReaderPalette pal, {
+    String? initialScopeGroupId,
+  }) {
     final toc = _toc;
     if (toc == null) return;
     setState(() {
@@ -1834,6 +2002,8 @@ class _NovelReaderPageState extends State<NovelReaderPage>
         palette: pal,
         currentChapterIndex: _chapterIndex,
         currentChapterProgress: _currentChapterProgressValue(),
+        activeExtraGroupId: _activeExtraGroupId,
+        initialScopeGroupId: initialScopeGroupId,
         convertText: _convertText,
         onPickChapter: (idx) {
           if (_inSearchPreview) {
@@ -1846,6 +2016,26 @@ class _NovelReaderPageState extends State<NovelReaderPage>
           }
           _loadChapter(idx, scrollRatio: 0.0);
         },
+        onPickScopedChapter: (idx, gid) {
+          if (_inSearchPreview) {
+            setState(() {
+              _inSearchPreview = false;
+              _originSnap = null;
+              _previewHits = const [];
+              _highlightQuery = '';
+            });
+          }
+          double ratio = 0.0;
+          if (gid != _activeExtraGroupId) {
+            final saved = gid == null
+                ? widget.appState.novelProgress[widget.novel.id]
+                : widget.appState.novelExtraProgressFor(widget.novel.id, gid);
+            if (saved != null && saved.chapterIndex == idx) {
+              ratio = saved.scrollRatio;
+            }
+          }
+          _switchScopeAndLoad(gid, idx, scrollRatio: ratio);
+        },
         onPickBookmark: (bm) {
           if (bm.snippet.isNotEmpty) {
             setState(() => _highlightQuery = bm.snippet);
@@ -1856,7 +2046,12 @@ class _NovelReaderPageState extends State<NovelReaderPage>
               }
             });
           }
-          _loadChapter(bm.chapterIndex, scrollRatio: bm.scrollRatio);
+          final targetGid = _resolvedExtrasFor(toc).chapterToGroupId[bm.chapterIndex];
+          _switchScopeAndLoad(
+            targetGid,
+            bm.chapterIndex,
+            scrollRatio: bm.scrollRatio,
+          );
         },
         onRenameBookmark: _renameBookmark,
         onPickSearchMatch: ({
@@ -2170,15 +2365,45 @@ class _NovelReaderPageState extends State<NovelReaderPage>
       );
     }
 
-    // last item: breathing gap before next chapter, or "全文完" at true book end
+    // last item: breathing gap before next chapter, or scoped end footer
     if (itemIdx == blocks.length + 1) {
       if (isLastChapterOfBook) {
+        final extraName = _activeExtraGroupName();
+        final toc = _toc;
+        final resolved = toc != null ? _resolvedExtrasFor(toc) : null;
+        final showExtrasJump =
+            extraName == null && resolved != null && resolved.hasGroups;
         return Padding(
           padding: const EdgeInsets.only(top: 32, bottom: 72),
           child: Center(
-            child: Text(
-              '— 全文完 —',
-              style: TextStyle(fontSize: 13, color: pal.muted),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  extraName != null
+                      ? '— $extraName 完 —'
+                      : (showExtrasJump ? '— 正文完 —' : '— 全文完 —'),
+                  style: TextStyle(fontSize: 13, color: pal.muted),
+                ),
+                if (showExtrasJump) ...[
+                  const SizedBox(height: 10),
+                  TextButton.icon(
+                    onPressed: () => _openTocSheet(
+                      pal,
+                      initialScopeGroupId: resolved.groups.first.group.id,
+                    ),
+                    style: TextButton.styleFrom(
+                      foregroundColor: Theme.of(context).colorScheme.primary,
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    icon: const Icon(Icons.auto_stories_outlined, size: 15),
+                    label: Text(
+                      '查看番外（${resolved.extraCount} 章）',
+                      style: const TextStyle(fontSize: 12.5),
+                    ),
+                  ),
+                ],
+              ],
             ),
           ),
         );
@@ -2290,9 +2515,8 @@ class _NovelReaderPageState extends State<NovelReaderPage>
             .map((p) => NovelContentBlock(kind: 'text', value: p, alt: ''))
             .toList();
     final paraGap = g.novelFontSize * g.novelParagraphSpacing;
-    final totalChapters = _toc?.chapters.length ?? 1;
-    final isFirst = ch.index == 0;
-    final isLast = ch.index >= totalChapters - 1;
+    final isFirst = _isFirstInScope(ch.index);
+    final isLast = _isLastInScope(ch.index);
     final itemCount = blocks.length + 2;
 
     // For normal chapters (<= 240 blocks), use exact-height SliverToBoxAdapter(Column)
@@ -2773,7 +2997,9 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     NovelReaderPalette pal,
     GlobalSettings g,
   ) {
-    final chTitle = _convertText(_chapter?.title ?? widget.novel.title);
+    final rawChTitle = _convertText(_chapter?.title ?? widget.novel.title);
+    final extraName = _activeExtraGroupName();
+    final chTitle = extraName != null ? '番外 · $extraName · $rawChTitle' : rawChTitle;
     final pct = (_currentChapterProgressValue() * 100).round();
     final mutedColor = pal.muted.withValues(alpha: 0.82);
 
@@ -3028,9 +3254,8 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     bool usePaged,
     int totalSpreads,
   ) {
-    final toc = _toc;
-    final hasPrev = _chapterIndex > 0;
-    final hasNext = toc != null && _chapterIndex < toc.chapters.length - 1;
+    final hasPrev = _prevScopeChapter(_chapterIndex) != null;
+    final hasNext = _nextScopeChapter(_chapterIndex) != null;
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),

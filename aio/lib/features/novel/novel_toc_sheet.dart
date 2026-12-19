@@ -25,8 +25,12 @@ class NovelTocSheet extends StatefulWidget {
   final NovelReaderPalette palette;
   final int currentChapterIndex;
   final double currentChapterProgress;
+  final String? activeExtraGroupId;
+  final String? initialScopeGroupId;
   final String Function(String) convertText;
   final void Function(int chapterIndex) onPickChapter;
+  final void Function(int chapterIndex, String? extraGroupId)?
+      onPickScopedChapter;
   final void Function(NovelBookmark bookmark) onPickBookmark;
   final Future<void> Function(NovelBookmark bookmark) onRenameBookmark;
   final NovelSearchPickCallback onPickSearchMatch;
@@ -39,8 +43,11 @@ class NovelTocSheet extends StatefulWidget {
     required this.palette,
     required this.currentChapterIndex,
     required this.currentChapterProgress,
+    this.activeExtraGroupId,
+    this.initialScopeGroupId,
     required this.convertText,
     required this.onPickChapter,
+    this.onPickScopedChapter,
     required this.onPickBookmark,
     required this.onRenameBookmark,
     required this.onPickSearchMatch,
@@ -55,6 +62,7 @@ class _NovelTocSheetState extends State<NovelTocSheet> {
   late final ScrollController _tocScrollCtrl;
   int _tab = 0; // 0 = 目录, 1 = 书签
   bool _reverseToc = false;
+  String? _selectedGroupId;
   NovelSearchScope _searchScope = NovelSearchScope.chapter;
   String _query = '';
   bool _searching = false;
@@ -64,9 +72,21 @@ class _NovelTocSheetState extends State<NovelTocSheet> {
   @override
   void initState() {
     super.initState();
+    _selectedGroupId = widget.initialScopeGroupId ?? widget.activeExtraGroupId;
+    final resolved = resolveNovelExtras(
+      widget.toc.chapters,
+      widget.appState.novelExtraGroupsFor(widget.novel.id),
+    );
+    final activeExtra = resolved.groupById(_selectedGroupId);
+    final scopeChapters =
+        activeExtra == null ? resolved.mainChapters : activeExtra.chapters;
+    final pos = scopeChapters.indexWhere(
+      (c) => c.index == widget.currentChapterIndex,
+    );
     const itemHeight = 56.0;
-    final initialOffset = (widget.currentChapterIndex * itemHeight - 140)
-        .clamp(0.0, double.infinity);
+    final initialOffset = pos >= 0
+        ? (pos * itemHeight - 140).clamp(0.0, double.infinity)
+        : 0.0;
     _tocScrollCtrl = ScrollController(initialScrollOffset: initialOffset);
   }
 
@@ -176,9 +196,6 @@ class _NovelTocSheetState extends State<NovelTocSheet> {
   Widget build(BuildContext context) {
     final pal = widget.palette;
     final accent = Theme.of(context).colorScheme.primary;
-    final chapters = widget.toc.chapters;
-    final visibleChapters =
-        _reverseToc ? chapters.reversed.toList() : chapters;
     final inSearch = _query.isNotEmpty;
 
     return ListenableBuilder(
@@ -186,14 +203,28 @@ class _NovelTocSheetState extends State<NovelTocSheet> {
       builder: (context, _) {
         final bookmarks =
             widget.appState.novelBookmarks[widget.novel.id] ?? const [];
+        final resolved = resolveNovelExtras(
+          widget.toc.chapters,
+          widget.appState.novelExtraGroupsFor(widget.novel.id),
+        );
+        final activeExtra = resolved.groupById(_selectedGroupId);
+        final effGroupId = activeExtra?.group.id;
+        final scopeChapters =
+            activeExtra == null ? resolved.mainChapters : activeExtra.chapters;
+        final visibleChapters =
+            _reverseToc ? scopeChapters.reversed.toList() : scopeChapters;
+        final scopeSaved = effGroupId == null
+            ? widget.appState.novelProgress[widget.novel.id]
+            : widget.appState
+                .novelExtraProgressFor(widget.novel.id, effGroupId);
 
-        return Container(
-          height: MediaQuery.sizeOf(context).height * 0.78,
-          decoration: BoxDecoration(
-            color: pal.surface,
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-          ),
-          child: SafeArea(
+        return Material(
+          color: pal.surface,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+          clipBehavior: Clip.antiAlias,
+          child: SizedBox(
+            height: MediaQuery.sizeOf(context).height * 0.78,
+            child: SafeArea(
             top: false,
             child: Column(
               children: [
@@ -381,7 +412,9 @@ class _NovelTocSheetState extends State<NovelTocSheet> {
                     child: Row(
                       children: [
                         _TabButton(
-                          label: '目录（${chapters.length}）',
+                          label: resolved.extraCount > 0
+                              ? '目录（${resolved.mainCount}+${resolved.extraCount}）'
+                              : '目录（${widget.toc.chapters.length}）',
                           selected: _tab == 0,
                           palette: pal,
                           accent: accent,
@@ -421,79 +454,144 @@ class _NovelTocSheetState extends State<NovelTocSheet> {
                       ],
                     ),
                   ),
+                  if (_tab == 0 && resolved.hasGroups)
+                    SizedBox(
+                      height: 36,
+                      child: ListView(
+                        scrollDirection: Axis.horizontal,
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                        children: [
+                          _TocScopePill(
+                            label: '正文',
+                            count: resolved.mainCount,
+                            selected: effGroupId == null,
+                            palette: pal,
+                            accent: accent,
+                            onTap: () => setState(() => _selectedGroupId = null),
+                          ),
+                          for (final g in resolved.groups) ...[
+                            const SizedBox(width: 8),
+                            _TocScopePill(
+                              label: g.group.name,
+                              count: g.chapters.length,
+                              selected: effGroupId == g.group.id,
+                              palette: pal,
+                              accent: accent,
+                              onTap: () =>
+                                  setState(() => _selectedGroupId = g.group.id),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
                   Divider(height: 1, color: pal.muted.withValues(alpha: 0.16)),
                   Expanded(
                     child: _tab == 0
-                        ? ListView.separated(
-                            controller: _tocScrollCtrl,
-                            itemCount: visibleChapters.length,
-                            separatorBuilder: (_, _) => Divider(
-                              height: 1,
-                              indent: 18,
-                              color: pal.muted.withValues(alpha: 0.12),
-                            ),
-                            itemBuilder: (_, i) {
-                              final ch = visibleChapters[i];
-                              final isCurrent =
-                                  ch.index == widget.currentChapterIndex;
-                              final charsStr = _fmtChars(ch.charCount);
-                              final curPct =
-                                  '${(widget.currentChapterProgress * 100).round()}%';
-                              return SizedBox(
-                                height: 56,
-                                child: ListTile(
-                                  dense: true,
-                                  contentPadding: const EdgeInsets.symmetric(
-                                    horizontal: 18,
+                        ? (visibleChapters.isEmpty
+                            ? Center(
+                                child: Text(
+                                  '该分组暂无章节',
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    color: pal.muted,
                                   ),
-                                  leading: isCurrent
-                                      ? Icon(
-                                          Icons.my_location_rounded,
-                                          size: 15,
-                                          color: accent,
-                                        )
-                                      : null,
-                                  minLeadingWidth: 18,
-                                  title: Text(
-                                    widget.convertText(ch.title),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 14,
-                                      fontWeight: isCurrent
-                                          ? FontWeight.w600
-                                          : FontWeight.w400,
-                                      color: isCurrent ? accent : pal.text,
-                                    ),
-                                  ),
-                                  subtitle: charsStr.isNotEmpty
-                                      ? Text(
-                                          charsStr,
-                                          style: TextStyle(
-                                            fontSize: 11,
-                                            color: pal.muted
-                                                .withValues(alpha: 0.8),
-                                          ),
-                                        )
-                                      : null,
-                                  trailing: isCurrent
-                                      ? Text(
-                                          '读到 $curPct',
-                                          style: TextStyle(
-                                            fontSize: 11.5,
-                                            fontWeight: FontWeight.w600,
-                                            color: accent,
-                                          ),
-                                        )
-                                      : null,
-                                  onTap: () {
-                                    Navigator.pop(context);
-                                    widget.onPickChapter(ch.index);
-                                  },
                                 ),
-                              );
-                            },
-                          )
+                              )
+                            : ListView.separated(
+                                controller: _tocScrollCtrl,
+                                itemCount: visibleChapters.length,
+                                separatorBuilder: (_, _) => Divider(
+                                  height: 1,
+                                  indent: 18,
+                                  color: pal.muted.withValues(alpha: 0.12),
+                                ),
+                                itemBuilder: (_, i) {
+                                  final ch = visibleChapters[i];
+                                  final isCurrent =
+                                      effGroupId == widget.activeExtraGroupId &&
+                                          ch.index == widget.currentChapterIndex;
+                                  final isSavedOther = !isCurrent &&
+                                      scopeSaved != null &&
+                                      scopeSaved.chapterIndex == ch.index;
+                                  final charsStr = _fmtChars(ch.charCount);
+                                  final curPct =
+                                      '${(widget.currentChapterProgress * 100).round()}%';
+                                  final savedPct = isSavedOther
+                                      ? '${(scopeSaved.scrollRatio * 100).round()}%'
+                                      : '';
+                                  return SizedBox(
+                                    height: 56,
+                                    child: ListTile(
+                                      dense: true,
+                                      contentPadding:
+                                          const EdgeInsets.symmetric(
+                                        horizontal: 18,
+                                      ),
+                                      leading: (isCurrent || isSavedOther)
+                                          ? Icon(
+                                              Icons.my_location_rounded,
+                                              size: 15,
+                                              color: accent,
+                                            )
+                                          : null,
+                                      minLeadingWidth: 18,
+                                      title: Text(
+                                        widget.convertText(ch.title),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 14,
+                                          fontWeight: isCurrent
+                                              ? FontWeight.w600
+                                              : FontWeight.w400,
+                                          color:
+                                              isCurrent ? accent : pal.text,
+                                        ),
+                                      ),
+                                      subtitle: charsStr.isNotEmpty
+                                          ? Text(
+                                              charsStr,
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                color: pal.muted
+                                                    .withValues(alpha: 0.8),
+                                              ),
+                                            )
+                                          : null,
+                                      trailing: isCurrent
+                                          ? Text(
+                                              '读到 $curPct',
+                                              style: TextStyle(
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w600,
+                                                color: accent,
+                                              ),
+                                            )
+                                          : (isSavedOther
+                                              ? Text(
+                                                  '上次 $savedPct',
+                                                  style: TextStyle(
+                                                    fontSize: 11,
+                                                    color: pal.muted,
+                                                  ),
+                                                )
+                                              : null),
+                                      onTap: () {
+                                        Navigator.pop(context);
+                                        if (widget.onPickScopedChapter !=
+                                            null) {
+                                          widget.onPickScopedChapter!(
+                                            ch.index,
+                                            effGroupId,
+                                          );
+                                        } else {
+                                          widget.onPickChapter(ch.index);
+                                        }
+                                      },
+                                    ),
+                                  );
+                                },
+                              ))
                         : bookmarks.isEmpty
                             ? Center(
                                 child: Text(
@@ -602,6 +700,7 @@ class _NovelTocSheetState extends State<NovelTocSheet> {
               ],
             ),
           ),
+          ),
         );
       },
     );
@@ -708,6 +807,71 @@ class _TabButton extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _TocScopePill extends StatelessWidget {
+  final String label;
+  final int count;
+  final bool selected;
+  final NovelReaderPalette palette;
+  final Color accent;
+  final VoidCallback onTap;
+
+  const _TocScopePill({
+    required this.label,
+    required this.count,
+    required this.selected,
+    required this.palette,
+    required this.accent,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(14),
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 150),
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4),
+        decoration: BoxDecoration(
+          color: selected
+              ? accent.withValues(alpha: 0.16)
+              : palette.bg.withValues(alpha: 0.72),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: selected
+                ? accent.withValues(alpha: 0.55)
+                : palette.muted.withValues(alpha: 0.22),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                color: selected ? accent : palette.text,
+              ),
+            ),
+            const SizedBox(width: 4),
+            Text(
+              '$count',
+              style: TextStyle(
+                fontSize: 11,
+                color: selected
+                    ? accent.withValues(alpha: 0.85)
+                    : palette.muted,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

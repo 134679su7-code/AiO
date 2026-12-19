@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/async_cover.dart';
+import 'package:aio/core/widgets/media_extra_dialogs.dart';
 import 'package:aio/core/widgets/media_metadata_editor.dart';
 import 'package:aio/core/widgets/stable_safe_area.dart';
 import 'package:aio/features/comic/comic_category_dialogs.dart';
@@ -17,23 +18,54 @@ import 'package:aio/src/rust/api/models.dart';
 typedef ComicJumpResult = ({
   int volumeIndex,
   int pageIndex,
+  String? extraGroupId,
+  String? volumeId,
 });
 
-/// Computes overall reading progress ratio (0.0..1.0) across all volumes in a series.
-double computeComicSeriesProgress(ComicSeries series, ComicProgress? prog) {
+/// Computes overall reading progress ratio (0.0..1.0) across the Main (`正文`)
+/// volumes of a series (excluding chapters assigned to Extra groups).
+double computeComicSeriesProgress(
+  ComicSeries series,
+  ComicProgress? prog, {
+  List<ComicExtraGroup> extraGroups = const [],
+}) {
   if (prog == null || series.volumes.isEmpty) return 0.0;
-  final volIdx = series.volumes.indexWhere((v) => v.id == prog.volumeId);
-  if (volIdx < 0) return prog.ratio;
+  final targetVolumes = extraGroups.isEmpty
+      ? series.volumes
+      : resolveComicExtras(series, extraGroups).mainVolumes;
+  if (targetVolumes.isEmpty) return 0.0;
+
+  final volIdx = targetVolumes.indexWhere((v) => v.id == prog.volumeId);
+  if (volIdx < 0) {
+    if (extraGroups.isEmpty) return prog.ratio;
+    // Fallback if a stale/synced progress points to a volume moved to extras:
+    // map to completed main volumes preceding it.
+    final origIdx = series.volumes.indexWhere((v) => v.id == prog.volumeId);
+    if (origIdx < 0) return 0.0;
+    final mainIds = {for (final v in targetVolumes) v.id};
+    int total = 0;
+    int completedBefore = 0;
+    for (int i = 0; i < series.volumes.length; i++) {
+      final v = series.volumes[i];
+      if (!mainIds.contains(v.id)) continue;
+      final pc = v.pageCount > 0 ? v.pageCount : 1;
+      if (i < origIdx) completedBefore += pc;
+      total += pc;
+    }
+    return total <= 0 ? 0.0 : (completedBefore / total).clamp(0.0, 1.0);
+  }
+
   int total = 0;
   int completedBefore = 0;
-  for (int i = 0; i < series.volumes.length; i++) {
-    final pc = series.volumes[i].pageCount > 0 ? series.volumes[i].pageCount : 1;
+  for (int i = 0; i < targetVolumes.length; i++) {
+    final pc =
+        targetVolumes[i].pageCount > 0 ? targetVolumes[i].pageCount : 1;
     if (i < volIdx) completedBefore += pc;
     total += pc;
   }
   if (total <= 0) return prog.ratio;
-  final currentVolPages = series.volumes[volIdx].pageCount > 0
-      ? series.volumes[volIdx].pageCount
+  final currentVolPages = targetVolumes[volIdx].pageCount > 0
+      ? targetVolumes[volIdx].pageCount
       : (prog.totalPages > 0 ? prog.totalPages : 1);
   final currentRead = (prog.pageIndex + 1).clamp(0, currentVolPages);
   return ((completedBefore + currentRead) / total).clamp(0.0, 1.0);
@@ -53,6 +85,7 @@ class ComicDetailPage extends StatefulWidget {
   final SyncController? sync;
   final bool fromReader;
   final bool initialManageChapters;
+  final String? initialExtraGroupId;
 
   const ComicDetailPage({
     super.key,
@@ -62,6 +95,7 @@ class ComicDetailPage extends StatefulWidget {
     this.sync,
     this.fromReader = false,
     this.initialManageChapters = false,
+    this.initialExtraGroupId,
   });
 
   @override
@@ -73,11 +107,13 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
   String _chapterQuery = '';
   bool _expandDesc = false;
   late bool _manageChapters;
+  String? _selectedExtraGroupId;
 
   @override
   void initState() {
     super.initState();
     _manageChapters = widget.initialManageChapters;
+    _selectedExtraGroupId = widget.initialExtraGroupId;
   }
 
   ComicSeries? _resolveLatest() {
@@ -117,27 +153,44 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
 
   void _enterReader(
     ComicSeries s, {
-    int? volumeIndex,
+    String? extraGroupId,
+    String? volumeId,
     int? pageIndex,
   }) {
     if (s.volumes.isEmpty) return;
-    final prog = widget.appState.comicProgress[s.id];
-    int resolvedVol = volumeIndex ?? 0;
+    final resolved =
+        resolveComicExtras(s, widget.appState.comicExtraGroupsFor(s.id));
+    final scopeVolumes = extraGroupId == null
+        ? resolved.mainVolumes
+        : (resolved.groupById(extraGroupId)?.volumes ?? const <ComicVolume>[]);
+    if (scopeVolumes.isEmpty) return;
+
+    final prog = extraGroupId == null
+        ? widget.appState.comicProgress[s.id]
+        : widget.appState.comicExtraProgressFor(s.id, extraGroupId);
+    int resolvedVol = 0;
     int? resolvedPage = pageIndex;
-    if (volumeIndex == null && prog != null) {
-      final idx = s.volumes.indexWhere((v) => v.id == prog.volumeId);
+
+    if (volumeId != null) {
+      final idx = scopeVolumes.indexWhere((v) => v.id == volumeId);
+      if (idx >= 0) resolvedVol = idx;
+    } else if (prog != null) {
+      final idx = scopeVolumes.indexWhere((v) => v.id == prog.volumeId);
       if (idx >= 0) {
         resolvedVol = idx;
         resolvedPage = prog.pageIndex;
       }
     }
-    resolvedVol = resolvedVol.clamp(0, s.volumes.length - 1);
+    resolvedVol = resolvedVol.clamp(0, scopeVolumes.length - 1);
+    final targetVol = scopeVolumes[resolvedVol];
 
     if (widget.fromReader) {
-      if (volumeIndex != null) {
+      if (volumeId != null || extraGroupId != widget.initialExtraGroupId) {
         Navigator.of(context).pop<ComicJumpResult>((
           volumeIndex: resolvedVol,
           pageIndex: resolvedPage ?? 0,
+          extraGroupId: extraGroupId,
+          volumeId: targetVol.id,
         ));
       } else {
         Navigator.of(context).pop();
@@ -150,12 +203,164 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
         builder: (_) => ComicReaderPage(
           series: s,
           initialVolumeIndex: resolvedVol,
+          initialVolumeId: targetVol.id,
           initialPageIndex: resolvedPage,
+          initialExtraGroupId: extraGroupId,
           appState: widget.appState,
           music: widget.music,
         ),
       ),
     );
+  }
+
+  List<ExtraPickEntry> _buildPickEntries(
+    ComicSeries s,
+    ResolvedComicExtras resolved, {
+    String? editingGroupId,
+  }) {
+    final groupNameById = {
+      for (final g in resolved.groups) g.group.id: g.group.name,
+    };
+    return List.generate(s.volumes.length, (i) {
+      final vol = s.volumes[i];
+      final ownerId = resolved.volumeToGroupId[vol.id];
+      final otherName = (ownerId != null && ownerId != editingGroupId)
+          ? groupNameById[ownerId]
+          : null;
+      final volSize = _fmtSize(vol.sizeBytes);
+      return ExtraPickEntry(
+        id: vol.id,
+        orderNumber: i + 1,
+        title: vol.title,
+        subtitle:
+            volSize.isNotEmpty ? '${vol.pageCount} 页 · $volSize' : '${vol.pageCount} 页',
+        otherGroupName: otherName,
+      );
+    });
+  }
+
+  Future<void> _createExtraGroup(ComicSeries s) async {
+    final name = await MediaExtraDialogs.promptGroupName(
+      context,
+      title: '新建番外',
+      confirmLabel: '下一步：选择话次',
+      hintText: '例如：番外篇、单行本特典、IF 线',
+    );
+    if (name == null || !mounted) return;
+    final resolved =
+        resolveComicExtras(s, widget.appState.comicExtraGroupsFor(s.id));
+    final picked = await MediaExtraDialogs.pickExtraEntries(
+      context,
+      groupName: name,
+      entries: _buildPickEntries(s, resolved),
+      initialSelectedIds: const {},
+      unitLabel: '话',
+    );
+    if (picked == null || !mounted) return;
+    final created = await widget.appState.createComicExtraGroup(
+      s.id,
+      name,
+      volumeIds: picked.toList(),
+      series: s,
+    );
+    if (!mounted) return;
+    setState(() => _selectedExtraGroupId = created.id);
+    AioToast.show(
+      context,
+      '已创建番外「${created.name}」（${picked.length} 话）',
+      tone: AioToastTone.success,
+    );
+  }
+
+  Future<void> _manageExtraGroupVolumes(
+    ComicSeries s,
+    ComicExtraGroup group,
+  ) async {
+    final resolved =
+        resolveComicExtras(s, widget.appState.comicExtraGroupsFor(s.id));
+    final currentIds = {
+      for (final v in (resolved.groupById(group.id)?.volumes ?? const <ComicVolume>[]))
+        v.id,
+    };
+    final picked = await MediaExtraDialogs.pickExtraEntries(
+      context,
+      groupName: group.name,
+      entries: _buildPickEntries(s, resolved, editingGroupId: group.id),
+      initialSelectedIds: currentIds,
+      unitLabel: '话',
+    );
+    if (picked == null || !mounted) return;
+    await widget.appState.setComicExtraGroupVolumes(
+      s.id,
+      group.id,
+      picked.toList(),
+      series: s,
+    );
+    if (!mounted) return;
+    AioToast.show(
+      context,
+      '已更新「${group.name}」（${picked.length} 话）',
+      tone: AioToastTone.success,
+    );
+  }
+
+  Future<void> _handleExtraGroupMenu(
+    ComicSeries s,
+    ComicExtraGroup group, {
+    Offset? globalPos,
+  }) async {
+    final resolved =
+        resolveComicExtras(s, widget.appState.comicExtraGroupsFor(s.id));
+    final count = resolved.groupById(group.id)?.volumes.length ?? 0;
+    final action = await MediaExtraDialogs.showGroupActionMenu(
+      context,
+      groupName: group.name,
+      itemCount: count,
+      unitLabel: '话',
+      globalPos: globalPos,
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case ExtraGroupMenuAction.manageChapters:
+        await _manageExtraGroupVolumes(s, group);
+      case ExtraGroupMenuAction.rename:
+        final nextName = await MediaExtraDialogs.promptGroupName(
+          context,
+          title: '重命名番外',
+          initialName: group.name,
+          confirmLabel: '保存',
+        );
+        if (nextName != null && nextName != group.name && mounted) {
+          await widget.appState.renameComicExtraGroup(s.id, group.id, nextName);
+          if (mounted) {
+            AioToast.show(
+              context,
+              '已重命名为「$nextName」',
+              tone: AioToastTone.success,
+            );
+          }
+        }
+      case ExtraGroupMenuAction.delete:
+        final confirmed = await MediaExtraDialogs.confirmDeleteGroup(
+          context,
+          groupName: group.name,
+          itemCount: count,
+          unitLabel: '话',
+        );
+        if (confirmed && mounted) {
+          await widget.appState.deleteComicExtraGroup(
+            s.id,
+            group.id,
+            series: s,
+          );
+          if (mounted) {
+            if (_selectedExtraGroupId == group.id) {
+              setState(() => _selectedExtraGroupId = null);
+            }
+            AioToast.show(context, '已删除番外分组「${group.name}」');
+          }
+        }
+    }
   }
 
   Future<void> _confirmDeleteVolume(ComicSeries s, ComicVolume vol) async {
@@ -266,24 +471,40 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
       builder: (context, _) {
         final scheme = Theme.of(context).colorScheme;
         final s = _resolveLatest() ?? widget.series;
+        final extraGroups = widget.appState.comicExtraGroupsFor(s.id);
+        final resolved = resolveComicExtras(s, extraGroups);
+        final activeExtra = resolved.groupById(_selectedExtraGroupId);
+        final activeExtraGroupId = activeExtra?.group.id;
+
         final progress = widget.appState.comicProgress[s.id];
-        final overallRatio = computeComicSeriesProgress(s, progress);
+        final overallRatio = computeComicSeriesProgress(
+          s,
+          progress,
+          extraGroups: extraGroups,
+        );
         final pct = (overallRatio * 100).round();
         final coverKey = comicCoverCacheKey(s);
 
         final mode = widget.appState.effectiveComicModeForSeries(s);
         final rtl = widget.appState.effectiveComicRtl(s);
         final volumes = s.volumes;
+        final canHaveExtras = volumes.length >= 2;
 
         final int currentVolIdx = progress == null
             ? -1
-            : volumes.indexWhere((v) => v.id == progress.volumeId);
+            : resolved.mainVolumes.indexWhere((v) => v.id == progress.volumeId);
         final ComicVolume? currentVol =
-            currentVolIdx >= 0 ? volumes[currentVolIdx] : null;
+            currentVolIdx >= 0 ? resolved.mainVolumes[currentVolIdx] : null;
+
+        final scopeVolumes =
+            activeExtra == null ? resolved.mainVolumes : activeExtra.volumes;
+        final activeScopeProgress = activeExtraGroupId == null
+            ? progress
+            : widget.appState.comicExtraProgressFor(s.id, activeExtraGroupId);
 
         final indexedVolumes = List.generate(
-          volumes.length,
-          (i) => (index: i, volume: volumes[i]),
+          scopeVolumes.length,
+          (i) => (index: i, volume: scopeVolumes[i]),
         );
         final visibleVolumes = () {
           var list = indexedVolumes;
@@ -407,7 +628,7 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                                           color: scheme.onSurfaceVariant,
                                         ),
                                       _MetaPill(
-                                        label: '${volumes.length} 话',
+                                        label: resolved.formatCountLabel(),
                                         color: scheme.onSurfaceVariant,
                                       ),
                                       _MetaPill(
@@ -525,10 +746,10 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                         ),
                       ),
 
-                    // 3. Chapter List Header + Sort + Per-Chapter Delete Toggle
+                    // 3. Chapter List Header + Extra Scope Pills + Sort + Per-Chapter Delete Toggle
                     SliverToBoxAdapter(
                       child: Padding(
-                        padding: const EdgeInsets.fromLTRB(20, 4, 14, 10),
+                        padding: const EdgeInsets.fromLTRB(20, 4, 14, 8),
                         child: Row(
                           children: [
                             Text(
@@ -540,17 +761,38 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                             ),
                             const SizedBox(width: 8),
                             Text(
-                              '共 ${volumes.length} 话',
+                              '共 ${resolved.formatCountLabel()}',
                               style: TextStyle(
                                 fontSize: 12,
                                 color: scheme.onSurfaceVariant,
                               ),
                             ),
                             const Spacer(),
+                            if (canHaveExtras && !resolved.hasGroups)
+                              TextButton.icon(
+                                onPressed: () => _createExtraGroup(s),
+                                style: TextButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                  ),
+                                ),
+                                icon: const Icon(Icons.add_rounded, size: 16),
+                                label: const Text(
+                                  '番外',
+                                  style: TextStyle(fontSize: 12.5),
+                                ),
+                              ),
                             if (volumes.length > 1 && !s.id.startsWith('vcms_'))
                               TextButton.icon(
                                 onPressed: () => setState(
                                   () => _manageChapters = !_manageChapters,
+                                ),
+                                style: TextButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                  ),
                                 ),
                                 icon: Icon(
                                   _manageChapters
@@ -575,6 +817,12 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                               onPressed: () => setState(
                                 () => _reverseChapters = !_reverseChapters,
                               ),
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                ),
+                              ),
                               icon: Icon(
                                 _reverseChapters
                                     ? Icons.arrow_upward_rounded
@@ -590,6 +838,92 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                         ),
                       ),
                     ),
+
+                    if (canHaveExtras && resolved.hasGroups)
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.only(bottom: 10),
+                          child: ExtraScopePillBar(
+                            mainCount: resolved.mainCount,
+                            extraGroups: [
+                              for (final g in resolved.groups)
+                                (
+                                  id: g.group.id,
+                                  name: g.group.name,
+                                  count: g.volumes.length,
+                                ),
+                            ],
+                            selectedGroupId: activeExtraGroupId,
+                            onSelect: (gid) => setState(() {
+                              _selectedExtraGroupId = gid;
+                              _chapterQuery = '';
+                            }),
+                            onCreateExtra: () => _createExtraGroup(s),
+                            onGroupMenu: (gid, {globalPos}) {
+                              final target = resolved.groupById(gid);
+                              if (target != null) {
+                                _handleExtraGroupMenu(
+                                  s,
+                                  target.group,
+                                  globalPos: globalPos,
+                                );
+                              }
+                            },
+                          ),
+                        ),
+                      ),
+
+                    if (activeExtra != null)
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(20, 0, 14, 8),
+                          child: Row(
+                            children: [
+                              Text(
+                                '番外进度独立记录，不影响正文',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                              const Spacer(),
+                              TextButton.icon(
+                                style: TextButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                  ),
+                                ),
+                                onPressed: () => _manageExtraGroupVolumes(
+                                  s,
+                                  activeExtra.group,
+                                ),
+                                icon: const Icon(
+                                  Icons.checklist_rounded,
+                                  size: 16,
+                                ),
+                                label: const Text(
+                                  '选择话次',
+                                  style: TextStyle(fontSize: 12.5),
+                                ),
+                              ),
+                              IconButton(
+                                tooltip: '番外分组选项',
+                                visualDensity: VisualDensity.compact,
+                                icon: Icon(
+                                  Icons.more_horiz_rounded,
+                                  size: 19,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                                onPressed: () => _handleExtraGroupMenu(
+                                  s,
+                                  activeExtra.group,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
 
                     if (_manageChapters)
                       SliverToBoxAdapter(
@@ -627,7 +961,7 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                         ),
                       ),
 
-                    if (volumes.length > 12)
+                    if (scopeVolumes.length > 12)
                       SliverToBoxAdapter(
                         child: Padding(
                           padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
@@ -662,6 +996,45 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                       ),
 
                     // 4. Chapters List
+                    if (visibleVolumes.isEmpty)
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(20, 28, 20, 40),
+                          child: Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  _chapterQuery.isNotEmpty
+                                      ? '没有匹配的话次'
+                                      : (activeExtra != null
+                                          ? '「${activeExtra.group.name}」还没有选入话次'
+                                          : '全部话次已归入番外，切换上方番外标签即可阅读'),
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    color: scheme.onSurfaceVariant,
+                                  ),
+                                ),
+                                if (activeExtra != null && _chapterQuery.isEmpty) ...[
+                                  const SizedBox(height: 12),
+                                  FilledButton.tonalIcon(
+                                    onPressed: () => _manageExtraGroupVolumes(
+                                      s,
+                                      activeExtra.group,
+                                    ),
+                                    icon: const Icon(
+                                      Icons.checklist_rounded,
+                                      size: 17,
+                                    ),
+                                    label: const Text('从目录选择话次'),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
+                      )
+                    else
                     SliverPadding(
                       padding: const EdgeInsets.fromLTRB(20, 0, 20, 28),
                       sliver: SliverList.separated(
@@ -673,9 +1046,8 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                         itemBuilder: (_, i) {
                           final entry = visibleVolumes[i];
                           final vol = entry.volume;
-                          final volIdx = entry.index;
-                          final isCurrent =
-                              progress != null && progress.volumeId == vol.id;
+                          final isCurrent = activeScopeProgress != null &&
+                              activeScopeProgress.volumeId == vol.id;
                           final volSize = _fmtSize(vol.sizeBytes);
                           return ListTile(
                             dense: true,
@@ -735,7 +1107,7 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                                   )
                                 : isCurrent
                                     ? Text(
-                                        '第 ${progress.pageIndex + 1}/${progress.totalPages} 页',
+                                        '第 ${activeScopeProgress.pageIndex + 1}/${activeScopeProgress.totalPages} 页',
                                         style: TextStyle(
                                           fontSize: 11.5,
                                           fontWeight: FontWeight.w600,
@@ -749,8 +1121,11 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                               } else {
                                 _enterReader(
                                   s,
-                                  volumeIndex: volIdx,
-                                  pageIndex: isCurrent ? progress.pageIndex : 0,
+                                  extraGroupId: activeExtraGroupId,
+                                  volumeId: vol.id,
+                                  pageIndex: isCurrent
+                                      ? activeScopeProgress.pageIndex
+                                      : 0,
                                 );
                               }
                             },
@@ -887,9 +1262,12 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                             ),
                             const Spacer(),
                             FilledButton.icon(
-                              onPressed: volumes.isEmpty
+                              onPressed: scopeVolumes.isEmpty
                                   ? null
-                                  : () => _enterReader(s),
+                                  : () => _enterReader(
+                                        s,
+                                        extraGroupId: activeExtraGroupId,
+                                      ),
                               style: FilledButton.styleFrom(
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 22,
@@ -904,7 +1282,11 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                                 size: 18,
                               ),
                               label: Text(
-                                progress != null ? '继续阅读' : '阅读',
+                                activeExtraGroupId != null
+                                    ? (activeScopeProgress != null
+                                        ? '继续番外'
+                                        : '阅读番外')
+                                    : (progress != null ? '继续阅读' : '阅读'),
                                 style: const TextStyle(
                                   fontSize: 14.5,
                                   fontWeight: FontWeight.w600,

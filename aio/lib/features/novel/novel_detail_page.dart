@@ -4,7 +4,9 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/services/native_pdf_service.dart';
 import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/async_cover.dart';
+import 'package:aio/core/widgets/media_extra_dialogs.dart';
 import 'package:aio/core/widgets/media_metadata_editor.dart';
 import 'package:aio/core/widgets/stable_safe_area.dart';
 import 'package:aio/features/music/music_controller.dart';
@@ -21,6 +23,7 @@ typedef NovelJumpResult = ({
   int chapterIndex,
   double scrollRatio,
   String? highlightText,
+  String? extraGroupId,
 });
 
 class NovelDetailPage extends StatefulWidget {
@@ -29,6 +32,7 @@ class NovelDetailPage extends StatefulWidget {
   final MusicController music;
   final SyncController? sync;
   final bool fromReader;
+  final String? initialExtraGroupId;
 
   const NovelDetailPage({
     super.key,
@@ -37,6 +41,7 @@ class NovelDetailPage extends StatefulWidget {
     required this.music,
     this.sync,
     this.fromReader = false,
+    this.initialExtraGroupId,
   });
 
   @override
@@ -51,6 +56,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
   bool _reverseToc = false;
   String _tocQuery = '';
   bool _expandDesc = false;
+  String? _selectedExtraGroupId;
 
   bool get _isPdf => widget.novel.format == 'pdf';
 
@@ -76,6 +82,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
   @override
   void initState() {
     super.initState();
+    _selectedExtraGroupId = widget.initialExtraGroupId;
     if (_isPdf) {
       final cachedPdf = NativePdfService.instance.peekInfo(widget.novel.absPath);
       if (cachedPdf != null) {
@@ -162,14 +169,44 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
     int? chapterIndex,
     double? scrollRatio,
     String? highlightText,
+    String? extraGroupId,
   }) {
     if (widget.fromReader) {
-      if (chapterIndex != null) {
-        Navigator.of(context).pop<NovelJumpResult>((
-          chapterIndex: chapterIndex,
-          scrollRatio: scrollRatio ?? 0.0,
-          highlightText: highlightText,
-        ));
+      if (chapterIndex != null || extraGroupId != widget.initialExtraGroupId) {
+        final chapters = _toc?.chapters ?? const <NovelChapterMeta>[];
+        final resolved = resolveNovelExtras(
+          chapters,
+          widget.appState.novelExtraGroupsFor(widget.novel.id),
+        );
+        final scopeChapters = extraGroupId == null
+            ? resolved.mainChapters
+            : (resolved.groupById(extraGroupId)?.chapters ??
+                const <NovelChapterMeta>[]);
+        final saved = extraGroupId == null
+            ? widget.appState.novelProgress[widget.novel.id]
+            : widget.appState
+                .novelExtraProgressFor(widget.novel.id, extraGroupId);
+        int? targetCh = chapterIndex;
+        double targetRatio = scrollRatio ?? 0.0;
+        if (targetCh == null && scopeChapters.isNotEmpty) {
+          if (saved != null &&
+              scopeChapters.any((c) => c.index == saved.chapterIndex)) {
+            targetCh = saved.chapterIndex;
+            targetRatio = saved.scrollRatio;
+          } else {
+            targetCh = scopeChapters.first.index;
+          }
+        }
+        if (targetCh != null) {
+          Navigator.of(context).pop<NovelJumpResult>((
+            chapterIndex: targetCh,
+            scrollRatio: targetRatio,
+            highlightText: highlightText,
+            extraGroupId: extraGroupId,
+          ));
+        } else {
+          Navigator.of(context).pop();
+        }
       } else {
         Navigator.of(context).pop();
       }
@@ -191,9 +228,190 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                 initialChapterIndex: chapterIndex,
                 initialScrollRatio: scrollRatio,
                 initialHighlightText: highlightText,
+                initialExtraGroupId: extraGroupId,
               ),
       ),
     );
+  }
+
+  List<ExtraPickEntry> _buildPickEntries(
+    List<NovelChapterMeta> chapters,
+    ResolvedNovelExtras resolved, {
+    String? editingGroupId,
+  }) {
+    final groupNameById = {
+      for (final g in resolved.groups) g.group.id: g.group.name,
+    };
+    return List.generate(chapters.length, (i) {
+      final ch = chapters[i];
+      final ownerId = resolved.chapterToGroupId[ch.index];
+      final otherName = (ownerId != null && ownerId != editingGroupId)
+          ? groupNameById[ownerId]
+          : null;
+      return ExtraPickEntry(
+        id: ch.index.toString(),
+        orderNumber: i + 1,
+        title: _convert(ch.title),
+        subtitle: _fmtChars(ch.charCount),
+        otherGroupName: otherName,
+      );
+    });
+  }
+
+  List<NovelChapterRef> _refsFromPickedIds(
+    List<NovelChapterMeta> chapters,
+    Set<String> pickedIds,
+  ) {
+    final byId = {for (final ch in chapters) ch.index.toString(): ch};
+    final refs = <NovelChapterRef>[];
+    for (final id in pickedIds) {
+      final ch = byId[id];
+      if (ch != null) refs.add(NovelChapterRef.fromMeta(ch));
+    }
+    refs.sort((a, b) => a.index.compareTo(b.index));
+    return refs;
+  }
+
+  Future<void> _createExtraGroup(
+    NovelItem novel,
+    List<NovelChapterMeta> chapters,
+  ) async {
+    final name = await MediaExtraDialogs.promptGroupName(
+      context,
+      title: '新建番外',
+      confirmLabel: '下一步：选择章节',
+      hintText: '例如：婚后番外、IF 线、特典',
+    );
+    if (name == null || !mounted) return;
+    final resolved = resolveNovelExtras(
+      chapters,
+      widget.appState.novelExtraGroupsFor(novel.id),
+    );
+    final picked = await MediaExtraDialogs.pickExtraEntries(
+      context,
+      groupName: name,
+      entries: _buildPickEntries(chapters, resolved),
+      initialSelectedIds: const {},
+      unitLabel: '章',
+    );
+    if (picked == null || !mounted) return;
+    final refs = _refsFromPickedIds(chapters, picked);
+    final created = await widget.appState.createNovelExtraGroup(
+      novel.id,
+      name,
+      chapters: refs,
+      tocChapters: chapters,
+    );
+    if (!mounted) return;
+    setState(() => _selectedExtraGroupId = created.id);
+    AioToast.show(
+      context,
+      '已创建番外「${created.name}」（${refs.length} 章）',
+      tone: AioToastTone.success,
+    );
+  }
+
+  Future<void> _manageExtraGroupChapters(
+    NovelItem novel,
+    List<NovelChapterMeta> chapters,
+    NovelExtraGroup group,
+  ) async {
+    final resolved = resolveNovelExtras(
+      chapters,
+      widget.appState.novelExtraGroupsFor(novel.id),
+    );
+    final currentIds = {
+      for (final ch
+          in (resolved.groupById(group.id)?.chapters ?? const <NovelChapterMeta>[]))
+        ch.index.toString(),
+    };
+    final picked = await MediaExtraDialogs.pickExtraEntries(
+      context,
+      groupName: group.name,
+      entries: _buildPickEntries(chapters, resolved, editingGroupId: group.id),
+      initialSelectedIds: currentIds,
+      unitLabel: '章',
+    );
+    if (picked == null || !mounted) return;
+    final refs = _refsFromPickedIds(chapters, picked);
+    await widget.appState.setNovelExtraGroupChapters(
+      novel.id,
+      group.id,
+      refs,
+      tocChapters: chapters,
+    );
+    if (!mounted) return;
+    AioToast.show(
+      context,
+      '已更新「${group.name}」（${refs.length} 章）',
+      tone: AioToastTone.success,
+    );
+  }
+
+  Future<void> _handleExtraGroupMenu(
+    NovelItem novel,
+    List<NovelChapterMeta> chapters,
+    NovelExtraGroup group, {
+    Offset? globalPos,
+  }) async {
+    final resolved = resolveNovelExtras(
+      chapters,
+      widget.appState.novelExtraGroupsFor(novel.id),
+    );
+    final count = resolved.groupById(group.id)?.chapters.length ?? 0;
+    final action = await MediaExtraDialogs.showGroupActionMenu(
+      context,
+      groupName: group.name,
+      itemCount: count,
+      unitLabel: '章',
+      globalPos: globalPos,
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case ExtraGroupMenuAction.manageChapters:
+        await _manageExtraGroupChapters(novel, chapters, group);
+      case ExtraGroupMenuAction.rename:
+        final nextName = await MediaExtraDialogs.promptGroupName(
+          context,
+          title: '重命名番外',
+          initialName: group.name,
+          confirmLabel: '保存',
+        );
+        if (nextName != null && nextName != group.name && mounted) {
+          await widget.appState.renameNovelExtraGroup(
+            novel.id,
+            group.id,
+            nextName,
+          );
+          if (mounted) {
+            AioToast.show(
+              context,
+              '已重命名为「$nextName」',
+              tone: AioToastTone.success,
+            );
+          }
+        }
+      case ExtraGroupMenuAction.delete:
+        final confirmed = await MediaExtraDialogs.confirmDeleteGroup(
+          context,
+          groupName: group.name,
+          itemCount: count,
+          unitLabel: '章',
+        );
+        if (confirmed && mounted) {
+          await widget.appState.deleteNovelExtraGroup(
+            novel.id,
+            group.id,
+            tocChapters: chapters,
+          );
+          if (mounted) {
+            if (_selectedExtraGroupId == group.id) {
+              setState(() => _selectedExtraGroupId = null);
+            }
+            AioToast.show(context, '已删除番外分组「${group.name}」');
+          }
+        }
+    }
   }
 
   Future<void> _confirmDelete() async {
@@ -395,12 +613,21 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                                 ),
                                 onTap: () {
                                   Navigator.pop(ctx);
+                                  final chapters =
+                                      _toc?.chapters ?? const <NovelChapterMeta>[];
+                                  final resolved = resolveNovelExtras(
+                                    chapters,
+                                    widget.appState
+                                        .novelExtraGroupsFor(widget.novel.id),
+                                  );
                                   _enterReader(
                                     chapterIndex: bm.chapterIndex,
                                     scrollRatio: bm.scrollRatio,
                                     highlightText: bm.snippet.isNotEmpty
                                         ? bm.snippet
                                         : null,
+                                    extraGroupId:
+                                        resolved.chapterToGroupId[bm.chapterIndex],
                                   );
                                 },
                               );
@@ -427,17 +654,44 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
         final bookmarks = widget.appState.novelBookmarks[novel.id] ?? const [];
         final toc = _toc;
         final chapters = toc?.chapters ?? const <NovelChapterMeta>[];
+        final extraGroups = widget.appState.novelExtraGroupsFor(novel.id);
+        final resolved = resolveNovelExtras(chapters, extraGroups);
+        final activeExtra = resolved.groupById(_selectedExtraGroupId);
+        final activeExtraGroupId = activeExtra?.group.id;
+        final canHaveExtras = !_isPdf && chapters.length >= 2;
+
+        final scopeChapters =
+            activeExtra == null ? resolved.mainChapters : activeExtra.chapters;
+        final activeScopeProgress = activeExtraGroupId == null
+            ? progress
+            : widget.appState
+                .novelExtraProgressFor(novel.id, activeExtraGroupId);
+
         final tags = toc?.tags ?? const <String>[];
         final coverKey = 'nvl_${novel.id}_${novel.modifiedMs}';
-        final pct = ((progress?.overallProgress ?? 0) * 100).round();
+        final double effectiveMainRatio = () {
+          if (progress == null) return 0.0;
+          if (_isPdf || resolved.mainChapters.isEmpty) {
+            return progress.overallProgress;
+          }
+          final pos = resolved.mainChapters
+              .indexWhere((c) => c.index == progress.chapterIndex);
+          if (pos >= 0) {
+            return ((pos + progress.scrollRatio.clamp(0.0, 1.0)) /
+                    resolved.mainChapters.length)
+                .clamp(0.0, 1.0);
+          }
+          return progress.overallProgress;
+        }();
+        final pct = (effectiveMainRatio * 100).round();
 
         final List<NovelChapterMeta> visibleChapters;
         if (_tocQuery.isEmpty) {
           visibleChapters =
-              _reverseToc ? chapters.reversed.toList() : chapters;
+              _reverseToc ? scopeChapters.reversed.toList() : scopeChapters;
         } else {
           final q = _tocQuery.toLowerCase();
-          final matched = chapters
+          final matched = scopeChapters
               .where((c) =>
                   c.title.toLowerCase().contains(q) ||
                   _convert(c.title).toLowerCase().contains(q))
@@ -573,7 +827,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                                       ),
                                     if (!_isPdf && chapters.isNotEmpty)
                                       _MetaPill(
-                                        label: '${chapters.length} 章',
+                                        label: resolved.formatCountLabel(),
                                         color: scheme.onSurfaceVariant,
                                       ),
                                     if (charsLabel.isNotEmpty)
@@ -602,7 +856,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                                   ClipRRect(
                                     borderRadius: BorderRadius.circular(4),
                                     child: LinearProgressIndicator(
-                                      value: progress.overallProgress,
+                                      value: effectiveMainRatio,
                                       minHeight: 4,
                                       backgroundColor:
                                           scheme.surfaceContainerHighest,
@@ -610,9 +864,23 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                                   ),
                                   const SizedBox(height: 5),
                                   Text(
-                                    _isPdf
-                                        ? '已读 $pct% · 第 ${progress.chapterIndex + 1} 页'
-                                        : '已读 $pct% · 第 ${progress.chapterIndex + 1} 章',
+                                    () {
+                                      if (_isPdf) {
+                                        return '已读 $pct% · 第 ${progress.chapterIndex + 1} 页';
+                                      }
+                                      if (resolved.extraCount > 0 &&
+                                          resolved.mainChapters.isNotEmpty) {
+                                        final mainPos = resolved.mainChapters
+                                            .indexWhere(
+                                          (c) =>
+                                              c.index == progress.chapterIndex,
+                                        );
+                                        if (mainPos >= 0) {
+                                          return '正文已读 $pct% · 第 ${mainPos + 1}/${resolved.mainCount} 章';
+                                        }
+                                      }
+                                      return '已读 $pct% · 第 ${progress.chapterIndex + 1} 章';
+                                    }(),
                                     style: TextStyle(
                                       fontSize: 12,
                                       color: scheme.onSurfaceVariant,
@@ -737,7 +1005,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                   else ...[
                   SliverToBoxAdapter(
                     child: Padding(
-                      padding: const EdgeInsets.fromLTRB(20, 4, 16, 10),
+                      padding: const EdgeInsets.fromLTRB(20, 4, 16, 8),
                       child: Row(
                         children: [
                           Text(
@@ -750,7 +1018,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                           if (chapters.isNotEmpty) ...[
                             const SizedBox(width: 8),
                             Text(
-                              '共 ${chapters.length} 章',
+                              '共 ${resolved.formatCountLabel()}',
                               style: TextStyle(
                                 fontSize: 12,
                                 color: scheme.onSurfaceVariant,
@@ -758,9 +1026,29 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                             ),
                           ],
                           const Spacer(),
+                          if (canHaveExtras && !resolved.hasGroups)
+                            TextButton.icon(
+                              onPressed: () =>
+                                  _createExtraGroup(novel, chapters),
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 8),
+                              ),
+                              icon: const Icon(Icons.add_rounded, size: 16),
+                              label: const Text(
+                                '番外',
+                                style: TextStyle(fontSize: 12.5),
+                              ),
+                            ),
                           TextButton.icon(
                             onPressed: () =>
                                 setState(() => _reverseToc = !_reverseToc),
+                            style: TextButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 8),
+                            ),
                             icon: Icon(
                               _reverseToc
                                   ? Icons.arrow_upward_rounded
@@ -777,7 +1065,96 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                     ),
                   ),
 
-                  if (chapters.length > 12)
+                  if (canHaveExtras && resolved.hasGroups)
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.only(bottom: 10),
+                        child: ExtraScopePillBar(
+                          mainCount: resolved.mainCount,
+                          extraGroups: [
+                            for (final g in resolved.groups)
+                              (
+                                id: g.group.id,
+                                name: g.group.name,
+                                count: g.chapters.length,
+                              ),
+                          ],
+                          selectedGroupId: activeExtraGroupId,
+                          onSelect: (gid) => setState(() {
+                            _selectedExtraGroupId = gid;
+                            _tocQuery = '';
+                          }),
+                          onCreateExtra: () =>
+                              _createExtraGroup(novel, chapters),
+                          onGroupMenu: (gid, {globalPos}) {
+                            final target = resolved.groupById(gid);
+                            if (target != null) {
+                              _handleExtraGroupMenu(
+                                novel,
+                                chapters,
+                                target.group,
+                                globalPos: globalPos,
+                              );
+                            }
+                          },
+                        ),
+                      ),
+                    ),
+
+                  if (activeExtra != null)
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 0, 14, 8),
+                        child: Row(
+                          children: [
+                            Text(
+                              '番外进度独立记录，不影响正文',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: scheme.onSurfaceVariant,
+                              ),
+                            ),
+                            const Spacer(),
+                            TextButton.icon(
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 8),
+                              ),
+                              onPressed: () => _manageExtraGroupChapters(
+                                novel,
+                                chapters,
+                                activeExtra.group,
+                              ),
+                              icon: const Icon(
+                                Icons.checklist_rounded,
+                                size: 16,
+                              ),
+                              label: const Text(
+                                '选择章节',
+                                style: TextStyle(fontSize: 12.5),
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: '番外分组选项',
+                              visualDensity: VisualDensity.compact,
+                              icon: Icon(
+                                Icons.more_horiz_rounded,
+                                size: 19,
+                                color: scheme.onSurfaceVariant,
+                              ),
+                              onPressed: () => _handleExtraGroupMenu(
+                                novel,
+                                chapters,
+                                activeExtra.group,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+
+                  if (scopeChapters.length > 12)
                     SliverToBoxAdapter(
                       child: Padding(
                         padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
@@ -831,6 +1208,45 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                         ),
                       ),
                     )
+                  else if (visibleChapters.isEmpty)
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 28, 20, 40),
+                        child: Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                _tocQuery.isNotEmpty
+                                    ? '没有匹配的章节'
+                                    : (activeExtra != null
+                                        ? '「${activeExtra.group.name}」还没有选入章节'
+                                        : '全部章节已归入番外，切换上方番外标签即可阅读'),
+                                style: TextStyle(
+                                  fontSize: 13.5,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                              if (activeExtra != null && _tocQuery.isEmpty) ...[
+                                const SizedBox(height: 12),
+                                FilledButton.tonalIcon(
+                                  onPressed: () => _manageExtraGroupChapters(
+                                    novel,
+                                    chapters,
+                                    activeExtra.group,
+                                  ),
+                                  icon: const Icon(
+                                    Icons.checklist_rounded,
+                                    size: 17,
+                                  ),
+                                  label: const Text('从目录选择章节'),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+                    )
                   else
                     SliverPadding(
                       padding: const EdgeInsets.fromLTRB(20, 0, 20, 28),
@@ -842,11 +1258,11 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                         ),
                         itemBuilder: (_, i) {
                           final ch = visibleChapters[i];
-                          final isCurrent =
-                              progress != null && progress.chapterIndex == ch.index;
+                          final isCurrent = activeScopeProgress != null &&
+                              activeScopeProgress.chapterIndex == ch.index;
                           final chChars = _fmtChars(ch.charCount);
                           final chPct = isCurrent
-                              ? '${(progress.scrollRatio * 100).round()}%'
+                              ? '${(activeScopeProgress.scrollRatio * 100).round()}%'
                               : '';
                           return ListTile(
                             dense: true,
@@ -898,7 +1314,10 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                                 : null,
                             onTap: () => _enterReader(
                               chapterIndex: ch.index,
-                              scrollRatio: 0.0,
+                              scrollRatio: isCurrent
+                                  ? activeScopeProgress.scrollRatio
+                                  : 0.0,
+                              extraGroupId: activeExtraGroupId,
                             ),
                           );
                         },
@@ -1029,7 +1448,13 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                           ),
                           const Spacer(),
                           FilledButton.icon(
-                            onPressed: () => _enterReader(),
+                            onPressed: (!_isPdf &&
+                                    !_loading &&
+                                    scopeChapters.isEmpty)
+                                ? null
+                                : () => _enterReader(
+                                      extraGroupId: activeExtraGroupId,
+                                    ),
                             style: FilledButton.styleFrom(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 22,
@@ -1044,7 +1469,11 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                               size: 18,
                             ),
                             label: Text(
-                              progress != null ? '继续阅读' : '阅读',
+                              activeExtraGroupId != null
+                                  ? (activeScopeProgress != null
+                                      ? '继续番外'
+                                      : '阅读番外')
+                                  : (progress != null ? '继续阅读' : '阅读'),
                               style: const TextStyle(
                                 fontSize: 14.5,
                                 fontWeight: FontWeight.w600,

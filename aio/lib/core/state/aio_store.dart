@@ -8,12 +8,15 @@ import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'package:aio/core/services/native_pdf_service.dart';
+import 'package:aio/core/state/media_extras.dart';
 import 'package:aio/core/theme/window_chrome.dart';
 import 'package:aio/features/novel/novel_session_cache.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
 import 'package:aio/src/rust/api/vault.dart' as rust_vault;
+
+export 'package:aio/core/state/media_extras.dart';
 
 String _generateDeviceId() {
   final rng = Random.secure();
@@ -540,6 +543,8 @@ class NovelProgress {
   final int charOffset;
   final int totalChapters;
   final int updatedAtMs;
+  final int? mainPosition;
+  final int? mainTotal;
 
   const NovelProgress({
     required this.chapterIndex,
@@ -547,12 +552,21 @@ class NovelProgress {
     required this.charOffset,
     required this.totalChapters,
     required this.updatedAtMs,
+    this.mainPosition,
+    this.mainTotal,
   });
 
   double get overallProgress {
-    if (totalChapters <= 0) return 0;
-    return ((chapterIndex + scrollRatio.clamp(0.0, 1.0)) / totalChapters)
-        .clamp(0.0, 1.0);
+    final effTotal =
+        (mainTotal != null && mainTotal! > 0) ? mainTotal! : totalChapters;
+    final effIdx = (mainTotal != null &&
+            mainTotal! > 0 &&
+            mainPosition != null &&
+            mainPosition! >= 0)
+        ? mainPosition!
+        : chapterIndex;
+    if (effTotal <= 0) return 0;
+    return ((effIdx + scrollRatio.clamp(0.0, 1.0)) / effTotal).clamp(0.0, 1.0);
   }
 
   Map<String, dynamic> toJson() => {
@@ -561,6 +575,8 @@ class NovelProgress {
         'charOffset': charOffset,
         'totalChapters': totalChapters,
         'updatedAtMs': updatedAtMs,
+        if (mainPosition != null) 'mainPosition': mainPosition,
+        if (mainTotal != null) 'mainTotal': mainTotal,
       };
 
   factory NovelProgress.fromJson(Map<String, dynamic> j) => NovelProgress(
@@ -569,6 +585,8 @@ class NovelProgress {
         charOffset: (j['charOffset'] as num?)?.toInt() ?? 0,
         totalChapters: (j['totalChapters'] as num?)?.toInt() ?? 1,
         updatedAtMs: (j['updatedAtMs'] as num?)?.toInt() ?? 0,
+        mainPosition: (j['mainPosition'] as num?)?.toInt(),
+        mainTotal: (j['mainTotal'] as num?)?.toInt(),
       );
 }
 
@@ -788,8 +806,14 @@ class AioAppState extends ChangeNotifier {
   final Map<String, NovelProgress> _pubNovelProgress = {};
   final Map<String, List<NovelBookmark>> _pubNovelBookmarks = {};
   final List<NovelCollection> _pubNovelCollections = [];
+  final Map<String, List<NovelExtraGroup>> _pubNovelExtraGroups = {};
+  final Map<String, Map<String, NovelProgress>> _pubNovelExtraProgress = {};
+  final Map<String, int> _pubNovelExtrasUpdatedAtMs = {};
   final Map<String, ComicProgress> _pubComicProgress = {};
   final List<ComicCollection> _pubComicCollections = [];
+  final Map<String, List<ComicExtraGroup>> _pubComicExtraGroups = {};
+  final Map<String, Map<String, ComicProgress>> _pubComicExtraProgress = {};
+  final Map<String, int> _pubComicExtrasUpdatedAtMs = {};
   final Map<String, String> _pubComicModeOverrides = {};
   final Map<String, bool> _pubComicRtlOverrides = {};
   final Map<String, bool> _pubComicCoverOffsetOverrides = {};
@@ -802,8 +826,12 @@ class AioAppState extends ChangeNotifier {
   final Map<String, NovelProgress> _vaultNovelProgress = {};
   final Map<String, List<NovelBookmark>> _vaultNovelBookmarks = {};
   final List<NovelCollection> _vaultNovelCollections = [];
+  final Map<String, List<NovelExtraGroup>> _vaultNovelExtraGroups = {};
+  final Map<String, Map<String, NovelProgress>> _vaultNovelExtraProgress = {};
   final Map<String, ComicProgress> _vaultComicProgress = {};
   final List<ComicCollection> _vaultComicCollections = [];
+  final Map<String, List<ComicExtraGroup>> _vaultComicExtraGroups = {};
+  final Map<String, Map<String, ComicProgress>> _vaultComicExtraProgress = {};
   final Map<String, String> _vaultComicModeOverrides = {};
   final Map<String, bool> _vaultComicRtlOverrides = {};
   final Map<String, bool> _vaultComicCoverOffsetOverrides = {};
@@ -818,10 +846,18 @@ class AioAppState extends ChangeNotifier {
       isVaultUnlocked ? _vaultNovelBookmarks : _pubNovelBookmarks;
   List<NovelCollection> get novelCollections =>
       isVaultUnlocked ? _vaultNovelCollections : _pubNovelCollections;
+  Map<String, List<NovelExtraGroup>> get novelExtraGroups =>
+      isVaultUnlocked ? _vaultNovelExtraGroups : _pubNovelExtraGroups;
+  Map<String, Map<String, NovelProgress>> get novelExtraProgress =>
+      isVaultUnlocked ? _vaultNovelExtraProgress : _pubNovelExtraProgress;
   Map<String, ComicProgress> get comicProgress =>
       isVaultUnlocked ? _vaultComicProgress : _pubComicProgress;
   List<ComicCollection> get comicCollections =>
       isVaultUnlocked ? _vaultComicCollections : _pubComicCollections;
+  Map<String, List<ComicExtraGroup>> get comicExtraGroups =>
+      isVaultUnlocked ? _vaultComicExtraGroups : _pubComicExtraGroups;
+  Map<String, Map<String, ComicProgress>> get comicExtraProgress =>
+      isVaultUnlocked ? _vaultComicExtraProgress : _pubComicExtraProgress;
   Map<String, String> get comicModeOverrides =>
       isVaultUnlocked ? _vaultComicModeOverrides : _pubComicModeOverrides;
   Map<String, bool> get comicRtlOverrides =>
@@ -1005,8 +1041,12 @@ class AioAppState extends ChangeNotifier {
     _vaultNovelProgress.clear();
     _vaultNovelBookmarks.clear();
     _vaultNovelCollections.clear();
+    _vaultNovelExtraGroups.clear();
+    _vaultNovelExtraProgress.clear();
     _vaultComicProgress.clear();
     _vaultComicCollections.clear();
+    _vaultComicExtraGroups.clear();
+    _vaultComicExtraProgress.clear();
     _vaultComicModeOverrides.clear();
     _vaultComicRtlOverrides.clear();
     _vaultComicCoverOffsetOverrides.clear();
@@ -1047,6 +1087,32 @@ class AioAppState extends ChangeNotifier {
           nc.whereType<Map<String, dynamic>>().map(NovelCollection.fromJson),
         );
       }
+      final neg = map['novelExtraGroups'] as Map<String, dynamic>?;
+      if (neg != null) {
+        for (final entry in neg.entries) {
+          if (entry.value is List<dynamic>) {
+            _vaultNovelExtraGroups[entry.key] = (entry.value as List<dynamic>)
+                .whereType<Map<String, dynamic>>()
+                .map(NovelExtraGroup.fromJson)
+                .toList();
+          }
+        }
+      }
+      final nep = map['novelExtraProgress'] as Map<String, dynamic>?;
+      if (nep != null) {
+        for (final entry in nep.entries) {
+          if (entry.value is Map<String, dynamic>) {
+            final inner = <String, NovelProgress>{};
+            for (final ge in (entry.value as Map<String, dynamic>).entries) {
+              if (ge.value is Map<String, dynamic>) {
+                inner[ge.key] =
+                    NovelProgress.fromJson(ge.value as Map<String, dynamic>);
+              }
+            }
+            if (inner.isNotEmpty) _vaultNovelExtraProgress[entry.key] = inner;
+          }
+        }
+      }
       final cp = map['comicProgress'] as Map<String, dynamic>?;
       if (cp != null) {
         for (final entry in cp.entries) {
@@ -1061,6 +1127,32 @@ class AioAppState extends ChangeNotifier {
         _vaultComicCollections.addAll(
           cc.whereType<Map<String, dynamic>>().map(ComicCollection.fromJson),
         );
+      }
+      final ceg = map['comicExtraGroups'] as Map<String, dynamic>?;
+      if (ceg != null) {
+        for (final entry in ceg.entries) {
+          if (entry.value is List<dynamic>) {
+            _vaultComicExtraGroups[entry.key] = (entry.value as List<dynamic>)
+                .whereType<Map<String, dynamic>>()
+                .map(ComicExtraGroup.fromJson)
+                .toList();
+          }
+        }
+      }
+      final cep = map['comicExtraProgress'] as Map<String, dynamic>?;
+      if (cep != null) {
+        for (final entry in cep.entries) {
+          if (entry.value is Map<String, dynamic>) {
+            final inner = <String, ComicProgress>{};
+            for (final ge in (entry.value as Map<String, dynamic>).entries) {
+              if (ge.value is Map<String, dynamic>) {
+                inner[ge.key] =
+                    ComicProgress.fromJson(ge.value as Map<String, dynamic>);
+              }
+            }
+            if (inner.isNotEmpty) _vaultComicExtraProgress[entry.key] = inner;
+          }
+        }
       }
       final cm = map['comicModeOverrides'] as Map<String, dynamic>?;
       if (cm != null) {
@@ -1120,10 +1212,28 @@ class AioAppState extends ChangeNotifier {
         ),
         'novelCollections':
             _vaultNovelCollections.map((c) => c.toJson()).toList(),
+        'novelExtraGroups': _vaultNovelExtraGroups.map(
+          (k, v) => MapEntry(k, v.map((g) => g.toJson()).toList()),
+        ),
+        'novelExtraProgress': _vaultNovelExtraProgress.map(
+          (k, v) => MapEntry(
+            k,
+            v.map((gk, gp) => MapEntry(gk, gp.toJson())),
+          ),
+        ),
         'comicProgress':
             _vaultComicProgress.map((k, v) => MapEntry(k, v.toJson())),
         'comicCollections':
             _vaultComicCollections.map((c) => c.toJson()).toList(),
+        'comicExtraGroups': _vaultComicExtraGroups.map(
+          (k, v) => MapEntry(k, v.map((g) => g.toJson()).toList()),
+        ),
+        'comicExtraProgress': _vaultComicExtraProgress.map(
+          (k, v) => MapEntry(
+            k,
+            v.map((gk, gp) => MapEntry(gk, gp.toJson())),
+          ),
+        ),
         'comicModeOverrides': _vaultComicModeOverrides,
         'comicRtlOverrides': _vaultComicRtlOverrides,
         'comicCoverOffsetOverrides': _vaultComicCoverOffsetOverrides,
@@ -1423,6 +1533,15 @@ class AioAppState extends ChangeNotifier {
     );
     if (ok) {
       _coverCache.removeWhere((k, _) => k.contains(itemId));
+      if (category == 'novel') {
+        _vaultNovelExtraGroups.remove(itemId);
+        _vaultNovelExtraProgress.remove(itemId);
+        await _saveVaultStateToDisk();
+      } else if (category == 'comic') {
+        _vaultComicExtraGroups.remove(itemId);
+        _vaultComicExtraProgress.remove(itemId);
+        await _saveVaultStateToDisk();
+      }
       await refreshVaultLibrary();
     }
     return ok;
@@ -1553,6 +1672,39 @@ class AioAppState extends ChangeNotifier {
               .map(NovelCollection.fromJson),
         );
       }
+      final neg = map['novelExtraGroups'] as Map<String, dynamic>?;
+      if (neg != null) {
+        for (final entry in neg.entries) {
+          if (entry.value is List<dynamic>) {
+            _pubNovelExtraGroups[entry.key] = (entry.value as List<dynamic>)
+                .whereType<Map<String, dynamic>>()
+                .map(NovelExtraGroup.fromJson)
+                .toList();
+          }
+        }
+      }
+      final negTs = map['novelExtrasUpdatedAtMs'] as Map<String, dynamic>?;
+      if (negTs != null) {
+        for (final entry in negTs.entries) {
+          _pubNovelExtrasUpdatedAtMs[entry.key] =
+              (entry.value as num?)?.toInt() ?? 0;
+        }
+      }
+      final nep = map['novelExtraProgress'] as Map<String, dynamic>?;
+      if (nep != null) {
+        for (final entry in nep.entries) {
+          if (entry.value is Map<String, dynamic>) {
+            final inner = <String, NovelProgress>{};
+            for (final ge in (entry.value as Map<String, dynamic>).entries) {
+              if (ge.value is Map<String, dynamic>) {
+                inner[ge.key] =
+                    NovelProgress.fromJson(ge.value as Map<String, dynamic>);
+              }
+            }
+            if (inner.isNotEmpty) _pubNovelExtraProgress[entry.key] = inner;
+          }
+        }
+      }
 
       final cp = map['comicProgress'] as Map<String, dynamic>?;
       if (cp != null) {
@@ -1568,6 +1720,39 @@ class AioAppState extends ChangeNotifier {
               .whereType<Map<String, dynamic>>()
               .map(ComicCollection.fromJson),
         );
+      }
+      final ceg = map['comicExtraGroups'] as Map<String, dynamic>?;
+      if (ceg != null) {
+        for (final entry in ceg.entries) {
+          if (entry.value is List<dynamic>) {
+            _pubComicExtraGroups[entry.key] = (entry.value as List<dynamic>)
+                .whereType<Map<String, dynamic>>()
+                .map(ComicExtraGroup.fromJson)
+                .toList();
+          }
+        }
+      }
+      final cegTs = map['comicExtrasUpdatedAtMs'] as Map<String, dynamic>?;
+      if (cegTs != null) {
+        for (final entry in cegTs.entries) {
+          _pubComicExtrasUpdatedAtMs[entry.key] =
+              (entry.value as num?)?.toInt() ?? 0;
+        }
+      }
+      final cep = map['comicExtraProgress'] as Map<String, dynamic>?;
+      if (cep != null) {
+        for (final entry in cep.entries) {
+          if (entry.value is Map<String, dynamic>) {
+            final inner = <String, ComicProgress>{};
+            for (final ge in (entry.value as Map<String, dynamic>).entries) {
+              if (ge.value is Map<String, dynamic>) {
+                inner[ge.key] =
+                    ComicProgress.fromJson(ge.value as Map<String, dynamic>);
+              }
+            }
+            if (inner.isNotEmpty) _pubComicExtraProgress[entry.key] = inner;
+          }
+        }
       }
       final cm = map['comicModeOverrides'] as Map<String, dynamic>?;
       if (cm != null) {
@@ -1831,8 +2016,28 @@ class AioAppState extends ChangeNotifier {
         (k, v) => MapEntry(k, v.map((b) => b.toJson()).toList()),
       ),
       'novelCollections': _pubNovelCollections.map((c) => c.toJson()).toList(),
+      'novelExtraGroups': _pubNovelExtraGroups.map(
+        (k, v) => MapEntry(k, v.map((g) => g.toJson()).toList()),
+      ),
+      'novelExtrasUpdatedAtMs': _pubNovelExtrasUpdatedAtMs,
+      'novelExtraProgress': _pubNovelExtraProgress.map(
+        (k, v) => MapEntry(
+          k,
+          v.map((gk, gp) => MapEntry(gk, gp.toJson())),
+        ),
+      ),
       'comicProgress': _pubComicProgress.map((k, v) => MapEntry(k, v.toJson())),
       'comicCollections': _pubComicCollections.map((c) => c.toJson()).toList(),
+      'comicExtraGroups': _pubComicExtraGroups.map(
+        (k, v) => MapEntry(k, v.map((g) => g.toJson()).toList()),
+      ),
+      'comicExtrasUpdatedAtMs': _pubComicExtrasUpdatedAtMs,
+      'comicExtraProgress': _pubComicExtraProgress.map(
+        (k, v) => MapEntry(
+          k,
+          v.map((gk, gp) => MapEntry(gk, gp.toJson())),
+        ),
+      ),
       'comicModeOverrides': _pubComicModeOverrides,
       'comicRtlOverrides': _pubComicRtlOverrides,
       'comicCoverOffsetOverrides': _pubComicCoverOffsetOverrides,
@@ -1871,8 +2076,28 @@ class AioAppState extends ChangeNotifier {
         (k, v) => MapEntry(k, v.map((b) => b.toJson()).toList()),
       ),
       'novelCollections': _pubNovelCollections.map((c) => c.toJson()).toList(),
+      'novelExtraGroups': _pubNovelExtraGroups.map(
+        (k, v) => MapEntry(k, v.map((g) => g.toJson()).toList()),
+      ),
+      'novelExtrasUpdatedAtMs': _pubNovelExtrasUpdatedAtMs,
+      'novelExtraProgress': _pubNovelExtraProgress.map(
+        (k, v) => MapEntry(
+          k,
+          v.map((gk, gp) => MapEntry(gk, gp.toJson())),
+        ),
+      ),
       'comicProgress': _pubComicProgress.map((k, v) => MapEntry(k, v.toJson())),
       'comicCollections': _pubComicCollections.map((c) => c.toJson()).toList(),
+      'comicExtraGroups': _pubComicExtraGroups.map(
+        (k, v) => MapEntry(k, v.map((g) => g.toJson()).toList()),
+      ),
+      'comicExtrasUpdatedAtMs': _pubComicExtrasUpdatedAtMs,
+      'comicExtraProgress': _pubComicExtraProgress.map(
+        (k, v) => MapEntry(
+          k,
+          v.map((gk, gp) => MapEntry(gk, gp.toJson())),
+        ),
+      ),
       'comicModeOverrides': _pubComicModeOverrides,
       'comicRtlOverrides': _pubComicRtlOverrides,
       'comicCoverOffsetOverrides': _pubComicCoverOffsetOverrides,
@@ -1942,6 +2167,46 @@ class AioAppState extends ChangeNotifier {
         _novelCollectionsUpdatedAtMs = rNcTs;
       }
 
+      final rNeg = map['novelExtraGroups'] as Map<String, dynamic>?;
+      final rNegTs = map['novelExtrasUpdatedAtMs'] as Map<String, dynamic>?;
+      if (rNeg != null) {
+        for (final entry in rNeg.entries) {
+          if (entry.value is! List<dynamic>) continue;
+          final incomingTs = (rNegTs?[entry.key] as num?)?.toInt() ?? 0;
+          final localTs = _pubNovelExtrasUpdatedAtMs[entry.key] ?? 0;
+          if (incomingTs >= localTs) {
+            final parsed = (entry.value as List<dynamic>)
+                .whereType<Map<String, dynamic>>()
+                .map(NovelExtraGroup.fromJson)
+                .toList();
+            if (parsed.isEmpty) {
+              _pubNovelExtraGroups[entry.key] = [];
+            } else {
+              _pubNovelExtraGroups[entry.key] = parsed;
+            }
+            _pubNovelExtrasUpdatedAtMs[entry.key] = incomingTs;
+          }
+        }
+      }
+
+      final rNep = map['novelExtraProgress'] as Map<String, dynamic>?;
+      if (rNep != null) {
+        for (final entry in rNep.entries) {
+          if (entry.value is! Map<String, dynamic>) continue;
+          final target =
+              _pubNovelExtraProgress.putIfAbsent(entry.key, () => {});
+          for (final ge in (entry.value as Map<String, dynamic>).entries) {
+            if (ge.value is! Map<String, dynamic>) continue;
+            final incoming =
+                NovelProgress.fromJson(ge.value as Map<String, dynamic>);
+            final cur = target[ge.key];
+            if (cur == null || incoming.updatedAtMs > cur.updatedAtMs) {
+              target[ge.key] = incoming;
+            }
+          }
+        }
+      }
+
       final cp = map['comicProgress'] as Map<String, dynamic>?;
       if (cp != null) {
         for (final entry in cp.entries) {
@@ -1966,6 +2231,46 @@ class AioAppState extends ChangeNotifier {
                 .map(ComicCollection.fromJson),
           );
         _comicCollectionsUpdatedAtMs = rCcTs;
+      }
+
+      final rCeg = map['comicExtraGroups'] as Map<String, dynamic>?;
+      final rCegTs = map['comicExtrasUpdatedAtMs'] as Map<String, dynamic>?;
+      if (rCeg != null) {
+        for (final entry in rCeg.entries) {
+          if (entry.value is! List<dynamic>) continue;
+          final incomingTs = (rCegTs?[entry.key] as num?)?.toInt() ?? 0;
+          final localTs = _pubComicExtrasUpdatedAtMs[entry.key] ?? 0;
+          if (incomingTs >= localTs) {
+            final parsed = (entry.value as List<dynamic>)
+                .whereType<Map<String, dynamic>>()
+                .map(ComicExtraGroup.fromJson)
+                .toList();
+            if (parsed.isEmpty) {
+              _pubComicExtraGroups[entry.key] = [];
+            } else {
+              _pubComicExtraGroups[entry.key] = parsed;
+            }
+            _pubComicExtrasUpdatedAtMs[entry.key] = incomingTs;
+          }
+        }
+      }
+
+      final rCep = map['comicExtraProgress'] as Map<String, dynamic>?;
+      if (rCep != null) {
+        for (final entry in rCep.entries) {
+          if (entry.value is! Map<String, dynamic>) continue;
+          final target =
+              _pubComicExtraProgress.putIfAbsent(entry.key, () => {});
+          for (final ge in (entry.value as Map<String, dynamic>).entries) {
+            if (ge.value is! Map<String, dynamic>) continue;
+            final incoming =
+                ComicProgress.fromJson(ge.value as Map<String, dynamic>);
+            final cur = target[ge.key];
+            if (cur == null || incoming.updatedAtMs > cur.updatedAtMs) {
+              target[ge.key] = incoming;
+            }
+          }
+        }
       }
 
       final rCoTs = (map['comicOverridesUpdatedAtMs'] as num?)?.toInt() ?? 0;
@@ -2486,6 +2791,8 @@ class AioAppState extends ChangeNotifier {
     required double scrollRatio,
     required int charOffset,
     required int totalChapters,
+    int? mainPosition,
+    int? mainTotal,
   }) async {
     novelProgress[novelId] = NovelProgress(
       chapterIndex: chapterIndex,
@@ -2493,7 +2800,250 @@ class AioAppState extends ChangeNotifier {
       charOffset: charOffset,
       totalChapters: totalChapters,
       updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+      mainPosition: mainPosition,
+      mainTotal: mainTotal,
     );
+    notifyListeners();
+    await _persistActiveState();
+  }
+
+  // --- Novel Logical Extra Groups & Isolated Extra Progress ---
+
+  List<NovelExtraGroup> novelExtraGroupsFor(String novelId) =>
+      novelExtraGroups[novelId] ?? const [];
+
+  NovelProgress? novelExtraProgressFor(String novelId, String groupId) =>
+      novelExtraProgress[novelId]?[groupId];
+
+  int latestNovelActivityMs(String novelId) {
+    var latest = novelProgress[novelId]?.updatedAtMs ?? 0;
+    final extras = novelExtraProgress[novelId];
+    if (extras != null) {
+      for (final p in extras.values) {
+        if (p.updatedAtMs > latest) latest = p.updatedAtMs;
+      }
+    }
+    return latest;
+  }
+
+  Future<void> saveNovelExtraProgress(
+    String novelId,
+    String groupId, {
+    required int chapterIndex,
+    required double scrollRatio,
+    required int charOffset,
+    required int totalChapters,
+    int? scopePosition,
+  }) async {
+    final map = novelExtraProgress.putIfAbsent(novelId, () => {});
+    map[groupId] = NovelProgress(
+      chapterIndex: chapterIndex,
+      scrollRatio: scrollRatio,
+      charOffset: charOffset,
+      totalChapters: totalChapters,
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+      mainPosition: scopePosition,
+      mainTotal: totalChapters,
+    );
+    notifyListeners();
+    await _persistActiveState();
+  }
+
+  void _reconcileNovelMainProgress(
+    String novelId,
+    List<NovelChapterMeta>? tocChapters,
+  ) {
+    final prog = novelProgress[novelId];
+    if (prog == null || tocChapters == null || tocChapters.isEmpty) return;
+    final groups = novelExtraGroupsFor(novelId);
+    final resolved = resolveNovelExtras(tocChapters, groups);
+    final mainList = resolved.mainChapters;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final nextTs = now > prog.updatedAtMs ? now : prog.updatedAtMs + 1;
+
+    if (mainList.isEmpty) {
+      novelProgress[novelId] = NovelProgress(
+        chapterIndex: prog.chapterIndex,
+        scrollRatio: prog.scrollRatio,
+        charOffset: prog.charOffset,
+        totalChapters: tocChapters.length,
+        updatedAtMs: nextTs,
+        mainPosition: 0,
+        mainTotal: 0,
+      );
+      return;
+    }
+
+    final existingPos =
+        mainList.indexWhere((c) => c.index == prog.chapterIndex);
+    if (existingPos >= 0) {
+      novelProgress[novelId] = NovelProgress(
+        chapterIndex: prog.chapterIndex,
+        scrollRatio: prog.scrollRatio,
+        charOffset: prog.charOffset,
+        totalChapters: tocChapters.length,
+        updatedAtMs: nextTs,
+        mainPosition: existingPos,
+        mainTotal: mainList.length,
+      );
+      return;
+    }
+
+    // Current main reading pointer was moved into an Extra group:
+    // snap cleanly to the nearest preceding remaining main chapter (or first main chapter).
+    var snapPos = -1;
+    for (var i = mainList.length - 1; i >= 0; i--) {
+      if (mainList[i].index < prog.chapterIndex) {
+        snapPos = i;
+        break;
+      }
+    }
+    if (snapPos >= 0) {
+      novelProgress[novelId] = NovelProgress(
+        chapterIndex: mainList[snapPos].index,
+        scrollRatio: 1.0,
+        charOffset: 1000,
+        totalChapters: tocChapters.length,
+        updatedAtMs: nextTs,
+        mainPosition: snapPos,
+        mainTotal: mainList.length,
+      );
+    } else {
+      novelProgress[novelId] = NovelProgress(
+        chapterIndex: mainList.first.index,
+        scrollRatio: 0.0,
+        charOffset: 0,
+        totalChapters: tocChapters.length,
+        updatedAtMs: nextTs,
+        mainPosition: 0,
+        mainTotal: mainList.length,
+      );
+    }
+  }
+
+  Future<NovelExtraGroup> createNovelExtraGroup(
+    String novelId,
+    String name, {
+    List<NovelChapterRef> chapters = const [],
+    List<NovelChapterMeta>? tocChapters,
+  }) async {
+    final clean = name.trim();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final rng = Random().nextInt(9999);
+    final group = NovelExtraGroup(
+      id: 'neg_${now}_$rng',
+      name: clean.isEmpty ? '番外' : clean,
+      chapters: const [],
+      createdAtMs: now,
+      updatedAtMs: now,
+    );
+    final list = novelExtraGroups.putIfAbsent(novelId, () => []);
+    list.add(group);
+    if (chapters.isNotEmpty) {
+      await setNovelExtraGroupChapters(
+        novelId,
+        group.id,
+        chapters,
+        tocChapters: tocChapters,
+      );
+      return novelExtraGroupsFor(novelId)
+          .firstWhere((g) => g.id == group.id, orElse: () => group);
+    }
+    if (!isVaultUnlocked) _pubNovelExtrasUpdatedAtMs[novelId] = now;
+    notifyListeners();
+    await _persistActiveState();
+    return group;
+  }
+
+  Future<void> renameNovelExtraGroup(
+    String novelId,
+    String groupId,
+    String newName,
+  ) async {
+    final clean = newName.trim();
+    if (clean.isEmpty) return;
+    final list = novelExtraGroups[novelId];
+    if (list == null) return;
+    final idx = list.indexWhere((g) => g.id == groupId);
+    if (idx < 0) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    list[idx] = list[idx].copyWith(name: clean, updatedAtMs: now);
+    if (!isVaultUnlocked) _pubNovelExtrasUpdatedAtMs[novelId] = now;
+    notifyListeners();
+    await _persistActiveState();
+  }
+
+  Future<void> setNovelExtraGroupChapters(
+    String novelId,
+    String groupId,
+    List<NovelChapterRef> chapters, {
+    List<NovelChapterMeta>? tocChapters,
+  }) async {
+    final list = novelExtraGroups[novelId];
+    if (list == null) return;
+    final idx = list.indexWhere((g) => g.id == groupId);
+    if (idx < 0) return;
+
+    // Deduplicate & preserve natural book index order
+    final byIdx = <int, NovelChapterRef>{};
+    for (final ref in chapters) {
+      byIdx[ref.index] = ref;
+    }
+    final deduped = byIdx.values.toList()
+      ..sort((a, b) => a.index.compareTo(b.index));
+    final claimedIndices = byIdx.keys.toSet();
+    final now = DateTime.now().millisecondsSinceEpoch;
+
+    // Enforce exclusivity across all extra groups of this novel
+    for (var i = 0; i < list.length; i++) {
+      if (i == idx) {
+        list[i] = list[i].copyWith(chapters: deduped, updatedAtMs: now);
+      } else {
+        final filtered = list[i]
+            .chapters
+            .where((r) => !claimedIndices.contains(r.index))
+            .toList();
+        if (filtered.length != list[i].chapters.length) {
+          list[i] = list[i].copyWith(chapters: filtered, updatedAtMs: now);
+          final otherProg = novelExtraProgress[novelId]?[list[i].id];
+          if (otherProg != null &&
+              claimedIndices.contains(otherProg.chapterIndex)) {
+            novelExtraProgress[novelId]?.remove(list[i].id);
+          }
+        }
+      }
+    }
+
+    // If current group's saved extra progress chapter was unchecked, drop stale pointer
+    final curExtraProg = novelExtraProgress[novelId]?[groupId];
+    if (curExtraProg != null &&
+        !claimedIndices.contains(curExtraProg.chapterIndex)) {
+      novelExtraProgress[novelId]?.remove(groupId);
+    }
+
+    _reconcileNovelMainProgress(novelId, tocChapters);
+    if (!isVaultUnlocked) _pubNovelExtrasUpdatedAtMs[novelId] = now;
+    notifyListeners();
+    await _persistActiveState();
+  }
+
+  Future<void> deleteNovelExtraGroup(
+    String novelId,
+    String groupId, {
+    List<NovelChapterMeta>? tocChapters,
+  }) async {
+    final list = novelExtraGroups[novelId];
+    if (list == null) return;
+    final before = list.length;
+    list.removeWhere((g) => g.id == groupId);
+    if (list.length == before) return;
+    novelExtraProgress[novelId]?.remove(groupId);
+    if (novelExtraProgress[novelId]?.isEmpty ?? false) {
+      novelExtraProgress.remove(novelId);
+    }
+    _reconcileNovelMainProgress(novelId, tocChapters);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) _pubNovelExtrasUpdatedAtMs[novelId] = now;
     notifyListeners();
     await _persistActiveState();
   }
@@ -2778,6 +3328,201 @@ class AioAppState extends ChangeNotifier {
       totalPages: totalPages,
       updatedAtMs: DateTime.now().millisecondsSinceEpoch,
     );
+    notifyListeners();
+    await _persistActiveState();
+  }
+
+  // --- Comic Logical Extra Groups & Isolated Extra Progress ---
+
+  List<ComicExtraGroup> comicExtraGroupsFor(String seriesId) =>
+      comicExtraGroups[seriesId] ?? const [];
+
+  ComicProgress? comicExtraProgressFor(String seriesId, String groupId) =>
+      comicExtraProgress[seriesId]?[groupId];
+
+  int latestComicActivityMs(String seriesId) {
+    var latest = comicProgress[seriesId]?.updatedAtMs ?? 0;
+    final extras = comicExtraProgress[seriesId];
+    if (extras != null) {
+      for (final p in extras.values) {
+        if (p.updatedAtMs > latest) latest = p.updatedAtMs;
+      }
+    }
+    return latest;
+  }
+
+  Future<void> saveComicExtraProgress(
+    String seriesId,
+    String groupId, {
+    required String volumeId,
+    required int pageIndex,
+    required int totalPages,
+  }) async {
+    final map = comicExtraProgress.putIfAbsent(seriesId, () => {});
+    map[groupId] = ComicProgress(
+      volumeId: volumeId,
+      pageIndex: pageIndex,
+      totalPages: totalPages,
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    notifyListeners();
+    await _persistActiveState();
+  }
+
+  void _reconcileComicMainProgress(String seriesId, ComicSeries? series) {
+    final prog = comicProgress[seriesId];
+    if (prog == null || series == null || series.volumes.isEmpty) return;
+    final resolved = resolveComicExtras(series, comicExtraGroupsFor(seriesId));
+    final mainVols = resolved.mainVolumes;
+    if (mainVols.isEmpty) return;
+    if (mainVols.any((v) => v.id == prog.volumeId)) return;
+
+    // The active main volume was moved into an Extra group:
+    // snap cleanly to the nearest preceding remaining main volume (or first main volume).
+    final origIdx = series.volumes.indexWhere((v) => v.id == prog.volumeId);
+    final mainIds = {for (final v in mainVols) v.id};
+    ComicVolume? snapVol;
+    bool snapToEnd = false;
+    if (origIdx >= 0) {
+      for (var i = origIdx - 1; i >= 0; i--) {
+        if (mainIds.contains(series.volumes[i].id)) {
+          snapVol = series.volumes[i];
+          snapToEnd = true;
+          break;
+        }
+      }
+    }
+    snapVol ??= mainVols.first;
+    final totalPages = snapVol.pageCount > 0 ? snapVol.pageCount : 1;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final nextTs = now > prog.updatedAtMs ? now : prog.updatedAtMs + 1;
+    comicProgress[seriesId] = ComicProgress(
+      volumeId: snapVol.id,
+      pageIndex: snapToEnd ? (totalPages - 1).clamp(0, totalPages - 1) : 0,
+      totalPages: totalPages,
+      updatedAtMs: nextTs,
+    );
+  }
+
+  Future<ComicExtraGroup> createComicExtraGroup(
+    String seriesId,
+    String name, {
+    List<String> volumeIds = const [],
+    ComicSeries? series,
+  }) async {
+    final clean = name.trim();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final rng = Random().nextInt(9999);
+    final group = ComicExtraGroup(
+      id: 'ceg_${now}_$rng',
+      name: clean.isEmpty ? '番外' : clean,
+      volumeIds: const [],
+      createdAtMs: now,
+      updatedAtMs: now,
+    );
+    final list = comicExtraGroups.putIfAbsent(seriesId, () => []);
+    list.add(group);
+    if (volumeIds.isNotEmpty) {
+      await setComicExtraGroupVolumes(
+        seriesId,
+        group.id,
+        volumeIds,
+        series: series,
+      );
+      return comicExtraGroupsFor(seriesId)
+          .firstWhere((g) => g.id == group.id, orElse: () => group);
+    }
+    if (!isVaultUnlocked) _pubComicExtrasUpdatedAtMs[seriesId] = now;
+    notifyListeners();
+    await _persistActiveState();
+    return group;
+  }
+
+  Future<void> renameComicExtraGroup(
+    String seriesId,
+    String groupId,
+    String newName,
+  ) async {
+    final clean = newName.trim();
+    if (clean.isEmpty) return;
+    final list = comicExtraGroups[seriesId];
+    if (list == null) return;
+    final idx = list.indexWhere((g) => g.id == groupId);
+    if (idx < 0) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    list[idx] = list[idx].copyWith(name: clean, updatedAtMs: now);
+    if (!isVaultUnlocked) _pubComicExtrasUpdatedAtMs[seriesId] = now;
+    notifyListeners();
+    await _persistActiveState();
+  }
+
+  Future<void> setComicExtraGroupVolumes(
+    String seriesId,
+    String groupId,
+    List<String> volumeIds, {
+    ComicSeries? series,
+  }) async {
+    final list = comicExtraGroups[seriesId];
+    if (list == null) return;
+    final idx = list.indexWhere((g) => g.id == groupId);
+    if (idx < 0) return;
+
+    final claimedSet = volumeIds.toSet();
+    final orderedIds = series != null
+        ? [
+            for (final v in series.volumes)
+              if (claimedSet.contains(v.id)) v.id,
+          ]
+        : claimedSet.toList();
+    final now = DateTime.now().millisecondsSinceEpoch;
+
+    // Enforce exclusivity across all extra groups of this comic series
+    for (var i = 0; i < list.length; i++) {
+      if (i == idx) {
+        list[i] = list[i].copyWith(volumeIds: orderedIds, updatedAtMs: now);
+      } else {
+        final filtered = list[i]
+            .volumeIds
+            .where((vid) => !claimedSet.contains(vid))
+            .toList();
+        if (filtered.length != list[i].volumeIds.length) {
+          list[i] = list[i].copyWith(volumeIds: filtered, updatedAtMs: now);
+          final otherProg = comicExtraProgress[seriesId]?[list[i].id];
+          if (otherProg != null && claimedSet.contains(otherProg.volumeId)) {
+            comicExtraProgress[seriesId]?.remove(list[i].id);
+          }
+        }
+      }
+    }
+
+    final curExtraProg = comicExtraProgress[seriesId]?[groupId];
+    if (curExtraProg != null && !claimedSet.contains(curExtraProg.volumeId)) {
+      comicExtraProgress[seriesId]?.remove(groupId);
+    }
+
+    _reconcileComicMainProgress(seriesId, series);
+    if (!isVaultUnlocked) _pubComicExtrasUpdatedAtMs[seriesId] = now;
+    notifyListeners();
+    await _persistActiveState();
+  }
+
+  Future<void> deleteComicExtraGroup(
+    String seriesId,
+    String groupId, {
+    ComicSeries? series,
+  }) async {
+    final list = comicExtraGroups[seriesId];
+    if (list == null) return;
+    final before = list.length;
+    list.removeWhere((g) => g.id == groupId);
+    if (list.length == before) return;
+    comicExtraProgress[seriesId]?.remove(groupId);
+    if (comicExtraProgress[seriesId]?.isEmpty ?? false) {
+      comicExtraProgress.remove(seriesId);
+    }
+    _reconcileComicMainProgress(seriesId, series);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (!isVaultUnlocked) _pubComicExtrasUpdatedAtMs[seriesId] = now;
     notifyListeners();
     await _persistActiveState();
   }

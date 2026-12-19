@@ -30,7 +30,9 @@ const double _kDefaultPageAspect = 0.70; // width / height fallback before heade
 class ComicReaderPage extends StatefulWidget {
   final ComicSeries series;
   final int initialVolumeIndex;
+  final String? initialVolumeId;
   final int? initialPageIndex;
+  final String? initialExtraGroupId;
   final AioAppState appState;
   final MusicController music;
 
@@ -38,7 +40,9 @@ class ComicReaderPage extends StatefulWidget {
     super.key,
     required this.series,
     required this.initialVolumeIndex,
+    this.initialVolumeId,
     this.initialPageIndex,
+    this.initialExtraGroupId,
     required this.appState,
     required this.music,
   });
@@ -51,15 +55,18 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     with TickerProviderStateMixin {
   static const _volChannel = MethodChannel('com.aio.media.aio/volume_keys');
 
-  // Active series/volume/page tracking
+  // Active reading scope (`null` = 正文, non-null = named Extra group ID)
+  String? _activeExtraGroupId;
+
+  // Active series/volume/page tracking (indices into `_activeVolumes`)
   late int _volumeIndex;
   int _currentPage = 0;
   bool _initialLoading = true;
   String? _error;
 
-  // Multi-chapter page index & distance-aware bounded byte cache
-  final Map<int, List<ComicPageInfo>> _volumePages = {};
-  final Set<int> _loadingVolumes = {};
+  // Multi-chapter page index & distance-aware bounded byte cache (keyed by vol.id)
+  final Map<String, List<ComicPageInfo>> _volumePages = {};
+  final Set<String> _loadingVolumes = {};
   final LinkedHashMap<String, Uint8List> _pageBytesCache = LinkedHashMap();
   int _cachedBytesTotal = 0;
   final Map<String, Size> _pageSizes = {};
@@ -78,7 +85,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   final List<ScrollController> _retiredScrollCtrls = [];
   final GlobalKey _viewportKey = GlobalKey();
   final Map<String, GlobalKey> _pageItemKeys = {};
-  final Map<int, GlobalKey> _chapterHeaderKeys = {};
+  final Map<String, GlobalKey> _chapterHeaderKeys = {};
   final TransformationController _webtoonZoomCtrl = TransformationController();
   double _webtoonScale = 1.0;
 
@@ -134,13 +141,45 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     return widget.series;
   }
 
-  ComicVolume get _volume => _series.volumes[_volumeIndex.clamp(
+  ResolvedComicExtras get _resolvedExtras => resolveComicExtras(
+        _series,
+        widget.appState.comicExtraGroupsFor(_series.id),
+      );
+
+  String? get _activeExtraGroupName =>
+      _resolvedExtras.groupById(_activeExtraGroupId)?.group.name;
+
+  List<ComicVolume> get _activeVolumes {
+    final resolved = _resolvedExtras;
+    if (_activeExtraGroupId != null) {
+      final grp = resolved.groupById(_activeExtraGroupId);
+      if (grp != null && grp.volumes.isNotEmpty) {
+        return grp.volumes;
+      }
+    }
+    if (resolved.mainVolumes.isNotEmpty) {
+      return resolved.mainVolumes;
+    }
+    return _series.volumes;
+  }
+
+  ComicProgress? _currentScopeSavedProgress() {
+    final gid = _activeExtraGroupId;
+    if (gid != null) {
+      return widget.appState.comicExtraProgressFor(_series.id, gid);
+    }
+    return widget.appState.comicProgress[_series.id];
+  }
+
+  ComicVolume get _volume => _activeVolumes[_volumeIndex.clamp(
         0,
-        math.max(0, _series.volumes.length - 1),
+        math.max(0, _activeVolumes.length - 1),
       )];
 
-  List<ComicPageInfo> get _currentVolPages =>
-      _volumePages[_volumeIndex] ?? const [];
+  List<ComicPageInfo> get _currentVolPages {
+    if (_activeVolumes.isEmpty) return const [];
+    return _volumePages[_volume.id] ?? const [];
+  }
 
   String get _mode => widget.appState.effectiveComicModeForSeries(_series);
   bool get _rtl => widget.appState.effectiveComicRtl(_series);
@@ -150,13 +189,22 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   bool _isEffectiveDouble(Size size) =>
       _mode == 'double' && size.width > size.height && size.width >= 600;
 
-  String _pageKey(int volIdx, int pageIdx) => '$volIdx:$pageIdx';
+  String _pageKey(int volIdx, int pageIdx) {
+    final vols = _activeVolumes;
+    if (volIdx < 0 || volIdx >= vols.length) return ':$pageIdx';
+    return '${vols[volIdx].id}:$pageIdx';
+  }
 
   GlobalKey _keyForPage(int volIdx, int pageIdx) =>
       _pageItemKeys.putIfAbsent(_pageKey(volIdx, pageIdx), GlobalKey.new);
 
-  GlobalKey _keyForChapterHeader(int volIdx) =>
-      _chapterHeaderKeys.putIfAbsent(volIdx, GlobalKey.new);
+  GlobalKey _keyForChapterHeader(int volIdx) {
+    final vols = _activeVolumes;
+    final key = (volIdx >= 0 && volIdx < vols.length)
+        ? vols[volIdx].id
+        : 'idx_$volIdx';
+    return _chapterHeaderKeys.putIfAbsent(key, GlobalKey.new);
+  }
 
   @override
   void initState() {
@@ -172,15 +220,21 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     _batteryTimer =
         Timer.periodic(const Duration(seconds: 30), (_) => _refreshBattery());
 
-    _volumeIndex = widget.initialVolumeIndex.clamp(
+    _activeExtraGroupId = widget.initialExtraGroupId;
+    final vols = _activeVolumes;
+    var startVolIdx = widget.initialVolumeIndex;
+    if (widget.initialVolumeId != null) {
+      final found = vols.indexWhere((v) => v.id == widget.initialVolumeId);
+      if (found >= 0) startVolIdx = found;
+    }
+    _volumeIndex = startVolIdx.clamp(
       0,
-      math.max(0, _series.volumes.length - 1),
+      math.max(0, vols.length - 1),
     );
     _anchorVol = _volumeIndex;
     _streamHeadVol = _volumeIndex;
     _streamTailVol = _volumeIndex;
-    _lastLocalSavedMs =
-        widget.appState.comicProgress[_series.id]?.updatedAtMs ?? 0;
+    _lastLocalSavedMs = _currentScopeSavedProgress()?.updatedAtMs ?? 0;
 
     widget.appState.addListener(_onAppStateChanged);
     widget.music.isPlayingNotifier.addListener(_applyAndroidVolumeIntercept);
@@ -210,8 +264,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
       _volChannel.invokeMethod('setIntercept', false).catchError((_) {});
     }
 
-    if (_localDirty ||
-        !widget.appState.comicProgress.containsKey(_series.id)) {
+    if (_localDirty || _currentScopeSavedProgress() == null) {
       _persistProgressNow();
     }
 
@@ -286,11 +339,12 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   }
 
   void _onAppStateChanged() {
-    if (!mounted) return;
-    final latest = widget.appState.comicProgress[_series.id];
+    if (!mounted || _activeVolumes.isEmpty) return;
+    final latest = _currentScopeSavedProgress();
     if (latest == null) return;
     if (latest.updatedAtMs > _lastLocalSavedMs &&
         latest.updatedAtMs != _dismissedRemoteMs) {
+      if (!_activeVolumes.any((v) => v.id == latest.volumeId)) return;
       final diffVol = latest.volumeId != _volume.id;
       final diffPage = (latest.pageIndex - _currentPage).abs() >= 2;
       if ((diffVol || diffPage) &&
@@ -303,7 +357,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   // --- Data Loading & Caching ---
 
   Future<void> _bootstrap() async {
-    if (_series.volumes.isEmpty) {
+    if (_activeVolumes.isEmpty) {
       setState(() {
         _error = '该漫画暂无可读取的章节';
         _initialLoading = false;
@@ -321,7 +375,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
           math.max(0, pages.length - 1),
         );
       } else {
-        final saved = widget.appState.comicProgress[_series.id];
+        final saved = _currentScopeSavedProgress();
         if (saved != null && saved.volumeId == _volume.id) {
           startPage = saved.pageIndex.clamp(0, math.max(0, pages.length - 1));
         }
@@ -379,33 +433,36 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   }
 
   Future<List<ComicPageInfo>> _ensureVolumeListed(int volIdx) async {
-    if (volIdx < 0 || volIdx >= _series.volumes.length) return const [];
-    final existing = _volumePages[volIdx];
+    final vols = _activeVolumes;
+    if (volIdx < 0 || volIdx >= vols.length) return const [];
+    final vol = vols[volIdx];
+    final existing = _volumePages[vol.id];
     if (existing != null) return existing;
-    if (_loadingVolumes.contains(volIdx)) {
+    if (_loadingVolumes.contains(vol.id)) {
       // Wait briefly until in-flight finishes
       for (int i = 0; i < 40; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 25));
-        if (_volumePages.containsKey(volIdx)) return _volumePages[volIdx]!;
+        if (_volumePages.containsKey(vol.id)) return _volumePages[vol.id]!;
       }
       return const [];
     }
-    _loadingVolumes.add(volIdx);
+    _loadingVolumes.add(vol.id);
     try {
-      final vol = _series.volumes[volIdx];
       final list = await rust.listComicPages(
         absPath: vol.absPath,
         kind: vol.kind,
       );
-      _volumePages[volIdx] = list;
+      _volumePages[vol.id] = list;
       return list;
     } finally {
-      _loadingVolumes.remove(volIdx);
+      _loadingVolumes.remove(vol.id);
     }
   }
 
   void _prefetchAround(int volIdx, int centerPage) {
-    final pages = _volumePages[volIdx];
+    final vols = _activeVolumes;
+    if (volIdx < 0 || volIdx >= vols.length) return;
+    final pages = _volumePages[vols[volIdx].id];
     if (pages == null || pages.isEmpty) return;
     // Prefetch symmetrically both upward (scrolling back) and downward (reading ahead)
     for (int p = centerPage - 3; p <= centerPage + 4; p++) {
@@ -424,7 +481,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
       }).catchError((_) {});
     }
     // Prefetch start of next chapter when near the end of current chapter
-    if (centerPage >= pages.length - 3 && volIdx + 1 < _series.volumes.length) {
+    if (centerPage >= pages.length - 3 && volIdx + 1 < vols.length) {
       _ensureVolumeListed(volIdx + 1).then((nextPages) {
         if (!mounted || nextPages.isEmpty) return;
         for (int p = 0; p < math.min(3, nextPages.length); p++) {
@@ -435,20 +492,27 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   }
 
   void _evictCacheIfNeeded() {
+    final vols = _activeVolumes;
+    final indexById = <String, int>{
+      for (var i = 0; i < vols.length; i++) vols[i].id: i,
+    };
     while (_pageBytesCache.length > _maxCachedPages ||
         (_cachedBytesTotal > _maxCachedBytes &&
             _pageBytesCache.length > _minProtectedCachedPages)) {
       String? worstKey;
       int worstDist = -1;
       for (final k in _pageBytesCache.keys) {
-        final sep = k.indexOf(':');
+        final sep = k.lastIndexOf(':');
         if (sep <= 0) {
           worstKey = k;
           break;
         }
-        final v = int.tryParse(k.substring(0, sep)) ?? 0;
+        final volId = k.substring(0, sep);
         final p = int.tryParse(k.substring(sep + 1)) ?? 0;
-        final dist = (v - _volumeIndex).abs() * 1000 + (p - _currentPage).abs();
+        final v = indexById[volId];
+        final dist = v == null
+            ? 999999
+            : (v - _volumeIndex).abs() * 1000 + (p - _currentPage).abs();
         if (dist > worstDist) {
           worstDist = dist;
           worstKey = k;
@@ -468,8 +532,10 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     bool notify = true,
     bool forceRetry = false,
   }) async {
-    if (volIdx < 0 || volIdx >= _series.volumes.length) return;
-    final key = _pageKey(volIdx, pageIdx);
+    final vols = _activeVolumes;
+    if (volIdx < 0 || volIdx >= vols.length) return;
+    final vol = vols[volIdx];
+    final key = '${vol.id}:$pageIdx';
     if (_pageBytesCache.containsKey(key) || _inFlightPages.contains(key)) {
       return;
     }
@@ -478,7 +544,6 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     }
     _failedPages.remove(key);
     _inFlightPages.add(key);
-    final vol = _series.volumes[volIdx];
     try {
       final bytes = await rust.readComicPage(
         absPath: vol.absPath,
@@ -542,18 +607,29 @@ class _ComicReaderPageState extends State<ComicReaderPage>
 
   void _persistProgressNow() {
     final pages = _currentVolPages;
-    if (pages.isEmpty) return;
+    if (pages.isEmpty || _activeVolumes.isEmpty) return;
     _localDirty = false;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     _lastLocalSavedMs = nowMs + 50;
     _remoteAhead = null;
-    widget.appState.saveComicProgress(
-      _series.id,
-      volumeId: _volume.id,
-      pageIndex: _currentPage.clamp(0, pages.length - 1),
-      totalPages: pages.length,
-    );
-    final persisted = widget.appState.comicProgress[_series.id];
+    final gid = _activeExtraGroupId;
+    if (gid != null) {
+      widget.appState.saveComicExtraProgress(
+        _series.id,
+        gid,
+        volumeId: _volume.id,
+        pageIndex: _currentPage.clamp(0, pages.length - 1),
+        totalPages: pages.length,
+      );
+    } else {
+      widget.appState.saveComicProgress(
+        _series.id,
+        volumeId: _volume.id,
+        pageIndex: _currentPage.clamp(0, pages.length - 1),
+        totalPages: pages.length,
+      );
+    }
+    final persisted = _currentScopeSavedProgress();
     if (persisted != null) {
       _lastLocalSavedMs = persisted.updatedAtMs;
     }
@@ -681,9 +757,11 @@ class _ComicReaderPageState extends State<ComicReaderPage>
 
   void _maybeExpandWebtoonWindow() {
     if (_mode != 'webtoon' || _initialLoading) return;
+    final vols = _activeVolumes;
+    if (vols.isEmpty) return;
     if (!_webtoonScroll.hasClients) {
       // Pre-list next chapter immediately after boot if only 1 chapter mounted
-      if (_streamTailVol + 1 < _series.volumes.length) {
+      if (_streamTailVol + 1 < vols.length) {
         final next = _streamTailVol + 1;
         _ensureVolumeListed(next).then((pages) {
           if (!mounted || pages.isEmpty) return;
@@ -699,10 +777,10 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     final vp = pos.viewportDimension > 0 ? pos.viewportDimension : 800.0;
 
     // Auto-append next chapter when approaching bottom
-    if (_streamTailVol + 1 < _series.volumes.length &&
+    if (_streamTailVol + 1 < vols.length &&
         (pos.maxScrollExtent - pos.pixels) < vp * 2.2) {
       final next = _streamTailVol + 1;
-      if (!_loadingVolumes.contains(next)) {
+      if (!_loadingVolumes.contains(vols[next].id)) {
         _ensureVolumeListed(next).then((pages) {
           if (!mounted || pages.isEmpty) return;
           for (int p = 0; p < math.min(3, pages.length); p++) {
@@ -718,7 +796,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     // Auto-prepend previous chapter when approaching top
     if (_streamHeadVol > 0 && (pos.pixels - pos.minScrollExtent) < vp * 2.0) {
       final prev = _streamHeadVol - 1;
-      if (!_loadingVolumes.contains(prev)) {
+      if (!_loadingVolumes.contains(vols[prev].id)) {
         _ensureVolumeListed(prev).then((pages) {
           if (!mounted || pages.isEmpty) return;
           final start = math.max(0, pages.length - 3);
@@ -735,6 +813,8 @@ class _ComicReaderPageState extends State<ComicReaderPage>
 
   void _syncWebtoonReadingPosition() {
     if (!mounted || _mode != 'webtoon') return;
+    final vols = _activeVolumes;
+    if (vols.isEmpty) return;
     final vpCtx = _viewportKey.currentContext;
     if (vpCtx == null) return;
     final vpBox = vpCtx.findRenderObject() as RenderBox?;
@@ -745,8 +825,9 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     int? bestPage;
     double bestDist = double.infinity;
 
-    for (int v = _streamHeadVol; v <= _streamTailVol; v++) {
-      final pages = _volumePages[v];
+    final maxV = math.min(_streamTailVol, vols.length - 1);
+    for (int v = _streamHeadVol; v <= maxV; v++) {
+      final pages = _volumePages[vols[v].id];
       if (pages == null) continue;
       for (int p = 0; p < pages.length; p++) {
         final ctx = _pageItemKeys[_pageKey(v, p)]?.currentContext;
@@ -807,12 +888,14 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     // 2. If anchor drifted >= 4 chapters away from current chapter, re-anchor at 0px visual drift
     // (Using a fresh CustomScrollView ValueKey guarantees initialScrollOffset is applied accurately.)
     if ((_volumeIndex - _anchorVol).abs() >= 4) {
+      final vols = _activeVolumes;
+      if (vols.isEmpty) return;
       final vpCtx = _viewportKey.currentContext;
       final vpBox = vpCtx?.findRenderObject() as RenderBox?;
       if (vpBox == null || !vpBox.hasSize) return;
 
       double? newInitialOffset;
-      final hdrCtx = _chapterHeaderKeys[_volumeIndex]?.currentContext;
+      final hdrCtx = _chapterHeaderKeys[vols[_volumeIndex].id]?.currentContext;
       final hdrBox = hdrCtx?.findRenderObject() as RenderBox?;
       if (hdrBox != null && hdrBox.hasSize) {
         final hdrDy = hdrBox.localToGlobal(Offset.zero, ancestor: vpBox).dy;
@@ -835,14 +918,15 @@ class _ComicReaderPageState extends State<ComicReaderPage>
 
       if (newInitialOffset != null) {
         final clampedHead = math.max(0, _volumeIndex - 1);
-        final clampedTail =
-            math.min(_series.volumes.length - 1, _volumeIndex + 1);
+        final clampedTail = math.min(vols.length - 1, _volumeIndex + 1);
         setState(() {
           _anchorVol = _volumeIndex;
-          _streamHeadVol =
-              _volumePages.containsKey(clampedHead) ? clampedHead : _volumeIndex;
-          _streamTailVol =
-              _volumePages.containsKey(clampedTail) ? clampedTail : _volumeIndex;
+          _streamHeadVol = _volumePages.containsKey(vols[clampedHead].id)
+              ? clampedHead
+              : _volumeIndex;
+          _streamTailVol = _volumePages.containsKey(vols[clampedTail].id)
+              ? clampedTail
+              : _volumeIndex;
           _replaceWebtoonController(
             initialOffset: math.max(0.0, newInitialOffset!),
           );
@@ -853,14 +937,46 @@ class _ComicReaderPageState extends State<ComicReaderPage>
 
   // --- Navigation & Switching ---
 
+  Future<void> _switchScopeAndJump(
+    String? nextExtraGroupId, {
+    String? volumeId,
+    int? pageIdx,
+  }) async {
+    if (nextExtraGroupId != _activeExtraGroupId) {
+      if (_localDirty) _persistProgressNow();
+      _activeExtraGroupId = nextExtraGroupId;
+      _lastLocalSavedMs = _currentScopeSavedProgress()?.updatedAtMs ?? 0;
+      _remoteAhead = null;
+    }
+    final vols = _activeVolumes;
+    if (vols.isEmpty) return;
+    int targetVolIdx = 0;
+    int targetPage = pageIdx ?? 0;
+    if (volumeId != null) {
+      final found = vols.indexWhere((v) => v.id == volumeId);
+      if (found >= 0) targetVolIdx = found;
+    } else {
+      final saved = _currentScopeSavedProgress();
+      if (saved != null) {
+        final found = vols.indexWhere((v) => v.id == saved.volumeId);
+        if (found >= 0) {
+          targetVolIdx = found;
+          targetPage = pageIdx ?? saved.pageIndex;
+        }
+      }
+    }
+    await _jumpToVolumeAndPage(targetVolIdx, pageIdx: targetPage, save: true);
+  }
+
   Future<void> _jumpToVolumeAndPage(
     int volIdx, {
     int pageIdx = 0,
     bool save = true,
   }) async {
-    if (_series.volumes.isEmpty) return;
+    final vols = _activeVolumes;
+    if (vols.isEmpty) return;
     _stopAutoScroll(notify: false);
-    final safeVol = volIdx.clamp(0, _series.volumes.length - 1);
+    final safeVol = volIdx.clamp(0, vols.length - 1);
     final pages = await _ensureVolumeListed(safeVol);
     if (!mounted) return;
     final int safePage = pageIdx.clamp(0, math.max(0, pages.length - 1)).toInt();
@@ -946,6 +1062,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   }
 
   Future<void> _goPreviousVolume({bool jumpToEnd = false}) async {
+    final vols = _activeVolumes;
     if (_volumeIndex <= 0) {
       AioToast.show(context, '已经是第一话了');
       return;
@@ -955,20 +1072,24 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     if (!mounted) return;
     final targetPage = jumpToEnd && pages.isNotEmpty ? pages.length - 1 : 0;
     await _jumpToVolumeAndPage(prevVol, pageIdx: targetPage);
-    if (mounted) {
-      AioToast.show(context, '已切换至：${_series.volumes[prevVol].title}');
+    if (mounted && prevVol < vols.length) {
+      AioToast.show(context, '已切换至：${vols[prevVol].title}');
     }
   }
 
   Future<void> _goNextVolume() async {
-    if (_volumeIndex + 1 >= _series.volumes.length) {
-      AioToast.show(context, '已经是最后一话了');
+    final vols = _activeVolumes;
+    if (_volumeIndex + 1 >= vols.length) {
+      AioToast.show(
+        context,
+        _activeExtraGroupName != null ? '当前番外已是最后一话' : '已经是最后一话了',
+      );
       return;
     }
     final nextVol = _volumeIndex + 1;
     await _jumpToVolumeAndPage(nextVol, pageIdx: 0);
-    if (mounted) {
-      AioToast.show(context, '已切换至：${_series.volumes[nextVol].title}');
+    if (mounted && nextVol < vols.length) {
+      AioToast.show(context, '已切换至：${vols[nextVol].title}');
     }
   }
 
@@ -995,7 +1116,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
         duration: AioMotion.fast,
         curve: AioMotion.smooth,
       );
-    } else if (_volumeIndex + 1 < _series.volumes.length) {
+    } else if (_volumeIndex + 1 < _activeVolumes.length) {
       _goNextVolume();
     } else {
       AioToast.show(context, '已经是最后一页');
@@ -1134,7 +1255,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     final speed = widget.appState.global.comicAutoScrollSpeed;
     final next = _webtoonScroll.offset + speed * dt;
     final maxExt = _webtoonScroll.position.maxScrollExtent;
-    if (next >= maxExt && _streamTailVol >= _series.volumes.length - 1) {
+    if (next >= maxExt && _streamTailVol >= _activeVolumes.length - 1) {
       _webtoonScroll.jumpTo(maxExt);
       _stopAutoScroll();
       return;
@@ -1336,19 +1457,25 @@ class _ComicReaderPageState extends State<ComicReaderPage>
           appState: widget.appState,
           music: widget.music,
           fromReader: true,
+          initialExtraGroupId: _activeExtraGroupId,
         ),
       ),
     );
     if (!mounted) return;
     WindowChrome.setImmersive(true);
     if (res != null) {
-      await _jumpToVolumeAndPage(res.volumeIndex, pageIdx: res.pageIndex);
+      await _switchScopeAndJump(
+        res.extraGroupId,
+        volumeId: res.volumeId,
+        pageIdx: res.pageIndex,
+      );
     }
   }
 
-  Future<void> _openChapterDrawer() async {
+  Future<void> _openChapterDrawer({String? initialScopeGroupId}) async {
     bool reverse = false;
     String query = '';
+    String? drawerGroupId = initialScopeGroupId ?? _activeExtraGroupId;
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
@@ -1356,16 +1483,25 @@ class _ComicReaderPageState extends State<ComicReaderPage>
       backgroundColor: const Color(0xFF15171F),
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setModalState) {
-          final vols = _series.volumes;
+          final resolved = _resolvedExtras;
+          final activeGroup = resolved.groupById(drawerGroupId);
+          final effGroupId = activeGroup?.group.id;
+          final vols =
+              activeGroup == null ? resolved.mainVolumes : activeGroup.volumes;
           final indexed = List.generate(vols.length, (i) => (i, vols[i]));
           var filtered = query.isEmpty
               ? indexed
               : indexed
                   .where(
-                    (e) => e.$2.title.toLowerCase().contains(query.toLowerCase()),
+                    (e) =>
+                        e.$2.title.toLowerCase().contains(query.toLowerCase()),
                   )
                   .toList();
           if (reverse) filtered = filtered.reversed.toList();
+          final accent = Theme.of(context).colorScheme.primary;
+          final scopeSaved = effGroupId == null
+              ? widget.appState.comicProgress[_series.id]
+              : widget.appState.comicExtraProgressFor(_series.id, effGroupId);
 
           return SafeArea(
             child: DraggableScrollableSheet(
@@ -1380,7 +1516,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
                       children: [
                         Expanded(
                           child: Text(
-                            '目录（共 ${vols.length} 话）',
+                            '目录（共 ${resolved.formatCountLabel()}）',
                             style: const TextStyle(
                               fontSize: 16,
                               fontWeight: FontWeight.w600,
@@ -1409,6 +1545,38 @@ class _ComicReaderPageState extends State<ComicReaderPage>
                       ],
                     ),
                   ),
+                  if (resolved.hasGroups)
+                    SizedBox(
+                      height: 34,
+                      child: ListView(
+                        scrollDirection: Axis.horizontal,
+                        padding: const EdgeInsets.symmetric(horizontal: 20),
+                        children: [
+                          _ComicHudChip(
+                            label: '正文 (${resolved.mainCount})',
+                            active: effGroupId == null,
+                            accent: accent,
+                            onTap: () => setModalState(() {
+                              drawerGroupId = null;
+                              query = '';
+                            }),
+                          ),
+                          for (final g in resolved.groups) ...[
+                            const SizedBox(width: 8),
+                            _ComicHudChip(
+                              label: '${g.group.name} (${g.volumes.length})',
+                              active: effGroupId == g.group.id,
+                              accent: accent,
+                              onTap: () => setModalState(() {
+                                drawerGroupId = g.group.id;
+                                query = '';
+                              }),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  if (resolved.hasGroups) const SizedBox(height: 10),
                   if (vols.length > 12)
                     Padding(
                       padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
@@ -1445,60 +1613,81 @@ class _ComicReaderPageState extends State<ComicReaderPage>
                     ),
                   const Divider(height: 1, color: Color(0x1FFFFFFF)),
                   Expanded(
-                    child: ListView.separated(
-                      controller: scrollCtrl,
-                      itemCount: filtered.length,
-                      separatorBuilder: (_, _) => const Divider(
-                        height: 1,
-                        indent: 20,
-                        color: Color(0x14FFFFFF),
-                      ),
-                      itemBuilder: (_, idx) {
-                        final volIdx = filtered[idx].$1;
-                        final v = filtered[idx].$2;
-                        final active = volIdx == _volumeIndex;
-                        return ListTile(
-                          dense: true,
-                          leading: active
-                              ? Icon(
-                                  Icons.my_location_rounded,
-                                  size: 16,
-                                  color: Theme.of(context).colorScheme.primary,
-                                )
-                              : null,
-                          minLeadingWidth: 18,
-                          title: Text(
-                            v.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight:
-                                  active ? FontWeight.w600 : FontWeight.w400,
-                              color: active
-                                  ? Theme.of(context).colorScheme.primary
-                                  : Colors.white.withValues(alpha: 0.9),
+                    child: filtered.isEmpty
+                        ? const Center(
+                            child: Text(
+                              '该分组暂无话次',
+                              style: TextStyle(color: Colors.white54, fontSize: 13.5),
                             ),
-                          ),
-                          subtitle: Text(
-                            active
-                                ? '看到第 ${_currentPage + 1}/${v.pageCount} 页'
-                                : '${v.pageCount} 页',
-                            style: const TextStyle(
-                              fontSize: 11.5,
-                              color: Colors.white54,
+                          )
+                        : ListView.separated(
+                            controller: scrollCtrl,
+                            itemCount: filtered.length,
+                            separatorBuilder: (_, _) => const Divider(
+                              height: 1,
+                              indent: 20,
+                              color: Color(0x14FFFFFF),
                             ),
+                            itemBuilder: (_, idx) {
+                              final v = filtered[idx].$2;
+                              final isActiveReading =
+                                  effGroupId == _activeExtraGroupId &&
+                                      v.id == _volume.id;
+                              final isSavedInOtherScope =
+                                  !isActiveReading &&
+                                      scopeSaved != null &&
+                                      scopeSaved.volumeId == v.id;
+                              return ListTile(
+                                dense: true,
+                                leading: (isActiveReading || isSavedInOtherScope)
+                                    ? Icon(
+                                        Icons.my_location_rounded,
+                                        size: 16,
+                                        color: accent,
+                                      )
+                                    : null,
+                                minLeadingWidth: 18,
+                                title: Text(
+                                  v.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: isActiveReading
+                                        ? FontWeight.w600
+                                        : FontWeight.w400,
+                                    color: isActiveReading
+                                        ? accent
+                                        : Colors.white.withValues(alpha: 0.9),
+                                  ),
+                                ),
+                                subtitle: Text(
+                                  isActiveReading
+                                      ? '看到第 ${_currentPage + 1}/${v.pageCount} 页'
+                                      : (isSavedInOtherScope
+                                          ? '上次看到第 ${scopeSaved.pageIndex + 1}/${scopeSaved.totalPages} 页'
+                                          : '${v.pageCount} 页'),
+                                  style: const TextStyle(
+                                    fontSize: 11.5,
+                                    color: Colors.white54,
+                                  ),
+                                ),
+                                onTap: () {
+                                  Navigator.pop(ctx);
+                                  _toggleHud(false);
+                                  if (!isActiveReading) {
+                                    _switchScopeAndJump(
+                                      effGroupId,
+                                      volumeId: v.id,
+                                      pageIdx: isSavedInOtherScope
+                                          ? scopeSaved.pageIndex
+                                          : 0,
+                                    );
+                                  }
+                                },
+                              );
+                            },
                           ),
-                          onTap: () {
-                            Navigator.pop(ctx);
-                            _toggleHud(false);
-                            if (volIdx != _volumeIndex) {
-                              _jumpToVolumeAndPage(volIdx, pageIdx: 0);
-                            }
-                          },
-                        );
-                      },
-                    ),
                   ),
                 ],
               ),
@@ -1600,10 +1789,11 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   }
 
   Widget _buildChapterBanner(int volIdx) {
-    if (volIdx < 0 || volIdx >= _series.volumes.length) {
+    final vols = _activeVolumes;
+    if (volIdx < 0 || volIdx >= vols.length) {
       return const SizedBox(height: _kChapterBannerHeight);
     }
-    final vol = _series.volumes[volIdx];
+    final vol = vols[volIdx];
     return SizedBox(
       key: _keyForChapterHeader(volIdx),
       height: _kChapterBannerHeight,
@@ -1648,21 +1838,55 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   }
 
   Widget _buildChapterEndDivider(int volIdx) {
-    if (volIdx < 0 || volIdx >= _series.volumes.length) {
+    final vols = _activeVolumes;
+    if (volIdx < 0 || volIdx >= vols.length) {
       return const SizedBox.shrink();
     }
-    final pages = _volumePages[volIdx];
-    return SizedBox(
-      height: _kChapterFooterHeight,
-      child: Center(
-        child: Text(
-          '— 全篇完（共 ${pages?.length ?? _series.volumes[volIdx].pageCount} 页）—',
-          style: const TextStyle(
-            color: Colors.white38,
-            fontSize: 11.5,
-            letterSpacing: 0.3,
+    final vol = vols[volIdx];
+    final pages = _volumePages[vol.id];
+    final totalPages = pages?.length ?? vol.pageCount;
+    final extraName = _activeExtraGroupName;
+    final resolved = _resolvedExtras;
+    final showExtrasJump = extraName == null && resolved.hasGroups;
+
+    return Padding(
+      padding: EdgeInsets.symmetric(vertical: showExtrasJump ? 14 : 6),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            height: _kChapterFooterHeight,
+            child: Center(
+              child: Text(
+                extraName != null
+                    ? '— $extraName 完（共 $totalPages 页）—'
+                    : (showExtrasJump
+                        ? '— 正文完（共 $totalPages 页）—'
+                        : '— 全篇完（共 $totalPages 页）—'),
+                style: const TextStyle(
+                  color: Colors.white38,
+                  fontSize: 11.5,
+                  letterSpacing: 0.3,
+                ),
+              ),
+            ),
           ),
-        ),
+          if (showExtrasJump)
+            TextButton.icon(
+              onPressed: () => _openChapterDrawer(
+                initialScopeGroupId: resolved.groups.first.group.id,
+              ),
+              style: TextButton.styleFrom(
+                foregroundColor: Colors.white70,
+                visualDensity: VisualDensity.compact,
+              ),
+              icon: const Icon(Icons.auto_stories_outlined, size: 15),
+              label: Text(
+                '查看番外（${resolved.extraCount} 话）',
+                style: const TextStyle(fontSize: 12),
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -1673,8 +1897,10 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     required bool reverseOrder,
     Key? sliverKey,
   }) {
-    final pages = _volumePages[volIdx] ?? const <ComicPageInfo>[];
-    final isLast = volIdx >= _series.volumes.length - 1;
+    final vols = _activeVolumes;
+    final vol = vols[volIdx];
+    final pages = _volumePages[vol.id] ?? const <ComicPageInfo>[];
+    final isLast = volIdx >= vols.length - 1;
     // Keep inter-chapter spacing ultra-tight: only the final chapter has an end footer
     final totalChildren = pages.length + 1 + (isLast ? 1 : 0);
 
@@ -1703,7 +1929,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
 
   Widget _buildWebtoonView(Size contentSize) {
     final colW = _webtoonColumnWidth(contentSize.width);
-    final maxVol = math.max(0, _series.volumes.length - 1);
+    final maxVol = math.max(0, _activeVolumes.length - 1);
     final safeAnchor = _anchorVol.clamp(0, maxVol);
     final safeHead = _streamHeadVol.clamp(0, safeAnchor);
     final safeTail = _streamTailVol.clamp(safeAnchor, maxVol);
@@ -1852,7 +2078,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
               return false;
             }
             if (n.metrics.pixels > n.metrics.maxScrollExtent + 64 &&
-                _volumeIndex + 1 < _series.volumes.length) {
+                _volumeIndex + 1 < _activeVolumes.length) {
               _lastSwipeChapterAt = now;
               _goNextVolume();
             } else if (n.metrics.pixels < n.metrics.minScrollExtent - 64 &&
@@ -1961,9 +2187,15 @@ class _ComicReaderPageState extends State<ComicReaderPage>
         children: [
           Expanded(
             child: Text(
-              _series.volumes.length > 1
-                  ? '${_series.title} · ${_volume.title}'
-                  : _series.title,
+              () {
+                final extraName = _activeExtraGroupName;
+                if (extraName != null) {
+                  return '番外 · $extraName · ${_volume.title}';
+                }
+                return _series.volumes.length > 1
+                    ? '${_series.title} · ${_volume.title}'
+                    : _series.title;
+              }(),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(
@@ -2070,7 +2302,9 @@ class _ComicReaderPageState extends State<ComicReaderPage>
                         ),
                       ),
                       Text(
-                        _volume.title,
+                        _activeExtraGroupName != null
+                            ? '番外 · $_activeExtraGroupName · ${_volume.title}'
+                            : _volume.title,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
@@ -2449,7 +2683,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     final accent = Theme.of(context).colorScheme.primary;
     final total = _currentVolPages.length;
     final hasPrevVol = _volumeIndex > 0;
-    final hasNextVol = _volumeIndex + 1 < _series.volumes.length;
+    final hasNextVol = _volumeIndex + 1 < _activeVolumes.length;
     final activeSlider = total > 1
         ? (_draggingSlider ? _sliderValue : _currentPage.toDouble())
             .clamp(0.0, (total - 1).toDouble())
@@ -2788,12 +3022,12 @@ class _ComicReaderPageState extends State<ComicReaderPage>
                                       child: Text(
                                         () {
                                           final r = _remoteAhead!;
-                                          final vIdx = _series.volumes
+                                          final vIdx = _activeVolumes
                                               .indexWhere(
                                             (v) => v.id == r.volumeId,
                                           );
                                           final vTitle = vIdx >= 0
-                                              ? _series.volumes[vIdx].title
+                                              ? _activeVolumes[vIdx].title
                                               : '';
                                           return vTitle.isNotEmpty
                                               ? '其他设备读至 $vTitle 第 ${r.pageIndex + 1} 页'
@@ -2811,7 +3045,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
                                     TextButton(
                                       onPressed: () {
                                         final r = _remoteAhead!;
-                                        final vIdx = _series.volumes
+                                        final vIdx = _activeVolumes
                                             .indexWhere(
                                           (v) => v.id == r.volumeId,
                                         );
