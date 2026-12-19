@@ -3,12 +3,15 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
+
+enum _EpubInputMode { none, file, paste }
 
 enum _EpubOutputMode { library, exportOnly, both }
 
@@ -28,8 +31,51 @@ const _rulePresets = [
   _RulePresetOption('custom', '自定义正则', '输入 Rust 正则表达式，实时预览匹配章节'),
 ];
 
-/// Full desktop workspace for converting `.txt` / `.md` manuscripts into dual-compatible
-/// EPUB 3 (+ EPUB 2 NCX) ebooks with live chapter-splitting preview.
+class _StitchedChapter {
+  final String id;
+  String title;
+  String body;
+  bool included = true;
+
+  _StitchedChapter({
+    required this.id,
+    required this.title,
+    required this.body,
+  });
+
+  int get charCount {
+    int count = 0;
+    for (final line in body.split('\n')) {
+      final t = line.trim();
+      if (t.isNotEmpty) count += t.length;
+    }
+    return count;
+  }
+
+  int get paragraphCount {
+    int count = 0;
+    for (final line in body.split('\n')) {
+      if (line.trim().isNotEmpty) count++;
+    }
+    return count;
+  }
+
+  String get excerpt {
+    final buf = StringBuffer();
+    for (final line in body.split('\n')) {
+      final t = line.trim();
+      if (t.isEmpty) continue;
+      if (buf.isNotEmpty) buf.write(' ');
+      buf.write(t);
+      if (buf.length >= 120) break;
+    }
+    final s = buf.toString();
+    return s.length > 110 ? '${s.substring(0, 110)}…' : s;
+  }
+}
+
+/// Full desktop workspace for converting `.txt` / `.md` manuscripts OR web-copied
+/// clipboard text / chapter-by-chapter stitches into dual-compatible EPUB 3 (+ EPUB 2 NCX) ebooks.
 class EpubOrganizerView extends StatefulWidget {
   final AioAppState appState;
   final String? initialSourcePath;
@@ -58,20 +104,29 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
   final _customRegexCtrl = TextEditingController();
   final _chapterFilterCtrl = TextEditingController();
 
+  _EpubInputMode _inputMode = _EpubInputMode.none;
+
+  // File-source state
   String? _sourcePath;
   NovelItem? _sourceNovel;
   EpubOrganizePreview? _preview;
   bool _loadingPreview = false;
-  bool _building = false;
   String? _loadError;
-
-  String _rulePreset = 'auto';
-  int _maxHeadingLen = 50;
-  bool _stripIndent = true;
-
   final Set<int> _excludedIndices = {};
   final Map<int, String> _titleOverrides = {};
   String _chapterFilter = '';
+
+  // Clipboard / manual stitch state
+  final List<_StitchedChapter> _stitchedChapters = [];
+  int _stitchedIdSeq = 0;
+  String? _lastPastedRawSignature;
+  String? _pasteRegexError;
+
+  // Shared configuration & build state
+  bool _building = false;
+  String _rulePreset = 'auto';
+  int _maxHeadingLen = 50;
+  bool _stripIndent = true;
 
   String? _coverPath;
   Uint8List? _coverRawBytes;
@@ -97,10 +152,12 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
         fromLibraryNovel: widget.sourceLibraryNovel,
       );
     }
+    HardwareKeyboard.instance.addHandler(_handleShortcutKey);
   }
 
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_handleShortcutKey);
     _debounce?.cancel();
     _titleCtrl.dispose();
     _authorCtrl.dispose();
@@ -109,6 +166,38 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
     _customRegexCtrl.dispose();
     _chapterFilterCtrl.dispose();
     super.dispose();
+  }
+
+  bool _isTextFieldFocused() {
+    final focusCtx = FocusManager.instance.primaryFocus?.context;
+    if (focusCtx == null) return false;
+    if (focusCtx.widget is EditableText) return true;
+    return focusCtx.findAncestorWidgetOfExactType<EditableText>() != null;
+  }
+
+  bool _handleShortcutKey(KeyEvent event) {
+    if (!mounted || _building) return false;
+    if (event is! KeyDownEvent) return false;
+    if (!TickerMode.valuesOf(context).enabled) return false;
+    if (ModalRoute.of(context)?.isCurrent != true) return false;
+    final ctrl = HardwareKeyboard.instance.isControlPressed;
+    if (!ctrl || event.logicalKey != LogicalKeyboardKey.keyV) return false;
+    if (_isTextFieldFocused()) return false;
+
+    final shift = HardwareKeyboard.instance.isShiftPressed;
+    if (_inputMode == _EpubInputMode.none) {
+      _pasteClipboardAutoSplit(enterPasteMode: true);
+      return true;
+    }
+    if (_inputMode == _EpubInputMode.paste) {
+      if (shift) {
+        _pasteClipboardAutoSplit(enterPasteMode: false);
+      } else {
+        _appendSingleChapterFromClipboard();
+      }
+      return true;
+    }
+    return false;
   }
 
   /// Called by `ToolsTab` when a `.txt` / `.md` file is dropped or routed here.
@@ -121,6 +210,7 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
     final lower = trimmed.toLowerCase();
     final isMd = lower.endsWith('.md') || lower.endsWith('.markdown');
     setState(() {
+      _inputMode = _EpubInputMode.file;
       _sourcePath = trimmed;
       _sourceNovel = fromLibraryNovel;
       _rulePreset = isMd ? 'markdown' : 'auto';
@@ -136,6 +226,253 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
       _loadError = null;
     });
     await _runPreview(resetMeta: true);
+  }
+
+  void _enterPasteMode({bool resetExisting = false}) {
+    setState(() {
+      _inputMode = _EpubInputMode.paste;
+      _sourcePath = null;
+      _sourceNovel = null;
+      _preview = null;
+      _loadError = null;
+      _pasteRegexError = null;
+      if (resetExisting) {
+        _stitchedChapters.clear();
+        _lastPastedRawSignature = null;
+        _titleCtrl.clear();
+        _authorCtrl.clear();
+        _tagsCtrl.clear();
+        _descCtrl.clear();
+      }
+    });
+  }
+
+  Future<String?> _readClipboardText() async {
+    try {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      final text = data?.text;
+      if (text == null || text.trim().isEmpty) {
+        if (mounted) {
+          AioToast.show(
+            context,
+            '剪贴板中没有文字内容，请先在网页选中正文后按 Ctrl+C 复制',
+            tone: AioToastTone.warning,
+          );
+        }
+        return null;
+      }
+      return text;
+    } catch (e) {
+      if (mounted) {
+        AioToast.show(context, '读取剪贴板失败：$e', tone: AioToastTone.error);
+      }
+      return null;
+    }
+  }
+
+  void _applyInferredMetaIfEmpty(PastedNovelParseResult res) {
+    if (_titleCtrl.text.trim().isEmpty && res.inferredTitle.trim().isNotEmpty) {
+      _titleCtrl.text = res.inferredTitle.trim();
+    }
+    if (_authorCtrl.text.trim().isEmpty &&
+        res.inferredAuthor.trim().isNotEmpty) {
+      _authorCtrl.text = res.inferredAuthor.trim();
+    }
+    if (_descCtrl.text.trim().isEmpty &&
+        res.inferredDescription.trim().isNotEmpty) {
+      _descCtrl.text = res.inferredDescription.trim();
+    }
+    if (_tagsCtrl.text.trim().isEmpty && res.inferredTags.isNotEmpty) {
+      _tagsCtrl.text = res.inferredTags.join(', ');
+    }
+  }
+
+  /// Reads clipboard and runs full chapter-splitting (ideal for copying an entire
+  /// short story or a multi-chapter web text dump).
+  Future<void> _pasteClipboardAutoSplit({required bool enterPasteMode}) async {
+    final text = await _readClipboardText();
+    if (text == null || !mounted) return;
+    await _importRawTextWithSplit(text, enterPasteMode: enterPasteMode);
+  }
+
+  Future<void> _importRawTextWithSplit(
+    String rawText, {
+    required bool enterPasteMode,
+  }) async {
+    try {
+      final res = await rust.parsePastedNovelText(
+        rawText: rawText,
+        rulePreset: _rulePreset,
+        customRegex:
+            _rulePreset == 'custom' ? _customRegexCtrl.text.trim() : null,
+        maxHeadingLen: _maxHeadingLen,
+        stripIndent: _stripIndent,
+      );
+      if (!mounted) return;
+      if (res.chapters.isEmpty) {
+        AioToast.show(context, '未识别到有效正文段落', tone: AioToastTone.warning);
+        return;
+      }
+
+      setState(() {
+        if (enterPasteMode) {
+          _inputMode = _EpubInputMode.paste;
+          _sourcePath = null;
+          _sourceNovel = null;
+          _preview = null;
+        }
+        _pasteRegexError = res.regexError;
+        _applyInferredMetaIfEmpty(res);
+        final startIdx = _stitchedChapters.length;
+        for (var i = 0; i < res.chapters.length; i++) {
+          final ch = res.chapters[i];
+          final title = ch.title.trim().isEmpty
+              ? '第 ${startIdx + i + 1} 章'
+              : ch.title.trim();
+          _stitchedChapters.add(
+            _StitchedChapter(
+              id: 'st_${++_stitchedIdSeq}',
+              title: title,
+              body: ch.body,
+            ),
+          );
+        }
+        _lastPastedRawSignature = rawText.trim();
+      });
+
+      AioToast.show(
+        context,
+        res.chapters.length == 1
+            ? '已导入 1 章「${_stitchedChapters.last.title}」'
+            : '已智能拆分为 ${res.chapters.length} 章并加入列表',
+        tone: AioToastTone.success,
+      );
+    } catch (e) {
+      if (mounted) {
+        AioToast.show(context, '解析粘贴文本失败：$e', tone: AioToastTone.error);
+      }
+    }
+  }
+
+  /// Reads clipboard as a single new chapter and appends it to the stitch list
+  /// (ideal for chapter-by-chapter paginated web novels).
+  Future<void> _appendSingleChapterFromClipboard() async {
+    final text = await _readClipboardText();
+    if (text == null || !mounted) return;
+
+    final sig = text.trim();
+    if (_lastPastedRawSignature != null &&
+        _lastPastedRawSignature == sig &&
+        _stitchedChapters.isNotEmpty) {
+      AioToast.show(
+        context,
+        '剪贴板内容与上一章完全一致，已防重跳过（请先在网页复制下一章）',
+        tone: AioToastTone.warning,
+      );
+      return;
+    }
+
+    try {
+      final res = await rust.parsePastedNovelText(
+        rawText: text,
+        rulePreset: 'single_chapter',
+        maxHeadingLen: _maxHeadingLen,
+        stripIndent: _stripIndent,
+      );
+      if (!mounted || res.chapters.isEmpty) return;
+
+      final ch = res.chapters.first;
+      final nextNum = _stitchedChapters.length + 1;
+      final title =
+          ch.title.trim().isEmpty ? '第 $nextNum 章' : ch.title.trim();
+
+      setState(() {
+        _inputMode = _EpubInputMode.paste;
+        _sourcePath = null;
+        _sourceNovel = null;
+        _preview = null;
+        _stitchedChapters.add(
+          _StitchedChapter(
+            id: 'st_${++_stitchedIdSeq}',
+            title: title,
+            body: ch.body,
+          ),
+        );
+        _lastPastedRawSignature = sig;
+      });
+
+      AioToast.show(
+        context,
+        '已追加第 $nextNum 章「$title」（${ch.charCount} 字）',
+        tone: AioToastTone.success,
+      );
+    } catch (e) {
+      if (mounted) {
+        AioToast.show(context, '追加章节失败：$e', tone: AioToastTone.error);
+      }
+    }
+  }
+
+  Future<void> _openChapterEditorDialog({_StitchedChapter? editing}) async {
+    final isNew = editing == null;
+    final res = await showDialog<({String action, String title, String body})>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => _StitchedChapterEditorDialog(
+        isNew: isNew,
+        initialTitle: editing?.title ?? '第 ${_stitchedChapters.length + 1} 章',
+        initialBody: editing?.body ?? '',
+      ),
+    );
+    if (!mounted || res == null) return;
+    if (res.action == 'split') {
+      await _importRawTextWithSplit(res.body, enterPasteMode: true);
+    } else if (res.action == 'save') {
+      setState(() {
+        if (isNew) {
+          _inputMode = _EpubInputMode.paste;
+          _stitchedChapters.add(
+            _StitchedChapter(
+              id: 'st_${++_stitchedIdSeq}',
+              title: res.title.isEmpty
+                  ? '第 ${_stitchedChapters.length + 1} 章'
+                  : res.title,
+              body: res.body,
+            ),
+          );
+        } else {
+          editing.title = res.title.isEmpty ? editing.title : res.title;
+          editing.body = res.body;
+        }
+      });
+    }
+  }
+
+  Future<void> _clearStitchedChapters() async {
+    if (_stitchedChapters.isEmpty) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('清空已拼接的章节？'),
+        content: Text('将清空当前列表中的 ${_stitchedChapters.length} 个章节（不影响已导入书库的文件）。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('清空'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true && mounted) {
+      setState(() {
+        _stitchedChapters.clear();
+        _lastPastedRawSignature = null;
+      });
+    }
   }
 
   Future<void> _pickSourceFile() async {
@@ -206,6 +543,7 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
   }
 
   void _schedulePreview() {
+    if (_inputMode != _EpubInputMode.file) return;
     _debounce?.cancel();
     _debounce = Timer(const Duration(milliseconds: 260), () {
       if (mounted) _runPreview(resetMeta: false);
@@ -262,35 +600,15 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
     return out;
   }
 
-  Future<void> _renameChapterDialog(EpubPreviewChapter ch) async {
+  Future<void> _renameFileChapterDialog(EpubPreviewChapter ch) async {
     final current = _titleOverrides[ch.index] ?? ch.title;
-    final ctrl = TextEditingController(text: current);
     final updated = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('重命名第 ${ch.index + 1} 项章节'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: '章节标题',
-            border: OutlineInputBorder(),
-          ),
-          onSubmitted: (v) => Navigator.pop(ctx, v.trim()),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('确定'),
-          ),
-        ],
+      builder: (ctx) => _RenameChapterTitleDialog(
+        dialogTitle: '重命名第 ${ch.index + 1} 项章节',
+        initialTitle: current,
       ),
     );
-    ctrl.dispose();
     if (updated != null && updated.isNotEmpty && mounted) {
       setState(() {
         if (updated == ch.title) {
@@ -302,7 +620,7 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
     }
   }
 
-  void _excludeShortChapters() {
+  void _excludeShortFileChapters() {
     final preview = _preview;
     if (preview == null) return;
     int newlyExcluded = 0;
@@ -310,6 +628,25 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
       for (final ch in preview.chapters) {
         if (ch.charCount < 50 && !_excludedIndices.contains(ch.index)) {
           _excludedIndices.add(ch.index);
+          newlyExcluded++;
+        }
+      }
+    });
+    AioToast.show(
+      context,
+      newlyExcluded > 0
+          ? '已取消勾选 $newlyExcluded 个极短章节（<50字）'
+          : '没有发现新的极短章节（<50字）',
+      tone: AioToastTone.neutral,
+    );
+  }
+
+  void _excludeShortStitchedChapters() {
+    int newlyExcluded = 0;
+    setState(() {
+      for (final ch in _stitchedChapters) {
+        if (ch.included && ch.charCount < 50) {
+          ch.included = false;
           newlyExcluded++;
         }
       }
@@ -337,14 +674,25 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
   }
 
   Future<void> _buildEpub() async {
-    final preview = _preview;
-    final src = _sourcePath;
-    if (preview == null || src == null || _building) return;
+    if (_building) return;
+    final isPaste = _inputMode == _EpubInputMode.paste;
 
-    final activeCount = preview.chapters.length - _excludedIndices.length;
-    if (activeCount <= 0) {
-      AioToast.show(context, '请至少保留一个章节', tone: AioToastTone.warning);
-      return;
+    if (isPaste) {
+      final active = _stitchedChapters
+          .where((c) => c.included && c.body.trim().isNotEmpty)
+          .toList();
+      if (active.isEmpty) {
+        AioToast.show(context, '请先粘贴或添加至少一个有正文的章节', tone: AioToastTone.warning);
+        return;
+      }
+    } else {
+      final preview = _preview;
+      if (preview == null || _sourcePath == null) return;
+      final activeCount = preview.chapters.length - _excludedIndices.length;
+      if (activeCount <= 0) {
+        AioToast.show(context, '请至少保留一个章节', tone: AioToastTone.warning);
+        return;
+      }
     }
 
     final isVault = widget.appState.isVaultUnlocked;
@@ -370,44 +718,78 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
 
     setState(() => _building = true);
     try {
-      final overrides = _titleOverrides.entries
-          .map((e) => ChapterTitleOverride(index: e.key, title: e.value))
-          .toList();
-      final result = await rust.buildEpubFromSource(
-        request: EpubBuildRequest(
-          sourcePath: src,
-          rulePreset: _rulePreset,
-          customRegex:
-              _rulePreset == 'custom' ? _customRegexCtrl.text.trim() : null,
-          maxHeadingLen: _maxHeadingLen,
-          stripIndent: _stripIndent,
-          title: _titleCtrl.text.trim().isEmpty
-              ? preview.inferredTitle
-              : _titleCtrl.text.trim(),
-          author: _authorCtrl.text.trim(),
-          description: _descCtrl.text.trim(),
-          tags: _parseTags(_tagsCtrl.text),
-          language: 'zh-CN',
-          coverPath: _coverCleared ? null : _coverPath,
-          coverBytes: _coverCleared ? null : _coverRawBytes,
-          coverExt: _coverCleared ? null : _coverExt,
-          excludedChapterIndices: Uint32List.fromList(_excludedIndices.toList()),
-          chapterTitleOverrides: overrides,
-          outputMode: outputModeStr,
-          libraryRoot: widget.appState.resolvedLibraryRootPath,
-          exportDir: needsExport ? _exportDir : null,
-        ),
-      );
+      final EpubBuildResult result;
+      if (isPaste) {
+        final active = _stitchedChapters
+            .where((c) => c.included && c.body.trim().isNotEmpty)
+            .toList();
+        final resolvedTitle = _titleCtrl.text.trim().isNotEmpty
+            ? _titleCtrl.text.trim()
+            : (active.first.title.trim().isNotEmpty
+                ? active.first.title.trim()
+                : '网页整理小说');
+        result = await rust.buildEpubFromChapters(
+          request: EpubChaptersBuildRequest(
+            title: resolvedTitle,
+            author: _authorCtrl.text.trim(),
+            description: _descCtrl.text.trim(),
+            tags: _parseTags(_tagsCtrl.text),
+            language: 'zh-CN',
+            stripIndent: _stripIndent,
+            coverPath: _coverCleared ? null : _coverPath,
+            coverBytes: _coverCleared ? null : _coverRawBytes,
+            coverExt: _coverCleared ? null : _coverExt,
+            chapters: active
+                .map((c) => ManualEpubChapterInput(title: c.title, body: c.body))
+                .toList(),
+            outputMode: outputModeStr,
+            libraryRoot: widget.appState.resolvedLibraryRootPath,
+            exportDir: needsExport ? _exportDir : null,
+          ),
+        );
+      } else {
+        final preview = _preview!;
+        final overrides = _titleOverrides.entries
+            .map((e) => ChapterTitleOverride(index: e.key, title: e.value))
+            .toList();
+        result = await rust.buildEpubFromSource(
+          request: EpubBuildRequest(
+            sourcePath: _sourcePath!,
+            rulePreset: _rulePreset,
+            customRegex:
+                _rulePreset == 'custom' ? _customRegexCtrl.text.trim() : null,
+            maxHeadingLen: _maxHeadingLen,
+            stripIndent: _stripIndent,
+            title: _titleCtrl.text.trim().isEmpty
+                ? preview.inferredTitle
+                : _titleCtrl.text.trim(),
+            author: _authorCtrl.text.trim(),
+            description: _descCtrl.text.trim(),
+            tags: _parseTags(_tagsCtrl.text),
+            language: 'zh-CN',
+            coverPath: _coverCleared ? null : _coverPath,
+            coverBytes: _coverCleared ? null : _coverRawBytes,
+            coverExt: _coverCleared ? null : _coverExt,
+            excludedChapterIndices:
+                Uint32List.fromList(_excludedIndices.toList()),
+            chapterTitleOverrides: overrides,
+            outputMode: outputModeStr,
+            libraryRoot: widget.appState.resolvedLibraryRootPath,
+            exportDir: needsExport ? _exportDir : null,
+          ),
+        );
+      }
 
-      // Refresh relevant library state
       if (result.importedToVault) {
         await widget.appState.refreshVaultLibrary();
       } else if (needsLibrary) {
         await widget.appState.scanLibrary(silent: true);
       }
 
-      // Optional safe deletion of source library/vault TXT after successful import
-      if (_deleteSourceAfterImport && needsLibrary && _sourceNovel != null) {
+      if (!isPaste &&
+          _deleteSourceAfterImport &&
+          needsLibrary &&
+          _sourceNovel != null) {
         final orig = _sourceNovel!;
         if (orig.absPath.startsWith('aiov://')) {
           await widget.appState.deleteVaultItem('novel', orig.id);
@@ -449,7 +831,9 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('$destLabel · 共 ${result.chapterCount} 章 · ${_fmtBytes(result.sizeBytes.toInt())}'),
+            Text(
+              '$destLabel · 共 ${result.chapterCount} 章 · ${_fmtBytes(result.sizeBytes.toInt())}',
+            ),
             if (result.outputPaths.isNotEmpty) ...[
               const SizedBox(height: 10),
               for (final p in result.outputPaths)
@@ -497,6 +881,14 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
     final scheme = Theme.of(context).colorScheme;
     final preview = _preview;
     final isVault = widget.appState.isVaultUnlocked;
+    final isPaste = _inputMode == _EpubInputMode.paste;
+    final isFile = _inputMode == _EpubInputMode.file;
+
+    final activeStitchedCount =
+        _stitchedChapters.where((c) => c.included && c.body.trim().isNotEmpty).length;
+    final canBuild = isPaste
+        ? activeStitchedCount > 0
+        : (preview != null && preview.chapters.length > _excludedIndices.length);
 
     return Column(
       children: [
@@ -518,7 +910,7 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
                     ),
               ),
               const SizedBox(width: 12),
-              if (preview != null) ...[
+              if (isFile && preview != null) ...[
                 _InfoPill(
                   icon: Icons.text_snippet_outlined,
                   label: preview.detectedEncoding,
@@ -526,19 +918,37 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
                 const SizedBox(width: 8),
                 _InfoPill(
                   icon: Icons.format_list_numbered_rounded,
-                  label: '${preview.chapters.length - _excludedIndices.length} / ${preview.chapters.length} 章',
+                  label:
+                      '${preview.chapters.length - _excludedIndices.length} / ${preview.chapters.length} 章',
+                ),
+              ] else if (isPaste) ...[
+                const _InfoPill(
+                  icon: Icons.content_paste_rounded,
+                  label: '网页粘贴 / 拼章',
+                ),
+                const SizedBox(width: 8),
+                _InfoPill(
+                  icon: Icons.format_list_numbered_rounded,
+                  label: '$activeStitchedCount / ${_stitchedChapters.length} 章',
                 ),
               ],
               const Spacer(),
+              if (!isPaste)
+                OutlinedButton.icon(
+                  onPressed: _building ? null : () => _enterPasteMode(),
+                  icon: const Icon(Icons.content_paste_go_rounded, size: 17),
+                  label: const Text('网页粘贴拼章'),
+                ),
+              if (!isPaste) const SizedBox(width: 8),
               OutlinedButton.icon(
                 onPressed: _building ? null : _pickSourceFile,
                 icon: const Icon(Icons.file_open_outlined, size: 17),
-                label: Text(_sourcePath == null ? '选择原稿' : '更换原稿'),
+                label: Text(isFile ? '更换原稿' : '选择本地文件'),
               ),
-              if (preview != null) ...[
+              if (_inputMode != _EpubInputMode.none) ...[
                 const SizedBox(width: 10),
                 FilledButton.icon(
-                  onPressed: _building ? null : _buildEpub,
+                  onPressed: _building || !canBuild ? null : _buildEpub,
                   icon: _building
                       ? SizedBox(
                           width: 16,
@@ -557,27 +967,29 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
         ),
         const Divider(height: 1),
         Expanded(
-          child: _sourcePath == null
-              ? _buildEmptyDropPrompt(context)
-              : _loadingPreview && preview == null
-                  ? const Center(child: CircularProgressIndicator())
-                  : _loadError != null && preview == null
-                      ? _buildErrorView(context)
-                      : _buildWorkspaceBody(context, preview!, isVault),
+          child: switch (_inputMode) {
+            _EpubInputMode.none => _buildEmptyLanding(context),
+            _EpubInputMode.paste => _buildPasteWorkspace(context, isVault),
+            _EpubInputMode.file => _loadingPreview && preview == null
+                ? const Center(child: CircularProgressIndicator())
+                : _loadError != null && preview == null
+                    ? _buildErrorView(context)
+                    : _buildFileWorkspace(context, preview!, isVault),
+          },
         ),
       ],
     );
   }
 
-  Widget _buildEmptyDropPrompt(BuildContext context) {
+  Widget _buildEmptyLanding(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Center(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 520),
+        constraints: const BoxConstraints(maxWidth: 590),
         child: Card(
           margin: const EdgeInsets.all(24),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 40),
+            padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 38),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -596,26 +1008,52 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
                 ),
                 const SizedBox(height: 18),
                 Text(
-                  '拖入或选择 TXT / Markdown 小说原稿',
+                  '拖入本地原稿，或直接从网页复制粘贴',
                   style: Theme.of(context).textTheme.titleMedium?.copyWith(
                         fontWeight: FontWeight.w600,
                       ),
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  '自动识别 UTF-8 / GB18030 / GBK / UTF-16 编码，智能正则分章并提供目录实时预览，输出双兼容标准 EPUB 3。',
+                  '支持 .txt / .md 文件（自动识别 UTF-8 / GBK 编码与智能分章），也支持直接从网页复制整篇或一章章粘贴拼接，一键输出双兼容标准 EPUB 3。',
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 13,
-                    height: 1.5,
+                    height: 1.55,
                     color: scheme.onSurfaceVariant,
                   ),
                 ),
-                const SizedBox(height: 22),
-                FilledButton.icon(
-                  onPressed: _pickSourceFile,
-                  icon: const Icon(Icons.folder_open_rounded, size: 18),
-                  label: const Text('选择 .txt / .md 文件'),
+                const SizedBox(height: 24),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    FilledButton.icon(
+                      onPressed: _pickSourceFile,
+                      icon: const Icon(Icons.folder_open_rounded, size: 18),
+                      label: const Text('选择 .txt / .md 文件'),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: () =>
+                          _pasteClipboardAutoSplit(enterPasteMode: true),
+                      icon: const Icon(Icons.content_paste_rounded, size: 18),
+                      label: const Text('从剪贴板粘贴文本'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () => _enterPasteMode(resetExisting: true),
+                      icon: const Icon(Icons.playlist_add_rounded, size: 18),
+                      label: const Text('新建逐章拼接'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                Text(
+                  '快捷提示：在网页按 Ctrl+C 复制正文后，回到此页直接按 Ctrl+V 即可载入',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: scheme.onSurfaceVariant,
+                  ),
                 ),
               ],
             ),
@@ -653,7 +1091,663 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
     );
   }
 
-  Widget _buildWorkspaceBody(
+  Widget _buildLeftConfigColumn(
+    BuildContext context, {
+    required bool isVault,
+    required int totalChars,
+    required String? regexError,
+    required bool isPasteMode,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    return SizedBox(
+      width: 390,
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(20, 16, 12, 88),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Metadata & cover card
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Text(
+                          '图书信息与封面',
+                          style: Theme.of(context)
+                              .textTheme
+                              .titleSmall
+                              ?.copyWith(fontWeight: FontWeight.w600),
+                        ),
+                        const Spacer(),
+                        Text(
+                          _fmtChars(totalChars),
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        InkWell(
+                          borderRadius: BorderRadius.circular(10),
+                          onTap: _building ? null : _pickCoverImage,
+                          child: Container(
+                            width: 88,
+                            height: 122,
+                            decoration: BoxDecoration(
+                              color: scheme.surfaceContainerHighest,
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: scheme.outlineVariant,
+                              ),
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                            child: !_coverCleared && _coverPreviewBytes != null
+                                ? Image.memory(
+                                    _coverPreviewBytes!,
+                                    fit: BoxFit.cover,
+                                  )
+                                : Column(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: [
+                                      Icon(
+                                        Icons.add_photo_alternate_outlined,
+                                        color: scheme.onSurfaceVariant,
+                                        size: 24,
+                                      ),
+                                      const SizedBox(height: 4),
+                                      Text(
+                                        '选择封面',
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: scheme.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                          ),
+                        ),
+                        const SizedBox(width: 14),
+                        Expanded(
+                          child: Column(
+                            children: [
+                              TextField(
+                                controller: _titleCtrl,
+                                enabled: !_building,
+                                decoration: const InputDecoration(
+                                  labelText: '书名',
+                                  isDense: true,
+                                  border: OutlineInputBorder(),
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              TextField(
+                                controller: _authorCtrl,
+                                enabled: !_building,
+                                decoration: const InputDecoration(
+                                  labelText: '作者',
+                                  hintText: '留空默认「未知作者」',
+                                  isDense: true,
+                                  border: OutlineInputBorder(),
+                                ),
+                              ),
+                              if (!_coverCleared &&
+                                  _coverPreviewBytes != null) ...[
+                                const SizedBox(height: 6),
+                                Align(
+                                  alignment: Alignment.centerRight,
+                                  child: TextButton(
+                                    style: TextButton.styleFrom(
+                                      visualDensity: VisualDensity.compact,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                      ),
+                                    ),
+                                    onPressed: _building
+                                        ? null
+                                        : () => setState(() {
+                                              _coverCleared = true;
+                                              _coverPath = null;
+                                              _coverRawBytes = null;
+                                              _coverPreviewBytes = null;
+                                            }),
+                                    child: const Text('移除封面'),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: _tagsCtrl,
+                      enabled: !_building,
+                      decoration: const InputDecoration(
+                        labelText: '标签',
+                        hintText: '逗号分隔，如：科幻, 悬疑, 短篇',
+                        isDense: true,
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: _descCtrl,
+                      enabled: !_building,
+                      maxLines: 3,
+                      minLines: 2,
+                      decoration: const InputDecoration(
+                        labelText: '简介',
+                        hintText: '留空将自动截取首章开头作为简介',
+                        isDense: true,
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+            const SizedBox(height: 12),
+
+            // Chapter splitting & text cleanup card
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Text(
+                          isPasteMode ? '智能分章与网页清洗' : '分章规则',
+                          style: Theme.of(context)
+                              .textTheme
+                              .titleSmall
+                              ?.copyWith(fontWeight: FontWeight.w600),
+                        ),
+                        const Spacer(),
+                        if (!isPasteMode && _loadingPreview)
+                          const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final opt in _rulePresets)
+                          ChoiceChip(
+                            label: Text(
+                              opt.label,
+                              style: const TextStyle(fontSize: 12.5),
+                            ),
+                            tooltip: opt.hint,
+                            visualDensity: VisualDensity.compact,
+                            selected: _rulePreset == opt.id,
+                            onSelected: _building
+                                ? null
+                                : (_) {
+                                    if (_rulePreset != opt.id) {
+                                      setState(() => _rulePreset = opt.id);
+                                      if (!isPasteMode) {
+                                        _runPreview(resetMeta: false);
+                                      }
+                                    }
+                                  },
+                          ),
+                      ],
+                    ),
+                    if (_rulePreset == 'custom') ...[
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: _customRegexCtrl,
+                        enabled: !_building,
+                        onChanged: (_) => _schedulePreview(),
+                        decoration: InputDecoration(
+                          labelText: '自定义章节标题正则',
+                          hintText: r'例：^第[0-9一二三四五六七八九十百千]+章.*$',
+                          isDense: true,
+                          border: const OutlineInputBorder(),
+                          errorText: regexError,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 8),
+                    if (_rulePreset != 'markdown' && _rulePreset != 'chunk')
+                      Row(
+                        children: [
+                          Text(
+                            '标题最大字数：$_maxHeadingLen',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                          Expanded(
+                            child: Slider(
+                              value: _maxHeadingLen.toDouble(),
+                              min: 20,
+                              max: 100,
+                              divisions: 16,
+                              onChanged: _building
+                                  ? null
+                                  : (v) {
+                                      setState(
+                                        () => _maxHeadingLen = v.round(),
+                                      );
+                                      _schedulePreview();
+                                    },
+                            ),
+                          ),
+                        ],
+                      ),
+                    CheckboxListTile(
+                      value: _stripIndent,
+                      onChanged: _building
+                          ? null
+                          : (v) {
+                              setState(() => _stripIndent = v ?? true);
+                              if (!isPasteMode) {
+                                _runPreview(resetMeta: false);
+                              }
+                            },
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      controlAffinity: ListTileControlAffinity.leading,
+                      title: Text(
+                        isPasteMode
+                            ? '清理段首空格与网页不可见字符'
+                            : '清除段首多余全角/半角空格',
+                        style: const TextStyle(fontSize: 13),
+                      ),
+                      subtitle: const Text(
+                        '由 EPUB 样式表统一缩进，排版更整齐',
+                        style: TextStyle(fontSize: 11.5),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+            const SizedBox(height: 12),
+
+            // Output destination card
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Text(
+                          '输出目的地',
+                          style: Theme.of(context)
+                              .textTheme
+                              .titleSmall
+                              ?.copyWith(fontWeight: FontWeight.w600),
+                        ),
+                        if (isVault) ...[
+                          const SizedBox(width: 8),
+                          const _InfoPill(
+                            icon: Icons.lock_outline_rounded,
+                            label: '隐私空间已解锁',
+                          ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        ChoiceChip(
+                          label: Text(isVault ? '加密导入隐私空间' : '导入到书库'),
+                          selected: _outputMode == _EpubOutputMode.library,
+                          onSelected: _building
+                              ? null
+                              : (_) => setState(
+                                    () => _outputMode = _EpubOutputMode.library,
+                                  ),
+                        ),
+                        ChoiceChip(
+                          label: const Text('仅另存到电脑'),
+                          selected: _outputMode == _EpubOutputMode.exportOnly,
+                          onSelected: _building
+                              ? null
+                              : (_) => setState(
+                                    () => _outputMode =
+                                        _EpubOutputMode.exportOnly,
+                                  ),
+                        ),
+                        ChoiceChip(
+                          label: const Text('入库并另存'),
+                          selected: _outputMode == _EpubOutputMode.both,
+                          onSelected: _building
+                              ? null
+                              : (_) => setState(
+                                    () => _outputMode = _EpubOutputMode.both,
+                                  ),
+                        ),
+                      ],
+                    ),
+                    if (_outputMode != _EpubOutputMode.library) ...[
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              _exportDir ?? '未选择导出文件夹',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: _exportDir == null
+                                    ? scheme.onSurfaceVariant
+                                    : scheme.onSurface,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          OutlinedButton(
+                            onPressed: _building ? null : _pickExportDir,
+                            child: const Text('选择目录'),
+                          ),
+                        ],
+                      ),
+                    ],
+                    if (!isPasteMode &&
+                        _sourceNovel != null &&
+                        _outputMode != _EpubOutputMode.exportOnly) ...[
+                      const SizedBox(height: 6),
+                      CheckboxListTile(
+                        value: _deleteSourceAfterImport,
+                        onChanged: _building
+                            ? null
+                            : (v) => setState(
+                                  () => _deleteSourceAfterImport = v ?? false,
+                                ),
+                        contentPadding: EdgeInsets.zero,
+                        dense: true,
+                        controlAffinity: ListTileControlAffinity.leading,
+                        title: const Text(
+                          '转换完成后删除原书库 TXT 文件',
+                          style: TextStyle(fontSize: 12.5),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPasteWorkspace(BuildContext context, bool isVault) {
+    final scheme = Theme.of(context).colorScheme;
+    final totalChars = _stitchedChapters
+        .where((c) => c.included)
+        .fold<int>(0, (sum, c) => sum + c.charCount);
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildLeftConfigColumn(
+          context,
+          isVault: isVault,
+          totalChars: totalChars,
+          regexError: _pasteRegexError,
+          isPasteMode: true,
+        ),
+        const VerticalDivider(width: 1),
+        Expanded(
+          child: Column(
+            children: [
+              // Rapid capture toolbar
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 20, 10),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    FilledButton.tonalIcon(
+                      onPressed:
+                          _building ? null : _appendSingleChapterFromClipboard,
+                      icon: const Icon(Icons.content_paste_go_rounded, size: 17),
+                      label: const Text('从剪贴板追加一章 (Ctrl+V)'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _building
+                          ? null
+                          : () =>
+                              _pasteClipboardAutoSplit(enterPasteMode: false),
+                      icon: const Icon(Icons.call_split_rounded, size: 17),
+                      label: const Text('剪贴板智能分章 (Ctrl+Shift+V)'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed:
+                          _building ? null : () => _openChapterEditorDialog(),
+                      icon: const Icon(Icons.edit_note_rounded, size: 18),
+                      label: const Text('手动输入 / 粘贴'),
+                    ),
+                    if (_stitchedChapters.length >= 2)
+                      TextButton(
+                        onPressed:
+                            _building ? null : _excludeShortStitchedChapters,
+                        child: const Text('剔除极短章(<50字)'),
+                      ),
+                    if (_stitchedChapters.isNotEmpty)
+                      TextButton(
+                        style: TextButton.styleFrom(
+                          foregroundColor: scheme.error,
+                        ),
+                        onPressed: _building ? null : _clearStitchedChapters,
+                        child: const Text('清空'),
+                      ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              Expanded(
+                child: _stitchedChapters.isEmpty
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(28),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.content_paste_rounded,
+                                size: 42,
+                                color: scheme.primary.withValues(alpha: 0.7),
+                              ),
+                              const SizedBox(height: 12),
+                              Text(
+                                '还没有添加章节',
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleMedium
+                                    ?.copyWith(fontWeight: FontWeight.w600),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                '在浏览器复制一章正文（Ctrl+C），切回 AiO 直接按 Ctrl+V 或点上方「从剪贴板追加一章」；\n如果一次复制了整本/多章，点「剪贴板智能分章」会自动拆开。',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  height: 1.55,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                    : ReorderableListView.builder(
+                        buildDefaultDragHandles: false,
+                        padding: const EdgeInsets.fromLTRB(12, 8, 20, 88),
+                        itemCount: _stitchedChapters.length,
+                        onReorderItem: _building
+                            ? (_, _) {}
+                            : (oldIdx, newIdx) {
+                                setState(() {
+                                  final item =
+                                      _stitchedChapters.removeAt(oldIdx);
+                                  _stitchedChapters.insert(newIdx, item);
+                                });
+                              },
+                        itemBuilder: (ctx, i) {
+                          final ch = _stitchedChapters[i];
+                          return Column(
+                            key: ValueKey(ch.id),
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              ListTile(
+                                dense: true,
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 2,
+                                ),
+                                onTap: _building
+                                    ? null
+                                    : () => _openChapterEditorDialog(
+                                          editing: ch,
+                                        ),
+                                leading: Checkbox(
+                                  value: ch.included,
+                                  onChanged: _building
+                                      ? null
+                                      : (v) => setState(
+                                            () => ch.included = v ?? true,
+                                          ),
+                                ),
+                                title: Row(
+                                  children: [
+                                    Text(
+                                      '#${i + 1}',
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontFamily: 'RobotoMono',
+                                        color: scheme.onSurfaceVariant,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        ch.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontWeight: FontWeight.w500,
+                                          decoration: ch.included
+                                              ? null
+                                              : TextDecoration.lineThrough,
+                                          color: ch.included
+                                              ? scheme.onSurface
+                                              : scheme.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      '${ch.charCount} 字 · ${ch.paragraphCount} 段',
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        color: scheme.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                subtitle: Text(
+                                  ch.excerpt.isEmpty
+                                      ? '（空正文，点击编辑）'
+                                      : ch.excerpt,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: scheme.onSurfaceVariant,
+                                  ),
+                                ),
+                                trailing: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    IconButton(
+                                      tooltip: '编辑标题与正文',
+                                      icon: const Icon(
+                                        Icons.edit_outlined,
+                                        size: 17,
+                                      ),
+                                      onPressed: _building
+                                          ? null
+                                          : () => _openChapterEditorDialog(
+                                                editing: ch,
+                                              ),
+                                    ),
+                                    IconButton(
+                                      tooltip: '移除此章',
+                                      icon: Icon(
+                                        Icons.delete_outline_rounded,
+                                        size: 18,
+                                        color: scheme.onSurfaceVariant,
+                                      ),
+                                      onPressed: _building
+                                          ? null
+                                          : () => setState(
+                                                () => _stitchedChapters
+                                                    .removeAt(i),
+                                              ),
+                                    ),
+                                    ReorderableDragStartListener(
+                                      index: i,
+                                      enabled: !_building,
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                        ),
+                                        child: Icon(
+                                          Icons.drag_handle_rounded,
+                                          size: 20,
+                                          color: scheme.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const Divider(height: 1),
+                            ],
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildFileWorkspace(
     BuildContext context,
     EpubOrganizePreview preview,
     bool isVault,
@@ -673,407 +1767,14 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Left configuration panel
-        SizedBox(
-          width: 390,
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(20, 16, 12, 88),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                // Metadata & cover card
-                Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Text(
-                              '图书信息与封面',
-                              style: Theme.of(context)
-                                  .textTheme
-                                  .titleSmall
-                                  ?.copyWith(fontWeight: FontWeight.w600),
-                            ),
-                            const Spacer(),
-                            Text(
-                              _fmtChars(preview.totalChars.toInt()),
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: scheme.onSurfaceVariant,
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 14),
-                        Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            // Cover preview
-                            InkWell(
-                              borderRadius: BorderRadius.circular(10),
-                              onTap: _building ? null : _pickCoverImage,
-                              child: Container(
-                                width: 88,
-                                height: 122,
-                                decoration: BoxDecoration(
-                                  color: scheme.surfaceContainerHighest,
-                                  borderRadius: BorderRadius.circular(10),
-                                  border: Border.all(
-                                    color: scheme.outlineVariant,
-                                  ),
-                                ),
-                                clipBehavior: Clip.antiAlias,
-                                child: !_coverCleared && _coverPreviewBytes != null
-                                    ? Image.memory(
-                                        _coverPreviewBytes!,
-                                        fit: BoxFit.cover,
-                                      )
-                                    : Column(
-                                        mainAxisAlignment:
-                                            MainAxisAlignment.center,
-                                        children: [
-                                          Icon(
-                                            Icons.add_photo_alternate_outlined,
-                                            color: scheme.onSurfaceVariant,
-                                            size: 24,
-                                          ),
-                                          const SizedBox(height: 4),
-                                          Text(
-                                            '选择封面',
-                                            style: TextStyle(
-                                              fontSize: 11,
-                                              color: scheme.onSurfaceVariant,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                              ),
-                            ),
-                            const SizedBox(width: 14),
-                            Expanded(
-                              child: Column(
-                                children: [
-                                  TextField(
-                                    controller: _titleCtrl,
-                                    enabled: !_building,
-                                    decoration: const InputDecoration(
-                                      labelText: '书名',
-                                      isDense: true,
-                                      border: OutlineInputBorder(),
-                                    ),
-                                  ),
-                                  const SizedBox(height: 10),
-                                  TextField(
-                                    controller: _authorCtrl,
-                                    enabled: !_building,
-                                    decoration: const InputDecoration(
-                                      labelText: '作者',
-                                      hintText: '留空默认「未知作者」',
-                                      isDense: true,
-                                      border: OutlineInputBorder(),
-                                    ),
-                                  ),
-                                  if (!_coverCleared &&
-                                      _coverPreviewBytes != null) ...[
-                                    const SizedBox(height: 6),
-                                    Align(
-                                      alignment: Alignment.centerRight,
-                                      child: TextButton(
-                                        style: TextButton.styleFrom(
-                                          visualDensity: VisualDensity.compact,
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 8,
-                                          ),
-                                        ),
-                                        onPressed: _building
-                                            ? null
-                                            : () => setState(() {
-                                                  _coverCleared = true;
-                                                  _coverPath = null;
-                                                  _coverRawBytes = null;
-                                                  _coverPreviewBytes = null;
-                                                }),
-                                        child: const Text('移除封面'),
-                                      ),
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 12),
-                        TextField(
-                          controller: _tagsCtrl,
-                          enabled: !_building,
-                          decoration: const InputDecoration(
-                            labelText: '标签',
-                            hintText: '逗号分隔，如：科幻, 悬疑, 短篇',
-                            isDense: true,
-                            border: OutlineInputBorder(),
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        TextField(
-                          controller: _descCtrl,
-                          enabled: !_building,
-                          maxLines: 3,
-                          minLines: 2,
-                          decoration: const InputDecoration(
-                            labelText: '简介',
-                            hintText: '留空将自动截取首章开头作为简介',
-                            isDense: true,
-                            border: OutlineInputBorder(),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-
-                const SizedBox(height: 12),
-
-                // Chapter splitting rule card
-                Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Text(
-                              '分章规则',
-                              style: Theme.of(context)
-                                  .textTheme
-                                  .titleSmall
-                                  ?.copyWith(fontWeight: FontWeight.w600),
-                            ),
-                            const Spacer(),
-                            if (_loadingPreview)
-                              const SizedBox(
-                                width: 14,
-                                height: 14,
-                                child: CircularProgressIndicator(strokeWidth: 2),
-                              ),
-                          ],
-                        ),
-                        const SizedBox(height: 10),
-                        Wrap(
-                          spacing: 6,
-                          runSpacing: 6,
-                          children: [
-                            for (final opt in _rulePresets)
-                              ChoiceChip(
-                                label: Text(
-                                  opt.label,
-                                  style: const TextStyle(fontSize: 12.5),
-                                ),
-                                tooltip: opt.hint,
-                                visualDensity: VisualDensity.compact,
-                                selected: _rulePreset == opt.id,
-                                onSelected: _building
-                                    ? null
-                                    : (_) {
-                                        if (_rulePreset != opt.id) {
-                                          setState(() => _rulePreset = opt.id);
-                                          _runPreview(resetMeta: false);
-                                        }
-                                      },
-                              ),
-                          ],
-                        ),
-                        if (_rulePreset == 'custom') ...[
-                          const SizedBox(height: 10),
-                          TextField(
-                            controller: _customRegexCtrl,
-                            enabled: !_building,
-                            onChanged: (_) => _schedulePreview(),
-                            decoration: InputDecoration(
-                              labelText: '自定义章节标题正则',
-                              hintText: r'例：^第[0-9一二三四五六七八九十百千]+章.*$',
-                              isDense: true,
-                              border: const OutlineInputBorder(),
-                              errorText: preview.regexError,
-                            ),
-                          ),
-                        ],
-                        const SizedBox(height: 8),
-                        if (_rulePreset != 'markdown' && _rulePreset != 'chunk')
-                          Row(
-                            children: [
-                              Text(
-                                '标题最大字数：$_maxHeadingLen',
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                              ),
-                              Expanded(
-                                child: Slider(
-                                  value: _maxHeadingLen.toDouble(),
-                                  min: 20,
-                                  max: 100,
-                                  divisions: 16,
-                                  onChanged: _building
-                                      ? null
-                                      : (v) {
-                                          setState(
-                                            () => _maxHeadingLen = v.round(),
-                                          );
-                                          _schedulePreview();
-                                        },
-                                ),
-                              ),
-                            ],
-                          ),
-                        CheckboxListTile(
-                          value: _stripIndent,
-                          onChanged: _building
-                              ? null
-                              : (v) {
-                                  setState(() => _stripIndent = v ?? true);
-                                  _runPreview(resetMeta: false);
-                                },
-                          contentPadding: EdgeInsets.zero,
-                          dense: true,
-                          controlAffinity: ListTileControlAffinity.leading,
-                          title: const Text(
-                            '清除段首多余全角/半角空格',
-                            style: TextStyle(fontSize: 13),
-                          ),
-                          subtitle: const Text(
-                            '由 EPUB 样式表统一缩进，排版更整齐',
-                            style: TextStyle(fontSize: 11.5),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-
-                const SizedBox(height: 12),
-
-                // Output destination card
-                Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Text(
-                              '输出目的地',
-                              style: Theme.of(context)
-                                  .textTheme
-                                  .titleSmall
-                                  ?.copyWith(fontWeight: FontWeight.w600),
-                            ),
-                            if (isVault) ...[
-                              const SizedBox(width: 8),
-                              _InfoPill(
-                                icon: Icons.lock_outline_rounded,
-                                label: '隐私空间已解锁',
-                              ),
-                            ],
-                          ],
-                        ),
-                        const SizedBox(height: 10),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 6,
-                          children: [
-                            ChoiceChip(
-                              label: Text(isVault ? '加密导入隐私空间' : '导入到书库'),
-                              selected: _outputMode == _EpubOutputMode.library,
-                              onSelected: _building
-                                  ? null
-                                  : (_) => setState(
-                                        () => _outputMode = _EpubOutputMode.library,
-                                      ),
-                            ),
-                            ChoiceChip(
-                              label: const Text('仅另存到电脑'),
-                              selected:
-                                  _outputMode == _EpubOutputMode.exportOnly,
-                              onSelected: _building
-                                  ? null
-                                  : (_) => setState(
-                                        () => _outputMode =
-                                            _EpubOutputMode.exportOnly,
-                                      ),
-                            ),
-                            ChoiceChip(
-                              label: const Text('入库并另存'),
-                              selected: _outputMode == _EpubOutputMode.both,
-                              onSelected: _building
-                                  ? null
-                                  : (_) => setState(
-                                        () => _outputMode = _EpubOutputMode.both,
-                                      ),
-                            ),
-                          ],
-                        ),
-                        if (_outputMode != _EpubOutputMode.library) ...[
-                          const SizedBox(height: 10),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  _exportDir ?? '未选择导出文件夹',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 12.5,
-                                    color: _exportDir == null
-                                        ? scheme.onSurfaceVariant
-                                        : scheme.onSurface,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              OutlinedButton(
-                                onPressed: _building ? null : _pickExportDir,
-                                child: const Text('选择目录'),
-                              ),
-                            ],
-                          ),
-                        ],
-                        if (_sourceNovel != null &&
-                            _outputMode != _EpubOutputMode.exportOnly) ...[
-                          const SizedBox(height: 6),
-                          CheckboxListTile(
-                            value: _deleteSourceAfterImport,
-                            onChanged: _building
-                                ? null
-                                : (v) => setState(
-                                      () => _deleteSourceAfterImport = v ?? false,
-                                    ),
-                            contentPadding: EdgeInsets.zero,
-                            dense: true,
-                            controlAffinity: ListTileControlAffinity.leading,
-                            title: const Text(
-                              '转换完成后删除原书库 TXT 文件',
-                              style: TextStyle(fontSize: 12.5),
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
+        _buildLeftConfigColumn(
+          context,
+          isVault: isVault,
+          totalChars: preview.totalChars.toInt(),
+          regexError: preview.regexError,
+          isPasteMode: false,
         ),
-
         const VerticalDivider(width: 1),
-
-        // Right live chapter preview panel
         Expanded(
           child: Column(
             children: [
@@ -1100,7 +1801,8 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
                           hintText: '筛选章节标题或片段',
                           prefixIcon: const Icon(Icons.search_rounded, size: 16),
                           isDense: true,
-                          contentPadding: const EdgeInsets.symmetric(vertical: 6),
+                          contentPadding:
+                              const EdgeInsets.symmetric(vertical: 6),
                           border: OutlineInputBorder(
                             borderRadius: BorderRadius.circular(18),
                           ),
@@ -1115,7 +1817,7 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
                       child: const Text('全选'),
                     ),
                     TextButton(
-                      onPressed: _building ? null : _excludeShortChapters,
+                      onPressed: _building ? null : _excludeShortFileChapters,
                       child: const Text('剔除极短章(<50字)'),
                     ),
                   ],
@@ -1240,7 +1942,7 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
                         icon: const Icon(Icons.edit_outlined, size: 17),
                         onPressed: _building
                             ? null
-                            : () => _renameChapterDialog(ch),
+                            : () => _renameFileChapterDialog(ch),
                       ),
                     );
                   },
@@ -1248,6 +1950,209 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
               ),
             ],
           ),
+        ),
+      ],
+    );
+  }
+}
+
+class _StitchedChapterEditorDialog extends StatefulWidget {
+  final bool isNew;
+  final String initialTitle;
+  final String initialBody;
+
+  const _StitchedChapterEditorDialog({
+    required this.isNew,
+    required this.initialTitle,
+    required this.initialBody,
+  });
+
+  @override
+  State<_StitchedChapterEditorDialog> createState() =>
+      _StitchedChapterEditorDialogState();
+}
+
+class _StitchedChapterEditorDialogState
+    extends State<_StitchedChapterEditorDialog> {
+  late final TextEditingController _titleCtrl;
+  late final TextEditingController _bodyCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _titleCtrl = TextEditingController(text: widget.initialTitle);
+    _bodyCtrl = TextEditingController(text: widget.initialBody);
+  }
+
+  @override
+  void dispose() {
+    _titleCtrl.dispose();
+    _bodyCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final charLen = _bodyCtrl.text
+        .split('\n')
+        .map((l) => l.trim().length)
+        .fold<int>(0, (a, b) => a + b);
+
+    return AlertDialog(
+      title: Row(
+        children: [
+          Text(widget.isNew ? '手动输入 / 粘贴章节' : '编辑章节'),
+          const Spacer(),
+          Text(
+            '$charLen 字',
+            style: TextStyle(
+              fontSize: 12.5,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: 660,
+        height: 440,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _titleCtrl,
+                    decoration: const InputDecoration(
+                      labelText: '章节标题',
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                OutlinedButton.icon(
+                  onPressed: () {
+                    final lines =
+                        _bodyCtrl.text.replaceAll('\r\n', '\n').split('\n');
+                    final idx = lines.indexWhere((l) => l.trim().isNotEmpty);
+                    if (idx >= 0) {
+                      _titleCtrl.text = lines[idx].trim();
+                      lines.removeAt(idx);
+                      _bodyCtrl.text = lines.join('\n').trimLeft();
+                      setState(() {});
+                    }
+                  },
+                  icon: const Icon(Icons.title_rounded, size: 16),
+                  label: const Text('首行提为标题'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Expanded(
+              child: TextField(
+                controller: _bodyCtrl,
+                maxLines: null,
+                expands: true,
+                textAlignVertical: TextAlignVertical.top,
+                onChanged: (_) => setState(() {}),
+                decoration: const InputDecoration(
+                  labelText: '正文内容（支持直接 Ctrl+V 粘贴网页文本）',
+                  alignLabelWithHint: true,
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        if (widget.isNew)
+          OutlinedButton(
+            onPressed: _bodyCtrl.text.trim().isEmpty
+                ? null
+                : () => Navigator.pop(
+                      context,
+                      (
+                        action: 'split',
+                        title: _titleCtrl.text.trim(),
+                        body: _bodyCtrl.text,
+                      ),
+                    ),
+            child: const Text('按左侧规则拆分为多章'),
+          ),
+        FilledButton(
+          onPressed: _bodyCtrl.text.trim().isEmpty
+              ? null
+              : () => Navigator.pop(
+                    context,
+                    (
+                      action: 'save',
+                      title: _titleCtrl.text.trim(),
+                      body: _bodyCtrl.text,
+                    ),
+                  ),
+          child: Text(widget.isNew ? '添加此章' : '保存修改'),
+        ),
+      ],
+    );
+  }
+}
+
+class _RenameChapterTitleDialog extends StatefulWidget {
+  final String dialogTitle;
+  final String initialTitle;
+
+  const _RenameChapterTitleDialog({
+    required this.dialogTitle,
+    required this.initialTitle,
+  });
+
+  @override
+  State<_RenameChapterTitleDialog> createState() =>
+      _RenameChapterTitleDialogState();
+}
+
+class _RenameChapterTitleDialogState extends State<_RenameChapterTitleDialog> {
+  late final TextEditingController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController(text: widget.initialTitle);
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.dialogTitle),
+      content: TextField(
+        controller: _ctrl,
+        autofocus: true,
+        decoration: const InputDecoration(
+          labelText: '章节标题',
+          border: OutlineInputBorder(),
+        ),
+        onSubmitted: (v) => Navigator.pop(context, v.trim()),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, _ctrl.text.trim()),
+          child: const Text('确定'),
         ),
       ],
     );

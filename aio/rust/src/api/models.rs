@@ -242,6 +242,48 @@ pub struct EpubBuildResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PastedNovelChapter {
+    pub title: String,
+    pub body: String,
+    pub char_count: u32,
+    pub paragraph_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PastedNovelParseResult {
+    pub inferred_title: String,
+    pub inferred_author: String,
+    pub inferred_description: String,
+    pub inferred_tags: Vec<String>,
+    pub regex_error: Option<String>,
+    pub chapters: Vec<PastedNovelChapter>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManualEpubChapterInput {
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpubChaptersBuildRequest {
+    pub title: String,
+    pub author: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub language: String,
+    pub strip_indent: bool,
+    pub cover_path: Option<String>,
+    pub cover_bytes: Option<Vec<u8>>,
+    pub cover_ext: Option<String>,
+    pub chapters: Vec<ManualEpubChapterInput>,
+    /// "library" | "vault" | "export" | "library_and_export" | "vault_and_export"
+    pub output_mode: String,
+    pub library_root: String,
+    pub export_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComicOrganizeChapter {
     pub id: String,
     /// "dir" | "cbz_file" | "7z_file" | "zip_entry_dir" | "zip_nested_archive" | "7z_entry_dir" | "7z_nested_archive"

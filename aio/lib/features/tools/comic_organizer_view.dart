@@ -238,55 +238,19 @@ class ComicOrganizerViewState extends State<ComicOrganizerView> {
   }
 
   Future<void> _editChapterDialog(_EditableChapter ch) async {
-    final titleCtrl = TextEditingController(text: ch.title);
-    final numCtrl = TextEditingController(text: ch.numberLabel);
-    final ok = await showDialog<bool>(
+    final res = await showDialog<({String title, String number})>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('编辑话名与话号'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: titleCtrl,
-              autofocus: true,
-              decoration: const InputDecoration(
-                labelText: '本话标题',
-                border: OutlineInputBorder(),
-              ),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: numCtrl,
-              decoration: const InputDecoration(
-                labelText: '话数编号（支持小数，如 12.5）',
-                border: OutlineInputBorder(),
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('保存'),
-          ),
-        ],
+      builder: (ctx) => _EditComicChapterDialog(
+        initialTitle: ch.title,
+        initialNumber: ch.numberLabel,
       ),
     );
-    if (ok == true && mounted) {
+    if (res != null && mounted) {
       setState(() {
-        final t = titleCtrl.text.trim();
-        if (t.isNotEmpty) ch.title = t;
-        final n = numCtrl.text.trim();
-        if (n.isNotEmpty) ch.numberLabel = n;
+        if (res.title.isNotEmpty) ch.title = res.title;
+        if (res.number.isNotEmpty) ch.numberLabel = res.number;
       });
     }
-    titleCtrl.dispose();
-    numCtrl.dispose();
   }
 
   void _reverseChapters() {
@@ -1233,6 +1197,80 @@ class ComicOrganizerViewState extends State<ComicOrganizerView> {
               ),
             ],
           ),
+        ),
+      ],
+    );
+  }
+}
+
+class _EditComicChapterDialog extends StatefulWidget {
+  final String initialTitle;
+  final String initialNumber;
+
+  const _EditComicChapterDialog({
+    required this.initialTitle,
+    required this.initialNumber,
+  });
+
+  @override
+  State<_EditComicChapterDialog> createState() =>
+      _EditComicChapterDialogState();
+}
+
+class _EditComicChapterDialogState extends State<_EditComicChapterDialog> {
+  late final TextEditingController _titleCtrl;
+  late final TextEditingController _numCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _titleCtrl = TextEditingController(text: widget.initialTitle);
+    _numCtrl = TextEditingController(text: widget.initialNumber);
+  }
+
+  @override
+  void dispose() {
+    _titleCtrl.dispose();
+    _numCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('编辑话名与话号'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TextField(
+            controller: _titleCtrl,
+            autofocus: true,
+            decoration: const InputDecoration(
+              labelText: '本话标题',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _numCtrl,
+            decoration: const InputDecoration(
+              labelText: '话数编号（支持小数，如 12.5）',
+              border: OutlineInputBorder(),
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(
+            context,
+            (title: _titleCtrl.text.trim(), number: _numCtrl.text.trim()),
+          ),
+          child: const Text('保存'),
         ),
       ],
     );

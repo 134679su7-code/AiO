@@ -179,8 +179,8 @@ class _ToolsTabState extends State<ToolsTab> {
         title: '小说整理 · 转标准 EPUB 3',
         badge: 'EPUB 3',
         description:
-            '将 TXT / Markdown 小说原稿自动识别编码、智能分章并预览目录，补齐封面与简介，输出双兼容标准 EPUB 3 电子书。',
-        highlights: const ['UTF-8 / GBK 识别', '正则分章实时预览', '剔除广告短章', '书库 / 导出直达'],
+            '支持本地 TXT / Markdown 原稿，也支持直接从网页复制整篇或逐章剪贴板拼接，自动清洗排版与智能分章，输出双兼容标准 EPUB 3。',
+        highlights: const ['网页剪贴板拼章', 'UTF-8 / GBK 识别', '正则分章预览', '书库 / 导出直达'],
         icon: Icons.menu_book_rounded,
         onOpen: () => widget.controller.openEpubTool(),
       ),

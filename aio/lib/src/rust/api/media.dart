@@ -283,6 +283,24 @@ Future<EpubBuildResult> buildEpubFromSource({
   required EpubBuildRequest request,
 }) => RustLib.instance.api.crateApiMediaBuildEpubFromSource(request: request);
 
+Future<PastedNovelParseResult> parsePastedNovelText({
+  required String rawText,
+  required String rulePreset,
+  String? customRegex,
+  required int maxHeadingLen,
+  required bool stripIndent,
+}) => RustLib.instance.api.crateApiMediaParsePastedNovelText(
+  rawText: rawText,
+  rulePreset: rulePreset,
+  customRegex: customRegex,
+  maxHeadingLen: maxHeadingLen,
+  stripIndent: stripIndent,
+);
+
+Future<EpubBuildResult> buildEpubFromChapters({
+  required EpubChaptersBuildRequest request,
+}) => RustLib.instance.api.crateApiMediaBuildEpubFromChapters(request: request);
+
 Future<ComicOrganizePreview> inspectComicOrganize({
   required List<String> sourcePaths,
 }) => RustLib.instance.api.crateApiMediaInspectComicOrganize(

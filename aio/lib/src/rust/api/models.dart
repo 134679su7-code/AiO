@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 class AudioSpectrumData {
   final int bands;
@@ -687,6 +687,75 @@ class EpubBuildResult {
           importedToVault == other.importedToVault;
 }
 
+class EpubChaptersBuildRequest {
+  final String title;
+  final String author;
+  final String description;
+  final List<String> tags;
+  final String language;
+  final bool stripIndent;
+  final String? coverPath;
+  final Uint8List? coverBytes;
+  final String? coverExt;
+  final List<ManualEpubChapterInput> chapters;
+
+  /// "library" | "vault" | "export" | "library_and_export" | "vault_and_export"
+  final String outputMode;
+  final String libraryRoot;
+  final String? exportDir;
+
+  const EpubChaptersBuildRequest({
+    required this.title,
+    required this.author,
+    required this.description,
+    required this.tags,
+    required this.language,
+    required this.stripIndent,
+    this.coverPath,
+    this.coverBytes,
+    this.coverExt,
+    required this.chapters,
+    required this.outputMode,
+    required this.libraryRoot,
+    this.exportDir,
+  });
+
+  @override
+  int get hashCode =>
+      title.hashCode ^
+      author.hashCode ^
+      description.hashCode ^
+      tags.hashCode ^
+      language.hashCode ^
+      stripIndent.hashCode ^
+      coverPath.hashCode ^
+      coverBytes.hashCode ^
+      coverExt.hashCode ^
+      chapters.hashCode ^
+      outputMode.hashCode ^
+      libraryRoot.hashCode ^
+      exportDir.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is EpubChaptersBuildRequest &&
+          runtimeType == other.runtimeType &&
+          title == other.title &&
+          author == other.author &&
+          description == other.description &&
+          tags == other.tags &&
+          language == other.language &&
+          stripIndent == other.stripIndent &&
+          coverPath == other.coverPath &&
+          coverBytes == other.coverBytes &&
+          coverExt == other.coverExt &&
+          chapters == other.chapters &&
+          outputMode == other.outputMode &&
+          libraryRoot == other.libraryRoot &&
+          exportDir == other.exportDir;
+}
+
 class EpubOrganizePreview {
   final String sourcePath;
   final String detectedEncoding;
@@ -840,6 +909,24 @@ class LrcLine {
           runtimeType == other.runtimeType &&
           timeMs == other.timeMs &&
           text == other.text;
+}
+
+class ManualEpubChapterInput {
+  final String title;
+  final String body;
+
+  const ManualEpubChapterInput({required this.title, required this.body});
+
+  @override
+  int get hashCode => title.hashCode ^ body.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ManualEpubChapterInput &&
+          runtimeType == other.runtimeType &&
+          title == other.title &&
+          body == other.body;
 }
 
 class MusicTrack {
@@ -1140,6 +1227,76 @@ class NovelTocResult {
           description == other.description &&
           tags == other.tags &&
           totalChars == other.totalChars &&
+          chapters == other.chapters;
+}
+
+class PastedNovelChapter {
+  final String title;
+  final String body;
+  final int charCount;
+  final int paragraphCount;
+
+  const PastedNovelChapter({
+    required this.title,
+    required this.body,
+    required this.charCount,
+    required this.paragraphCount,
+  });
+
+  @override
+  int get hashCode =>
+      title.hashCode ^
+      body.hashCode ^
+      charCount.hashCode ^
+      paragraphCount.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PastedNovelChapter &&
+          runtimeType == other.runtimeType &&
+          title == other.title &&
+          body == other.body &&
+          charCount == other.charCount &&
+          paragraphCount == other.paragraphCount;
+}
+
+class PastedNovelParseResult {
+  final String inferredTitle;
+  final String inferredAuthor;
+  final String inferredDescription;
+  final List<String> inferredTags;
+  final String? regexError;
+  final List<PastedNovelChapter> chapters;
+
+  const PastedNovelParseResult({
+    required this.inferredTitle,
+    required this.inferredAuthor,
+    required this.inferredDescription,
+    required this.inferredTags,
+    this.regexError,
+    required this.chapters,
+  });
+
+  @override
+  int get hashCode =>
+      inferredTitle.hashCode ^
+      inferredAuthor.hashCode ^
+      inferredDescription.hashCode ^
+      inferredTags.hashCode ^
+      regexError.hashCode ^
+      chapters.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PastedNovelParseResult &&
+          runtimeType == other.runtimeType &&
+          inferredTitle == other.inferredTitle &&
+          inferredAuthor == other.inferredAuthor &&
+          inferredDescription == other.inferredDescription &&
+          inferredTags == other.inferredTags &&
+          regexError == other.regexError &&
           chapters == other.chapters;
 }
 

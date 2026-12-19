@@ -103,6 +103,27 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('小说整理 · EPUB 3'), findsOneWidget);
     expect(find.text('选择 .txt / .md 文件'), findsOneWidget);
+    expect(find.text('从剪贴板粘贴文本'), findsOneWidget);
+    expect(find.text('新建逐章拼接'), findsOneWidget);
+
+    // Enter chapter-by-chapter paste stitching mode and add a manual chapter
+    await tester.tap(find.text('新建逐章拼接'));
+    await tester.pumpAndSettle();
+    expect(find.text('网页粘贴 / 拼章'), findsOneWidget);
+    await tester.tap(find.text('手动输入 / 粘贴'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      ).last,
+      '夜风吹过长街。\n路灯亮了起来。',
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('添加此章'));
+    await tester.pumpAndSettle();
+    expect(find.text('第 1 章'), findsOneWidget);
+    expect(find.text('1 / 1 章'), findsOneWidget);
 
     // Return to hub
     await tester.tap(find.byTooltip('返回工具箱'));

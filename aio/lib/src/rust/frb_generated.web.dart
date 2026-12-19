@@ -45,6 +45,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   EpubBuildRequest dco_decode_box_autoadd_epub_build_request(dynamic raw);
 
   @protected
+  EpubChaptersBuildRequest dco_decode_box_autoadd_epub_chapters_build_request(
+    dynamic raw,
+  );
+
+  @protected
   double dco_decode_box_autoadd_f_64(dynamic raw);
 
   @protected
@@ -102,6 +107,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   EpubBuildResult dco_decode_epub_build_result(dynamic raw);
 
   @protected
+  EpubChaptersBuildRequest dco_decode_epub_chapters_build_request(dynamic raw);
+
+  @protected
   EpubOrganizePreview dco_decode_epub_organize_preview(dynamic raw);
 
   @protected
@@ -156,6 +164,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<LrcLine> dco_decode_list_lrc_line(dynamic raw);
 
   @protected
+  List<ManualEpubChapterInput> dco_decode_list_manual_epub_chapter_input(
+    dynamic raw,
+  );
+
+  @protected
   List<MusicTrack> dco_decode_list_music_track(dynamic raw);
 
   @protected
@@ -169,6 +182,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<NovelSearchMatch> dco_decode_list_novel_search_match(dynamic raw);
+
+  @protected
+  List<PastedNovelChapter> dco_decode_list_pasted_novel_chapter(dynamic raw);
 
   @protected
   List<PendingOfflineItem> dco_decode_list_pending_offline_item(dynamic raw);
@@ -193,6 +209,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   LrcLine dco_decode_lrc_line(dynamic raw);
+
+  @protected
+  ManualEpubChapterInput dco_decode_manual_epub_chapter_input(dynamic raw);
 
   @protected
   MusicTrack dco_decode_music_track(dynamic raw);
@@ -232,6 +251,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PairingBundle dco_decode_pairing_bundle(dynamic raw);
+
+  @protected
+  PastedNovelChapter dco_decode_pasted_novel_chapter(dynamic raw);
+
+  @protected
+  PastedNovelParseResult dco_decode_pasted_novel_parse_result(dynamic raw);
 
   @protected
   PendingOfflineItem dco_decode_pending_offline_item(dynamic raw);
@@ -287,6 +312,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   EpubBuildRequest sse_decode_box_autoadd_epub_build_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  EpubChaptersBuildRequest sse_decode_box_autoadd_epub_chapters_build_request(
     SseDeserializer deserializer,
   );
 
@@ -364,6 +394,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   EpubBuildResult sse_decode_epub_build_result(SseDeserializer deserializer);
 
   @protected
+  EpubChaptersBuildRequest sse_decode_epub_chapters_build_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   EpubOrganizePreview sse_decode_epub_organize_preview(
     SseDeserializer deserializer,
   );
@@ -432,6 +467,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<LrcLine> sse_decode_list_lrc_line(SseDeserializer deserializer);
 
   @protected
+  List<ManualEpubChapterInput> sse_decode_list_manual_epub_chapter_input(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<MusicTrack> sse_decode_list_music_track(SseDeserializer deserializer);
 
   @protected
@@ -449,6 +489,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<NovelSearchMatch> sse_decode_list_novel_search_match(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<PastedNovelChapter> sse_decode_list_pasted_novel_chapter(
     SseDeserializer deserializer,
   );
 
@@ -483,6 +528,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   LrcLine sse_decode_lrc_line(SseDeserializer deserializer);
+
+  @protected
+  ManualEpubChapterInput sse_decode_manual_epub_chapter_input(
+    SseDeserializer deserializer,
+  );
 
   @protected
   MusicTrack sse_decode_music_track(SseDeserializer deserializer);
@@ -526,6 +576,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PairingBundle sse_decode_pairing_bundle(SseDeserializer deserializer);
+
+  @protected
+  PastedNovelChapter sse_decode_pasted_novel_chapter(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PastedNovelParseResult sse_decode_pasted_novel_parse_result(
+    SseDeserializer deserializer,
+  );
 
   @protected
   PendingOfflineItem sse_decode_pending_offline_item(
@@ -594,6 +654,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_epub_build_request(
     EpubBuildRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_epub_chapters_build_request(
+    EpubChaptersBuildRequest self,
     SseSerializer serializer,
   );
 
@@ -694,6 +760,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_epub_chapters_build_request(
+    EpubChaptersBuildRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_epub_organize_preview(
     EpubOrganizePreview self,
     SseSerializer serializer,
@@ -778,6 +850,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_list_lrc_line(List<LrcLine> self, SseSerializer serializer);
 
   @protected
+  void sse_encode_list_manual_epub_chapter_input(
+    List<ManualEpubChapterInput> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_music_track(
     List<MusicTrack> self,
     SseSerializer serializer,
@@ -804,6 +882,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_novel_search_match(
     List<NovelSearchMatch> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_pasted_novel_chapter(
+    List<PastedNovelChapter> self,
     SseSerializer serializer,
   );
 
@@ -848,6 +932,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_lrc_line(LrcLine self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_manual_epub_chapter_input(
+    ManualEpubChapterInput self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_music_track(MusicTrack self, SseSerializer serializer);
@@ -905,6 +995,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_pairing_bundle(PairingBundle self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_pasted_novel_chapter(
+    PastedNovelChapter self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_pasted_novel_parse_result(
+    PastedNovelParseResult self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_pending_offline_item(

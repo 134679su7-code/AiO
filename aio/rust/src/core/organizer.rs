@@ -1,6 +1,7 @@
 use crate::api::models::{
     ComicBuildRequest, ComicBuildResult, ComicOrganizeChapter, ComicOrganizePreview,
-    EpubBuildRequest, EpubBuildResult, EpubOrganizePreview, EpubPreviewChapter,
+    EpubBuildRequest, EpubBuildResult, EpubChaptersBuildRequest, EpubOrganizePreview,
+    EpubPreviewChapter, PastedNovelChapter, PastedNovelParseResult,
 };
 use crate::core::avif::decode_avif_to_bmp_if_needed;
 use crate::core::comic_pack::TempDirGuard;
@@ -1043,56 +1044,45 @@ fn load_inline_image_bytes(src: &str, base_dir: Option<&Path>) -> Option<(Vec<u8
     Some((data, ext, mime))
 }
 
-pub fn build_epub_from_source(req: EpubBuildRequest) -> Result<EpubBuildResult> {
-    let parsed = parse_novel_for_epub(
-        &req.source_path,
-        &req.rule_preset,
-        req.custom_regex.as_deref(),
-        req.max_heading_len,
-        req.strip_indent,
-    )?;
+struct EpubDeliverySpec<'a> {
+    title: String,
+    author: String,
+    description: String,
+    tags: Vec<String>,
+    language: String,
+    cover_path: Option<&'a str>,
+    cover_bytes: Option<&'a [u8]>,
+    cover_ext: Option<&'a str>,
+    base_dir: Option<&'a Path>,
+    output_mode: &'a str,
+    library_root: &'a str,
+    export_dir: Option<&'a str>,
+}
 
-    let excluded: HashSet<u32> = req.excluded_chapter_indices.iter().copied().collect();
-    let title_overrides: HashMap<u32, String> = req
-        .chapter_title_overrides
-        .iter()
-        .map(|o| (o.index, o.title.trim().to_string()))
-        .collect();
-
-    let mut active_chapters: Vec<ParsedChapter> = Vec::new();
-    for (idx, mut ch) in parsed.chapters.into_iter().enumerate() {
-        let idx_u32 = idx as u32;
-        if excluded.contains(&idx_u32) {
-            continue;
-        }
-        if let Some(over) = title_overrides.get(&idx_u32) {
-            if !over.is_empty() {
-                ch.title = over.clone();
-            }
-        }
-        active_chapters.push(ch);
-    }
-
+fn write_standard_epub_and_deliver(
+    active_chapters: &[ParsedChapter],
+    spec: EpubDeliverySpec<'_>,
+) -> Result<EpubBuildResult> {
     if active_chapters.is_empty() {
         return Err(anyhow!("至少需要保留一个正文章节才能生成 EPUB"));
     }
 
-    let title = if req.title.trim().is_empty() {
-        parsed.meta.title.clone()
+    let title = if spec.title.trim().is_empty() {
+        "未命名图书".to_string()
     } else {
-        req.title.trim().to_string()
+        spec.title.trim().to_string()
     };
-    let author = if req.author.trim().is_empty() {
+    let author = if spec.author.trim().is_empty() {
         "未知作者".to_string()
     } else {
-        req.author.trim().to_string()
+        spec.author.trim().to_string()
     };
-    let language = if req.language.trim().is_empty() {
+    let language = if spec.language.trim().is_empty() {
         "zh-CN".to_string()
     } else {
-        req.language.trim().to_string()
+        spec.language.trim().to_string()
     };
-    let tags: Vec<String> = req
+    let tags: Vec<String> = spec
         .tags
         .iter()
         .map(|t| t.trim().to_string())
@@ -1100,7 +1090,7 @@ pub fn build_epub_from_source(req: EpubBuildRequest) -> Result<EpubBuildResult> 
         .take(8)
         .collect();
 
-    let mut description = req.description.trim().to_string();
+    let mut description = spec.description.trim().to_string();
     if description.is_empty() {
         description = chapter_excerpt(&active_chapters[0].blocks);
     }
@@ -1108,16 +1098,16 @@ pub fn build_epub_from_source(req: EpubBuildRequest) -> Result<EpubBuildResult> 
     // Collect cover image + inline images
     // (id, href, mime, raw_bytes, is_cover)
     let mut images: Vec<(String, String, &'static str, Vec<u8>, bool)> = Vec::new();
-    if let Some(bytes) = req.cover_bytes.as_ref().filter(|b| !b.is_empty()) {
-        let (ext, mime) = detect_image_format(bytes, req.cover_ext.as_deref());
+    if let Some(bytes) = spec.cover_bytes.filter(|b| !b.is_empty()) {
+        let (ext, mime) = detect_image_format(bytes, spec.cover_ext);
         images.push((
             "cover-img".to_string(),
             format!("images/cover.{}", ext),
             mime,
-            bytes.clone(),
+            bytes.to_vec(),
             true,
         ));
-    } else if let Some(cov_path) = req.cover_path.as_deref().filter(|s| !s.trim().is_empty()) {
+    } else if let Some(cov_path) = spec.cover_path.filter(|s| !s.trim().is_empty()) {
         let p = Path::new(cov_path);
         if p.is_file() {
             if let Ok(bytes) = fs::read(p) {
@@ -1135,12 +1125,6 @@ pub fn build_epub_from_source(req: EpubBuildRequest) -> Result<EpubBuildResult> 
             }
         }
     }
-
-    let base_dir = if vault::is_vault_uri(&req.source_path) {
-        None
-    } else {
-        Path::new(&req.source_path).parent()
-    };
 
     let mut img_counter = 0usize;
     let mut chapters_xhtml: Vec<(String, String, String, String)> =
@@ -1171,13 +1155,18 @@ pub fn build_epub_from_source(req: EpubBuildRequest) -> Result<EpubBuildResult> 
                     ));
                 }
                 EpubBlock::Quote(q) => {
-                    body_parts.push(format!("  <blockquote><p>{}</p></blockquote>", xml_safe_escape(q)));
+                    body_parts.push(format!(
+                        "  <blockquote><p>{}</p></blockquote>",
+                        xml_safe_escape(q)
+                    ));
                 }
                 EpubBlock::Divider => {
                     body_parts.push("  <hr class=\"scene-divider\"/>".to_string());
                 }
                 EpubBlock::Image { src, alt } => {
-                    if let Some((ibytes, iext, imime)) = load_inline_image_bytes(src, base_dir) {
+                    if let Some((ibytes, iext, imime)) =
+                        load_inline_image_bytes(src, spec.base_dir)
+                    {
                         img_counter += 1;
                         let iid = format!("img{:04}", img_counter);
                         let ihref = format!("images/{}.{}", iid, iext);
@@ -1229,7 +1218,6 @@ pub fn build_epub_from_source(req: EpubBuildRequest) -> Result<EpubBuildResult> 
     let book_uuid = format!("urn:uuid:{}", generate_uuid_v4());
     let modified_iso = current_utc_iso8601();
 
-    // Build OEBPS/content.opf
     let mut meta_lines = vec![
         format!(
             "    <dc:identifier id=\"uid\">{}</dc:identifier>",
@@ -1310,7 +1298,11 @@ pub fn build_epub_from_source(req: EpubBuildRequest) -> Result<EpubBuildResult> 
     let nav_items: Vec<String> = chapters_xhtml
         .iter()
         .map(|(_, href, ch_t, _)| {
-            format!("      <li><a href=\"{}\">{}</a></li>", href, xml_safe_escape(ch_t))
+            format!(
+                "      <li><a href=\"{}\">{}</a></li>",
+                href,
+                xml_safe_escape(ch_t)
+            )
         })
         .collect();
     let nav_xhtml = format!(
@@ -1378,7 +1370,6 @@ pub fn build_epub_from_source(req: EpubBuildRequest) -> Result<EpubBuildResult> 
   </rootfiles>\n\
 </container>\n";
 
-    // Write standard EPUB 3 into a staging file first
     let work = make_work_temp_dir("aio_epub_build")?;
     let safe_stem = sanitize_fs_name(&title, "未命名图书");
     let staged_epub = work.0.join(format!("{}.epub", safe_stem));
@@ -1408,7 +1399,7 @@ pub fn build_epub_from_source(req: EpubBuildRequest) -> Result<EpubBuildResult> 
         z.start_file("OEBPS/style.css", deflated)?;
         z.write_all(DEFAULT_EPUB_CSS.as_bytes())?;
 
-        // 3. Cover & inline images (STORED to avoid pointless recompression)
+        // 3. Cover & inline images (STORED)
         for (_, ihref, _, ibytes, _) in &images {
             z.start_file(format!("OEBPS/{}", ihref), stored)?;
             z.write_all(ibytes)?;
@@ -1423,7 +1414,7 @@ pub fn build_epub_from_source(req: EpubBuildRequest) -> Result<EpubBuildResult> 
     }
 
     let size_bytes = fs::metadata(&staged_epub)?.len();
-    let mode = req.output_mode.trim();
+    let mode = spec.output_mode.trim();
     let wants_library = mode == "library" || mode == "library_and_export";
     let wants_vault = mode == "vault" || mode == "vault_and_export";
     let wants_export =
@@ -1437,9 +1428,8 @@ pub fn build_epub_from_source(req: EpubBuildRequest) -> Result<EpubBuildResult> 
     let mut imported_to_vault = false;
 
     if wants_export {
-        let exp_dir_raw = req
+        let exp_dir_raw = spec
             .export_dir
-            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow!("请先选择导出目标目录"))?;
@@ -1453,7 +1443,7 @@ pub fn build_epub_from_source(req: EpubBuildRequest) -> Result<EpubBuildResult> 
     }
 
     if wants_library {
-        let lib_root = req.library_root.trim();
+        let lib_root = spec.library_root.trim();
         if lib_root.is_empty() {
             return Err(anyhow!("尚未设置本地媒体库目录"));
         }
@@ -1487,6 +1477,330 @@ pub fn build_epub_from_source(req: EpubBuildRequest) -> Result<EpubBuildResult> 
         size_bytes,
         imported_to_vault,
     })
+}
+
+pub fn build_epub_from_source(req: EpubBuildRequest) -> Result<EpubBuildResult> {
+    let parsed = parse_novel_for_epub(
+        &req.source_path,
+        &req.rule_preset,
+        req.custom_regex.as_deref(),
+        req.max_heading_len,
+        req.strip_indent,
+    )?;
+
+    let excluded: HashSet<u32> = req.excluded_chapter_indices.iter().copied().collect();
+    let title_overrides: HashMap<u32, String> = req
+        .chapter_title_overrides
+        .iter()
+        .map(|o| (o.index, o.title.trim().to_string()))
+        .collect();
+
+    let mut active_chapters: Vec<ParsedChapter> = Vec::new();
+    for (idx, mut ch) in parsed.chapters.into_iter().enumerate() {
+        let idx_u32 = idx as u32;
+        if excluded.contains(&idx_u32) {
+            continue;
+        }
+        if let Some(over) = title_overrides.get(&idx_u32) {
+            if !over.is_empty() {
+                ch.title = over.clone();
+            }
+        }
+        active_chapters.push(ch);
+    }
+
+    let title = if req.title.trim().is_empty() {
+        parsed.meta.title.clone()
+    } else {
+        req.title.trim().to_string()
+    };
+    let base_dir = if vault::is_vault_uri(&req.source_path) {
+        None
+    } else {
+        Path::new(&req.source_path).parent()
+    };
+
+    write_standard_epub_and_deliver(
+        &active_chapters,
+        EpubDeliverySpec {
+            title,
+            author: req.author,
+            description: req.description,
+            tags: req.tags,
+            language: req.language,
+            cover_path: req.cover_path.as_deref(),
+            cover_bytes: req.cover_bytes.as_deref(),
+            cover_ext: req.cover_ext.as_deref(),
+            base_dir,
+            output_mode: &req.output_mode,
+            library_root: &req.library_root,
+            export_dir: req.export_dir.as_deref(),
+        },
+    )
+}
+
+/// Normalizes text copied from web browsers (removes zero-width / soft-hyphen artifacts,
+/// unifies CRLF/CR line endings, collapses noisy blank lines).
+fn clean_web_copied_text(raw: &str) -> String {
+    let unified = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(unified.len());
+    for ch in unified.chars() {
+        if matches!(
+            ch,
+            '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{00AD}' | '\u{2060}'
+        ) {
+            continue;
+        }
+        if ch == '\u{00A0}' {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn looks_like_standalone_heading(line: &str) -> bool {
+    let t = line.trim();
+    let len = t.chars().count();
+    if len == 0 || len > 42 {
+        return false;
+    }
+    let auto_re = Regex::new(preset_regex_pattern("auto").unwrap()).unwrap();
+    if auto_re.is_match(t) {
+        return true;
+    }
+    // Reject obvious dialogue / full prose sentences ending with terminal punctuation
+    let ends_sentence = t.ends_with('。')
+        || t.ends_with('！')
+        || t.ends_with('？')
+        || t.ends_with('”')
+        || t.ends_with('」')
+        || t.ends_with('…')
+        || t.ends_with('，')
+        || t.ends_with(',')
+        || t.ends_with('.')
+        || t.ends_with(';')
+        || t.ends_with('；');
+    let starts_dialogue = t.starts_with('“') || t.starts_with('「') || t.starts_with('"');
+    !ends_sentence && !starts_dialogue && len <= 30
+}
+
+fn blocks_to_plain_body(blocks: &[EpubBlock]) -> String {
+    let mut lines: Vec<String> = Vec::with_capacity(blocks.len());
+    for b in blocks {
+        match b {
+            EpubBlock::Text(s) | EpubBlock::Quote(s) | EpubBlock::Heading(s) => {
+                if !s.trim().is_empty() {
+                    lines.push(s.clone());
+                }
+            }
+            EpubBlock::Divider => lines.push("---".to_string()),
+            EpubBlock::Image { .. } => {}
+        }
+    }
+    lines.join("\n\n")
+}
+
+/// Parses clipboard / web-copied raw text into clean editable chapters.
+/// - `rule_preset == "single_chapter"`: treats the whole clipboard snippet as 1 chapter,
+///   automatically pulling line 1 as chapter title if it looks like a heading.
+/// - Any other preset (`"auto"`, `"cn_strict"`, `"numeric"`, `"markdown"`, `"chunk"`, `"custom"`):
+///   runs the exact same chapter-splitting engine as file imports.
+pub fn parse_pasted_novel_text(
+    raw_text: &str,
+    rule_preset: &str,
+    custom_regex: Option<&str>,
+    max_heading_len: u32,
+    strip_indent: bool,
+) -> Result<PastedNovelParseResult> {
+    let cleaned = clean_web_copied_text(raw_text);
+    if cleaned.trim().is_empty() {
+        return Err(anyhow!("剪贴板或粘贴内容为空"));
+    }
+
+    let mut meta = InferredNovelMeta::default();
+    let preset = rule_preset.trim();
+
+    if preset == "single_chapter" {
+        let mut lines: Vec<String> = cleaned
+            .lines()
+            .map(|l| clean_paragraph_line(l, strip_indent))
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        if lines.is_empty() {
+            return Err(anyhow!("粘贴内容为空"));
+        }
+        let mut ch_title = String::new();
+        if lines.len() >= 2 && looks_like_standalone_heading(&lines[0]) {
+            ch_title = lines.remove(0);
+            // Strip accidental duplicate title copied twice on consecutive lines
+            if lines
+                .first()
+                .map(|first| first.trim() == ch_title.trim())
+                .unwrap_or(false)
+            {
+                lines.remove(0);
+            }
+        }
+        let char_count: u32 = lines.iter().map(|l| l.chars().count() as u32).sum();
+        let paragraph_count = lines.len() as u32;
+        let body = lines.join("\n\n");
+        return Ok(PastedNovelParseResult {
+            inferred_title: meta.title,
+            inferred_author: meta.author,
+            inferred_description: meta.description,
+            inferred_tags: meta.tags,
+            regex_error: None,
+            chapters: vec![PastedNovelChapter {
+                title: ch_title,
+                body,
+                char_count,
+                paragraph_count,
+            }],
+        });
+    }
+
+    let max_len = (max_heading_len as usize).clamp(12, 160);
+    let mut regex_error: Option<String> = None;
+
+    let mut parsed_chapters = match preset {
+        "markdown" => parse_markdown_source(&cleaned, &mut meta, strip_indent),
+        "chunk" => {
+            sniff_txt_header_meta(&cleaned, &mut meta);
+            split_text_by_chunks(&cleaned, strip_indent, 5_000)
+        }
+        "custom" => {
+            sniff_txt_header_meta(&cleaned, &mut meta);
+            let pat = custom_regex.unwrap_or("").trim();
+            if pat.is_empty() {
+                regex_error = Some("请输入自定义正则表达式".to_string());
+                let fallback = Regex::new(preset_regex_pattern("auto").unwrap()).unwrap();
+                parse_txt_with_regex(&cleaned, &fallback, max_len, strip_indent)
+            } else {
+                match Regex::new(pat) {
+                    Ok(re) => parse_txt_with_regex(&cleaned, &re, max_len, strip_indent),
+                    Err(e) => {
+                        regex_error = Some(format!("正则语法错误：{}", e));
+                        let fallback = Regex::new(preset_regex_pattern("auto").unwrap()).unwrap();
+                        parse_txt_with_regex(&cleaned, &fallback, max_len, strip_indent)
+                    }
+                }
+            }
+        }
+        other => {
+            sniff_txt_header_meta(&cleaned, &mut meta);
+            let pat = preset_regex_pattern(other)
+                .unwrap_or_else(|| preset_regex_pattern("auto").unwrap());
+            let re = Regex::new(pat).unwrap();
+            parse_txt_with_regex(&cleaned, &re, max_len, strip_indent)
+        }
+    };
+
+    // If a pasted single short story had no explicit "第一章" heading, extract a clean short first-line title
+    if parsed_chapters.len() == 1
+        && matches!(parsed_chapters[0].title.as_str(), "正文" | "前言")
+        && parsed_chapters[0].blocks.len() >= 2
+    {
+        if let EpubBlock::Text(first_line) = &parsed_chapters[0].blocks[0] {
+            if looks_like_standalone_heading(first_line) {
+                let heading = first_line.clone();
+                let removed_chars = heading.chars().count() as u32;
+                parsed_chapters[0].blocks.remove(0);
+                parsed_chapters[0].title = heading.clone();
+                parsed_chapters[0].char_count =
+                    parsed_chapters[0].char_count.saturating_sub(removed_chars);
+                parsed_chapters[0].paragraph_count =
+                    parsed_chapters[0].paragraph_count.saturating_sub(1);
+                if meta.title.is_empty() {
+                    meta.title = heading;
+                }
+            }
+        }
+    }
+
+    let chapters: Vec<PastedNovelChapter> = parsed_chapters
+        .into_iter()
+        .map(|ch| PastedNovelChapter {
+            title: ch.title,
+            body: blocks_to_plain_body(&ch.blocks),
+            char_count: ch.char_count,
+            paragraph_count: ch.paragraph_count,
+        })
+        .collect();
+
+    Ok(PastedNovelParseResult {
+        inferred_title: meta.title,
+        inferred_author: meta.author,
+        inferred_description: meta.description,
+        inferred_tags: meta.tags,
+        regex_error,
+        chapters,
+    })
+}
+
+/// Builds a standard dual-compatible EPUB 3 directly from manually curated / stitched chapters.
+pub fn build_epub_from_chapters(req: EpubChaptersBuildRequest) -> Result<EpubBuildResult> {
+    let mut parsed_chapters: Vec<ParsedChapter> = Vec::with_capacity(req.chapters.len());
+    for (idx, raw_ch) in req.chapters.iter().enumerate() {
+        let cleaned = clean_web_copied_text(&raw_ch.body);
+        let mut blocks: Vec<EpubBlock> = Vec::new();
+        let mut char_count = 0u32;
+        let mut paragraph_count = 0u32;
+
+        for line in cleaned.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if matches!(trimmed, "---" | "***" | "___" | "* * *" | "- - -") {
+                blocks.push(EpubBlock::Divider);
+                continue;
+            }
+            let p = clean_paragraph_line(line, req.strip_indent);
+            if !p.trim().is_empty() {
+                char_count = char_count.saturating_add(p.chars().count() as u32);
+                paragraph_count += 1;
+                blocks.push(EpubBlock::Text(p));
+            }
+        }
+        if blocks.is_empty() {
+            continue;
+        }
+        let ch_title = if raw_ch.title.trim().is_empty() {
+            format!("第 {} 章", idx + 1)
+        } else {
+            raw_ch.title.trim().to_string()
+        };
+        parsed_chapters.push(ParsedChapter {
+            title: ch_title,
+            blocks,
+            char_count,
+            paragraph_count,
+        });
+    }
+
+    if parsed_chapters.is_empty() {
+        return Err(anyhow!("请至少添加一个有正文的章节"));
+    }
+
+    write_standard_epub_and_deliver(
+        &parsed_chapters,
+        EpubDeliverySpec {
+            title: req.title,
+            author: req.author,
+            description: req.description,
+            tags: req.tags,
+            language: req.language,
+            cover_path: req.cover_path.as_deref(),
+            cover_bytes: req.cover_bytes.as_deref(),
+            cover_ext: req.cover_ext.as_deref(),
+            base_dir: None,
+            output_mode: &req.output_mode,
+            library_root: &req.library_root,
+            export_dir: req.export_dir.as_deref(),
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3463,6 +3777,84 @@ mod tests {
         assert!(vscan.comics[0].manga_rtl_hint);
         assert_eq!(vscan.comics[0].volumes.len(), 2);
         vault::lock_vault();
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pasted_web_novel_cleans_artifacts_stitches_chapters_and_builds_standard_epub3() {
+        use crate::api::models::ManualEpubChapterInput;
+
+        let base = std::env::temp_dir().join(format!("aio_org_paste_test_{}", now_ms()));
+        let lib = base.join("Library");
+        fs::create_dir_all(lib.join("Novels")).unwrap();
+
+        // 1. Multi-chapter web copy with zero-width chars, NBSP, CRLF, and header metadata
+        let web_full = "书名：雨夜便利店\r\n作者：青灯\r\n简介：深夜两点的最后一班电车。\r\n\r\n\
+第一章\u{00A0}玻璃门\u{200B}\r\n\u{3000}\u{3000}风铃响了一下。\r\n\r\n\
+第二章 热关东煮\r\n\u{3000}\u{3000}白雾漫过柜台。";
+        let parsed = parse_pasted_novel_text(web_full, "auto", None, 50, true).unwrap();
+        assert_eq!(parsed.inferred_title, "雨夜便利店");
+        assert_eq!(parsed.inferred_author, "青灯");
+        assert!(parsed.inferred_description.contains("最后一班电车"));
+        // header block + ch1 + ch2
+        assert_eq!(parsed.chapters.len(), 3);
+        assert!(!parsed.chapters[1].title.contains('\u{200B}'));
+
+        // 2. Single-chapter clipboard paste with duplicate heading line
+        let single_clip = "番外 晴天\u{200B}\n番外 晴天\n\u{3000}\u{3000}清晨阳光洒在街角。\n\n\u{3000}\u{3000}故事未完。";
+        let extra = parse_pasted_novel_text(single_clip, "single_chapter", None, 50, true).unwrap();
+        assert_eq!(extra.chapters.len(), 1);
+        assert_eq!(extra.chapters[0].title, "番外 晴天");
+        assert_eq!(extra.chapters[0].paragraph_count, 2);
+
+        // 3. Stitch selected chapters and build standard EPUB 3
+        let mut stitched = vec![
+            ManualEpubChapterInput {
+                title: parsed.chapters[1].title.clone(),
+                body: parsed.chapters[1].body.clone(),
+            },
+            ManualEpubChapterInput {
+                title: parsed.chapters[2].title.clone(),
+                body: parsed.chapters[2].body.clone(),
+            },
+            ManualEpubChapterInput {
+                title: extra.chapters[0].title.clone(),
+                body: extra.chapters[0].body.clone(),
+            },
+        ];
+        // Ensure divider line works too
+        stitched[2].body.push_str("\n---\n尾声。");
+
+        let res = build_epub_from_chapters(EpubChaptersBuildRequest {
+            title: "雨夜便利店".to_string(),
+            author: "青灯".to_string(),
+            description: "深夜故事集".to_string(),
+            tags: vec!["短篇".to_string(), "治愈".to_string()],
+            language: "zh-CN".to_string(),
+            strip_indent: true,
+            cover_path: None,
+            cover_bytes: Some(TINY_PNG.to_vec()),
+            cover_ext: Some("png".to_string()),
+            chapters: stitched,
+            output_mode: "library".to_string(),
+            library_root: lib.to_string_lossy().to_string(),
+            export_dir: None,
+        })
+        .unwrap();
+        assert_eq!(res.chapter_count, 3);
+        assert_eq!(res.output_paths.len(), 1);
+
+        let scanned = novel::scan_novels_dir(&lib, &lib.join("Novels"));
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].title, "雨夜便利店");
+        assert!(scanned[0].has_embedded_cover);
+
+        let toc = novel::get_toc(&scanned[0].abs_path, "epub").unwrap();
+        assert_eq!(toc.chapters.len(), 3);
+        assert_eq!(toc.chapters[2].title, "番外 晴天");
+        let ch2 = novel::get_chapter(&scanned[0].abs_path, "epub", 2).unwrap();
+        assert!(ch2.paragraphs.iter().any(|p| p.contains("清晨阳光")));
 
         let _ = fs::remove_dir_all(&base);
     }
