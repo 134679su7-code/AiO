@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 class AudioSpectrumData {
   final int bands;
@@ -69,10 +69,12 @@ class ComicBuildRequest {
   final bool useFirstPageAsCover;
   final List<ComicChapterBuildSpec> chapters;
 
-  /// "library" | "vault" | "export" | "library_and_export" | "vault_and_export"
+  /// "library" | "vault" | "export" | "library_and_export" | "vault_and_export" | "overwrite" | "overwrite_and_export"
   final String outputMode;
   final String libraryRoot;
   final String? exportDir;
+  final String? overwriteSeriesDir;
+  final String? overwriteVaultSeriesId;
 
   const ComicBuildRequest({
     required this.seriesTitle,
@@ -90,6 +92,8 @@ class ComicBuildRequest {
     required this.outputMode,
     required this.libraryRoot,
     this.exportDir,
+    this.overwriteSeriesDir,
+    this.overwriteVaultSeriesId,
   });
 
   @override
@@ -108,7 +112,9 @@ class ComicBuildRequest {
       chapters.hashCode ^
       outputMode.hashCode ^
       libraryRoot.hashCode ^
-      exportDir.hashCode;
+      exportDir.hashCode ^
+      overwriteSeriesDir.hashCode ^
+      overwriteVaultSeriesId.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -129,7 +135,9 @@ class ComicBuildRequest {
           chapters == other.chapters &&
           outputMode == other.outputMode &&
           libraryRoot == other.libraryRoot &&
-          exportDir == other.exportDir;
+          exportDir == other.exportDir &&
+          overwriteSeriesDir == other.overwriteSeriesDir &&
+          overwriteVaultSeriesId == other.overwriteVaultSeriesId;
 }
 
 class ComicBuildResult {
@@ -694,15 +702,19 @@ class EpubChaptersBuildRequest {
   final List<String> tags;
   final String language;
   final bool stripIndent;
+  final String? sourceEpubPath;
+  final bool keepSourceCover;
   final String? coverPath;
   final Uint8List? coverBytes;
   final String? coverExt;
   final List<ManualEpubChapterInput> chapters;
 
-  /// "library" | "vault" | "export" | "library_and_export" | "vault_and_export"
+  /// "library" | "vault" | "export" | "library_and_export" | "vault_and_export" | "overwrite" | "overwrite_and_export"
   final String outputMode;
   final String libraryRoot;
   final String? exportDir;
+  final String? overwriteTargetPath;
+  final String? overwriteVaultNovelId;
 
   const EpubChaptersBuildRequest({
     required this.title,
@@ -711,6 +723,8 @@ class EpubChaptersBuildRequest {
     required this.tags,
     required this.language,
     required this.stripIndent,
+    this.sourceEpubPath,
+    required this.keepSourceCover,
     this.coverPath,
     this.coverBytes,
     this.coverExt,
@@ -718,6 +732,8 @@ class EpubChaptersBuildRequest {
     required this.outputMode,
     required this.libraryRoot,
     this.exportDir,
+    this.overwriteTargetPath,
+    this.overwriteVaultNovelId,
   });
 
   @override
@@ -728,13 +744,17 @@ class EpubChaptersBuildRequest {
       tags.hashCode ^
       language.hashCode ^
       stripIndent.hashCode ^
+      sourceEpubPath.hashCode ^
+      keepSourceCover.hashCode ^
       coverPath.hashCode ^
       coverBytes.hashCode ^
       coverExt.hashCode ^
       chapters.hashCode ^
       outputMode.hashCode ^
       libraryRoot.hashCode ^
-      exportDir.hashCode;
+      exportDir.hashCode ^
+      overwriteTargetPath.hashCode ^
+      overwriteVaultNovelId.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -747,13 +767,17 @@ class EpubChaptersBuildRequest {
           tags == other.tags &&
           language == other.language &&
           stripIndent == other.stripIndent &&
+          sourceEpubPath == other.sourceEpubPath &&
+          keepSourceCover == other.keepSourceCover &&
           coverPath == other.coverPath &&
           coverBytes == other.coverBytes &&
           coverExt == other.coverExt &&
           chapters == other.chapters &&
           outputMode == other.outputMode &&
           libraryRoot == other.libraryRoot &&
-          exportDir == other.exportDir;
+          exportDir == other.exportDir &&
+          overwriteTargetPath == other.overwriteTargetPath &&
+          overwriteVaultNovelId == other.overwriteVaultNovelId;
 }
 
 class EpubOrganizePreview {
@@ -854,6 +878,96 @@ class EpubPreviewChapter {
           excerpt == other.excerpt;
 }
 
+class ExistingEpubChapter {
+  final int sourceIndex;
+  final String title;
+  final String body;
+  final int charCount;
+  final int paragraphCount;
+  final bool hasImages;
+
+  const ExistingEpubChapter({
+    required this.sourceIndex,
+    required this.title,
+    required this.body,
+    required this.charCount,
+    required this.paragraphCount,
+    required this.hasImages,
+  });
+
+  @override
+  int get hashCode =>
+      sourceIndex.hashCode ^
+      title.hashCode ^
+      body.hashCode ^
+      charCount.hashCode ^
+      paragraphCount.hashCode ^
+      hasImages.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ExistingEpubChapter &&
+          runtimeType == other.runtimeType &&
+          sourceIndex == other.sourceIndex &&
+          title == other.title &&
+          body == other.body &&
+          charCount == other.charCount &&
+          paragraphCount == other.paragraphCount &&
+          hasImages == other.hasImages;
+}
+
+class ExistingEpubInspectResult {
+  final String sourcePath;
+  final String title;
+  final String author;
+  final String description;
+  final List<String> tags;
+  final bool hasCover;
+  final Uint8List? coverPreviewBytes;
+  final BigInt totalChars;
+  final List<ExistingEpubChapter> chapters;
+
+  const ExistingEpubInspectResult({
+    required this.sourcePath,
+    required this.title,
+    required this.author,
+    required this.description,
+    required this.tags,
+    required this.hasCover,
+    this.coverPreviewBytes,
+    required this.totalChars,
+    required this.chapters,
+  });
+
+  @override
+  int get hashCode =>
+      sourcePath.hashCode ^
+      title.hashCode ^
+      author.hashCode ^
+      description.hashCode ^
+      tags.hashCode ^
+      hasCover.hashCode ^
+      coverPreviewBytes.hashCode ^
+      totalChars.hashCode ^
+      chapters.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ExistingEpubInspectResult &&
+          runtimeType == other.runtimeType &&
+          sourcePath == other.sourcePath &&
+          title == other.title &&
+          author == other.author &&
+          description == other.description &&
+          tags == other.tags &&
+          hasCover == other.hasCover &&
+          coverPreviewBytes == other.coverPreviewBytes &&
+          totalChars == other.totalChars &&
+          chapters == other.chapters;
+}
+
 class LibraryScanResult {
   final String rootPath;
   final bool hasSentinel;
@@ -914,11 +1028,22 @@ class LrcLine {
 class ManualEpubChapterInput {
   final String title;
   final String body;
+  final int? sourceEpubChapterIndex;
+  final bool bodyModified;
 
-  const ManualEpubChapterInput({required this.title, required this.body});
+  const ManualEpubChapterInput({
+    required this.title,
+    required this.body,
+    this.sourceEpubChapterIndex,
+    required this.bodyModified,
+  });
 
   @override
-  int get hashCode => title.hashCode ^ body.hashCode;
+  int get hashCode =>
+      title.hashCode ^
+      body.hashCode ^
+      sourceEpubChapterIndex.hashCode ^
+      bodyModified.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -926,7 +1051,9 @@ class ManualEpubChapterInput {
       other is ManualEpubChapterInput &&
           runtimeType == other.runtimeType &&
           title == other.title &&
-          body == other.body;
+          body == other.body &&
+          sourceEpubChapterIndex == other.sourceEpubChapterIndex &&
+          bodyModified == other.bodyModified;
 }
 
 class MusicTrack {

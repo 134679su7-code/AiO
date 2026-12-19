@@ -58,10 +58,9 @@ class _AioShellState extends State<AioShell>
   DateTime? _lastBackPressedAt;
   bool _sharePickerOpen = false;
 
-  bool get _hasDesktopToolsTab => Platform.isWindows;
   int get _toolsTabIndex => 3;
-  int get _settingsTabIndex => _hasDesktopToolsTab ? 4 : 3;
-  int get _tabCount => _hasDesktopToolsTab ? 5 : 4;
+  int get _settingsTabIndex => 4;
+  int get _tabCount => 5;
 
   @override
   void initState() {
@@ -245,6 +244,11 @@ class _AioShellState extends State<AioShell>
   }
 
   Future<void> _handleAndroidBackPress() async {
+    if (_tabIndex == _toolsTabIndex &&
+        _toolsController.activeTool != ActiveDesktopTool.none) {
+      _toolsController.backToHub();
+      return;
+    }
     if (_tabIndex != 0) {
       _selectTab(0);
       return;
@@ -274,12 +278,16 @@ class _AioShellState extends State<AioShell>
 
   void _openSettings() => _selectTab(_settingsTabIndex);
 
-  void _openConvertNovelToEpub(NovelItem novel) {
-    if (!_hasDesktopToolsTab) return;
+  void _openNovelInOrganizer(NovelItem novel) {
     _toolsController.openEpubTool(
       sourcePath: novel.absPath,
       fromLibraryNovel: novel,
     );
+    _selectTab(_toolsTabIndex);
+  }
+
+  void _openComicInOrganizer(ComicSeries series) {
+    _toolsController.openComicTool(fromLibrarySeries: series);
     _selectTab(_toolsTabIndex);
   }
 
@@ -416,7 +424,7 @@ class _AioShellState extends State<AioShell>
         sync: widget.sync,
         onOpenSettings: _openSettings,
         mobileStatusBadge: mobileBadge,
-        onConvertTxtToEpub: _hasDesktopToolsTab ? _openConvertNovelToEpub : null,
+        onConvertTxtToEpub: _openNovelInOrganizer,
       );
     }
     if (idx == 1) {
@@ -426,6 +434,7 @@ class _AioShellState extends State<AioShell>
         sync: widget.sync,
         onOpenSettings: _openSettings,
         mobileStatusBadge: mobileBadge,
+        onEditComicInOrganizer: _openComicInOrganizer,
       );
     }
     if (idx == 2) {
@@ -437,12 +446,13 @@ class _AioShellState extends State<AioShell>
         mobileStatusBadge: mobileBadge,
       );
     }
-    if (_hasDesktopToolsTab && idx == _toolsTabIndex) {
+    if (idx == _toolsTabIndex) {
       return ToolsTab(
         appState: widget.appState,
         controller: _toolsController,
         onOpenNovelTab: () => _selectTab(0),
         onOpenComicTab: () => _selectTab(1),
+        mobileStatusBadge: mobileBadge,
       );
     }
     return SettingsTab(
@@ -535,12 +545,12 @@ class _AioShellState extends State<AioShell>
           ],
         );
 
-        final onToolsTab = _hasDesktopToolsTab && _tabIndex == _toolsTabIndex;
+        final onToolsTab = Platform.isWindows && _tabIndex == _toolsTabIndex;
         final dropInterceptor =
             onToolsTab ? _toolsController.routeDroppedPaths : null;
-        final dropTitle = onToolsTab ? '松手载入桌面整理工具' : null;
+        final dropTitle = onToolsTab ? '松手载入媒体整理工具' : null;
         final dropSubtitle = onToolsTab
-            ? '自动识别 .txt / .md（转 EPUB 3）或漫画文件夹 / .zip / .7z（无损打包 CBZ）'
+            ? '自动识别 .txt / .md / .epub（小说整理编辑）或漫画文件夹 / .zip / .7z（无损打包 CBZ）'
             : null;
 
         if (isWide) {
@@ -604,12 +614,11 @@ class _AioShellState extends State<AioShell>
                                 selectedIcon: Icon(Icons.music_note_rounded),
                                 label: Text('音乐'),
                               ),
-                              if (_hasDesktopToolsTab)
-                                const NavigationRailDestination(
-                                  icon: Icon(Icons.handyman_outlined),
-                                  selectedIcon: Icon(Icons.handyman_rounded),
-                                  label: Text('工具'),
-                                ),
+                              const NavigationRailDestination(
+                                icon: Icon(Icons.handyman_outlined),
+                                selectedIcon: Icon(Icons.handyman_rounded),
+                                label: Text('工具'),
+                              ),
                               NavigationRailDestination(
                                 icon: _buildSettingsNavIcon(selected: false),
                                 selectedIcon:
@@ -683,12 +692,11 @@ class _AioShellState extends State<AioShell>
                   selectedIcon: Icon(Icons.music_note_rounded),
                   label: '音乐',
                 ),
-                if (_hasDesktopToolsTab)
-                  const NavigationDestination(
-                    icon: Icon(Icons.handyman_outlined),
-                    selectedIcon: Icon(Icons.handyman_rounded),
-                    label: '工具',
-                  ),
+                const NavigationDestination(
+                  icon: Icon(Icons.handyman_outlined),
+                  selectedIcon: Icon(Icons.handyman_rounded),
+                  label: '工具',
+                ),
                 NavigationDestination(
                   icon: _buildSettingsNavIcon(selected: false),
                   selectedIcon: _buildSettingsNavIcon(selected: true),

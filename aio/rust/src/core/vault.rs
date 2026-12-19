@@ -2174,6 +2174,175 @@ pub fn update_vault_epub_metadata(
     Ok(true)
 }
 
+/// Replaces an existing Vault EPUB blob in-place (preserving `novel_id` and reading progress).
+pub fn replace_vault_epub_from_file(
+    novel_id: &str,
+    staged_epub: &Path,
+    title: &str,
+    author: &str,
+    has_cover: bool,
+) -> Result<bool> {
+    let sess = active_session()?;
+    let mut idx = load_index(&sess)?;
+    let pos = idx
+        .novels
+        .iter()
+        .position(|n| n.id == novel_id)
+        .ok_or_else(|| anyhow!("未找到该隐私图书"))?;
+
+    let new_blob = generate_blob_id();
+    let sz = encrypt_file_to_blob(
+        staged_epub,
+        &vault_blob_path(&sess.library_root, &new_blob),
+        &sess.data_key,
+    )?;
+    let old_blob = {
+        let rec = &mut idx.novels[pos];
+        let ob = std::mem::replace(&mut rec.blob_id, new_blob);
+        rec.title = title.trim().to_string();
+        rec.author = author.trim().to_string();
+        rec.has_embedded_cover = has_cover;
+        rec.size_bytes = sz;
+        rec.modified_ms = now_ms();
+        ob
+    };
+    save_index(&sess, &idx)?;
+    delete_blob_silent(&sess.library_root, &old_blob);
+    novel::clear_vault_caches();
+    Ok(true)
+}
+
+/// Returns the scanned `ComicSeries` record for a Vault comic so the organizer can inspect & edit it.
+pub fn inspect_vault_comic_series(series_id: &str) -> Result<ComicSeries> {
+    let scan = scan_vault_library()?;
+    scan.comics
+        .into_iter()
+        .find(|c| c.id == series_id)
+        .ok_or_else(|| anyhow!("未找到该隐私漫画"))
+}
+
+/// Replaces an existing Vault comic series in-place from a freshly staged series directory
+/// (preserving `series_id` and reading progress while cleaning up old chapter/cover blobs).
+pub fn replace_vault_comic_from_dir(series_id: &str, staged_series_dir: &Path) -> Result<bool> {
+    let sess = active_session()?;
+    let mut idx = load_index(&sess)?;
+    let pos = idx
+        .comics
+        .iter()
+        .position(|c| c.id == series_id)
+        .ok_or_else(|| anyhow!("未找到该隐私漫画"))?;
+
+    let parent = staged_series_dir.parent().unwrap_or(staged_series_dir);
+    let scanned = comic::scan_single_dir_for_vault(parent, staged_series_dir);
+    let series = scanned
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("整理后的漫画目录中没有有效章节"))?;
+
+    let ts = now_ms();
+    let mut new_vols = Vec::with_capacity(series.volumes.len());
+    let mut newly_written_blobs: Vec<String> = Vec::new();
+
+    for (vi, vol) in series.volumes.iter().enumerate() {
+        let src = Path::new(&vol.abs_path);
+        if !src.is_file() {
+            continue;
+        }
+        let blob_id = generate_blob_id();
+        let sz = match encrypt_file_to_blob(
+            src,
+            &vault_blob_path(&sess.library_root, &blob_id),
+            &sess.data_key,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                for b in &newly_written_blobs {
+                    delete_blob_silent(&sess.library_root, b);
+                }
+                return Err(e);
+            }
+        };
+        newly_written_blobs.push(blob_id.clone());
+        let fname = src
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| format!("{:03}.cbz", vi + 1));
+        new_vols.push(VaultComicVolumeRecord {
+            id: format!("vvol_{}", &blob_id[..16]),
+            blob_id,
+            orig_filename: fname,
+            title: vol.title.clone(),
+            number_sort: vol.number_sort,
+            page_count: vol.page_count,
+            size_bytes: sz,
+            modified_ms: ts,
+        });
+    }
+
+    if new_vols.is_empty() {
+        return Err(anyhow!("整理后的漫画没有有效章节"));
+    }
+
+    let mut new_cover_blob_id = None;
+    let mut new_cover_ext = None;
+    if series.cover_volume_kind == "file" {
+        let cp = Path::new(&series.cover_volume_path);
+        if cp.is_file() {
+            if let Ok(bytes) = fs::read(cp) {
+                if !bytes.is_empty() {
+                    let (ext, _) = detect_image_format(&bytes, None);
+                    let cb = generate_blob_id();
+                    if encrypt_bytes_to_blob(
+                        &bytes,
+                        &vault_blob_path(&sess.library_root, &cb),
+                        &sess.data_key,
+                    )
+                    .is_ok()
+                    {
+                        newly_written_blobs.push(cb.clone());
+                        new_cover_blob_id = Some(cb);
+                        new_cover_ext = Some(ext.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut old_blobs: Vec<String> = Vec::new();
+    {
+        let rec = &mut idx.comics[pos];
+        for v in &rec.volumes {
+            old_blobs.push(v.blob_id.clone());
+        }
+        if let Some(oc) = rec.cover_blob_id.take() {
+            old_blobs.push(oc);
+        }
+        rec.title = series.title;
+        rec.author = series.author;
+        rec.description = series.description;
+        rec.tags = series.tags;
+        rec.manga_rtl_hint = series.manga_rtl_hint;
+        rec.webtoon_hint = series.webtoon_hint;
+        rec.cover_blob_id = new_cover_blob_id;
+        rec.cover_ext = new_cover_ext;
+        rec.volumes = new_vols;
+        rec.modified_ms = ts;
+    }
+
+    if let Err(e) = save_index(&sess, &idx) {
+        for b in &newly_written_blobs {
+            delete_blob_silent(&sess.library_root, b);
+        }
+        return Err(e);
+    }
+
+    for ob in old_blobs {
+        delete_blob_silent(&sess.library_root, &ob);
+    }
+    comic::clear_vault_caches();
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn update_vault_music_metadata(
     track_id: &str,

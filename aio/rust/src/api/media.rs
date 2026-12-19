@@ -1,8 +1,9 @@
 use crate::api::models::{
     AudioSpectrumData, ComicBuildRequest, ComicBuildResult, ComicOrganizePreview, ComicPageInfo,
     DropImportSummary, DropInspectResult, EpubBuildRequest, EpubBuildResult,
-    EpubChaptersBuildRequest, EpubOrganizePreview, LibraryScanResult, LrcLine,
-    NovelChapterContent, NovelSearchMatch, NovelTocResult, PastedNovelParseResult, TrashItemInfo,
+    EpubChaptersBuildRequest, EpubOrganizePreview, ExistingEpubInspectResult, LibraryScanResult,
+    LrcLine, NovelChapterContent, NovelSearchMatch, NovelTocResult, PastedNovelParseResult,
+    TrashItemInfo,
 };
 use crate::core::{comic, demo, importer, music, novel, organizer, spectrum, util};
 use anyhow::{anyhow, Result};
@@ -503,8 +504,32 @@ pub fn build_epub_from_chapters(request: EpubChaptersBuildRequest) -> Result<Epu
     organizer::build_epub_from_chapters(request)
 }
 
+pub fn inspect_existing_epub(epub_path: String) -> Result<ExistingEpubInspectResult> {
+    organizer::inspect_existing_epub(&epub_path)
+}
+
+pub fn parse_novel_file_to_chapters(
+    source_path: String,
+    rule_preset: String,
+    custom_regex: Option<String>,
+    max_heading_len: u32,
+    strip_indent: bool,
+) -> Result<PastedNovelParseResult> {
+    organizer::parse_novel_file_to_chapters(
+        &source_path,
+        &rule_preset,
+        custom_regex.as_deref(),
+        max_heading_len,
+        strip_indent,
+    )
+}
+
 pub fn inspect_comic_organize(source_paths: Vec<String>) -> Result<ComicOrganizePreview> {
     organizer::inspect_comic_organize(source_paths)
+}
+
+pub fn inspect_vault_comic_organize(series_id: String) -> Result<ComicOrganizePreview> {
+    organizer::inspect_vault_comic_organize(&series_id)
 }
 
 pub fn build_comic_cbz_series(request: ComicBuildRequest) -> Result<ComicBuildResult> {

@@ -301,10 +301,34 @@ Future<EpubBuildResult> buildEpubFromChapters({
   required EpubChaptersBuildRequest request,
 }) => RustLib.instance.api.crateApiMediaBuildEpubFromChapters(request: request);
 
+Future<ExistingEpubInspectResult> inspectExistingEpub({
+  required String epubPath,
+}) => RustLib.instance.api.crateApiMediaInspectExistingEpub(epubPath: epubPath);
+
+Future<PastedNovelParseResult> parseNovelFileToChapters({
+  required String sourcePath,
+  required String rulePreset,
+  String? customRegex,
+  required int maxHeadingLen,
+  required bool stripIndent,
+}) => RustLib.instance.api.crateApiMediaParseNovelFileToChapters(
+  sourcePath: sourcePath,
+  rulePreset: rulePreset,
+  customRegex: customRegex,
+  maxHeadingLen: maxHeadingLen,
+  stripIndent: stripIndent,
+);
+
 Future<ComicOrganizePreview> inspectComicOrganize({
   required List<String> sourcePaths,
 }) => RustLib.instance.api.crateApiMediaInspectComicOrganize(
   sourcePaths: sourcePaths,
+);
+
+Future<ComicOrganizePreview> inspectVaultComicOrganize({
+  required String seriesId,
+}) => RustLib.instance.api.crateApiMediaInspectVaultComicOrganize(
+  seriesId: seriesId,
 );
 
 Future<ComicBuildResult> buildComicCbzSeries({

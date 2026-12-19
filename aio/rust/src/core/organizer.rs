@@ -1,10 +1,12 @@
 use crate::api::models::{
     ComicBuildRequest, ComicBuildResult, ComicOrganizeChapter, ComicOrganizePreview,
     EpubBuildRequest, EpubBuildResult, EpubChaptersBuildRequest, EpubOrganizePreview,
-    EpubPreviewChapter, PastedNovelChapter, PastedNovelParseResult,
+    EpubPreviewChapter, ExistingEpubChapter, ExistingEpubInspectResult, PastedNovelChapter,
+    PastedNovelParseResult,
 };
 use crate::core::avif::decode_avif_to_bmp_if_needed;
 use crate::core::comic_pack::TempDirGuard;
+use crate::core::novel;
 use crate::core::util::{
     atomic_replace_file, decode_text_bytes, detect_image_format, find_sibling_cover,
     is_7z_archive_ext, is_comic_archive_ext, is_hidden_or_junk, is_image_ext,
@@ -293,6 +295,12 @@ enum EpubBlock {
     Quote(String),
     Divider,
     Image { src: String, alt: String },
+    InlineImageBytes {
+        bytes: Vec<u8>,
+        ext: &'static str,
+        mime: &'static str,
+        alt: String,
+    },
 }
 
 #[derive(Clone)]
@@ -1057,6 +1065,8 @@ struct EpubDeliverySpec<'a> {
     output_mode: &'a str,
     library_root: &'a str,
     export_dir: Option<&'a str>,
+    overwrite_target_path: Option<&'a str>,
+    overwrite_vault_novel_id: Option<&'a str>,
 }
 
 fn write_standard_epub_and_deliver(
@@ -1187,6 +1197,35 @@ fn write_standard_epub_and_deliver(
                             cap
                         ));
                         images.push((iid, ihref, imime, ibytes, false));
+                    }
+                }
+                EpubBlock::InlineImageBytes {
+                    bytes,
+                    ext,
+                    mime,
+                    alt,
+                } => {
+                    if !bytes.is_empty() {
+                        img_counter += 1;
+                        let iid = format!("img{:04}", img_counter);
+                        let ihref = format!("images/{}.{}", iid, ext);
+                        let alt_txt = if alt.is_empty() {
+                            iid.as_str()
+                        } else {
+                            alt.as_str()
+                        };
+                        let cap = if alt.is_empty() {
+                            String::new()
+                        } else {
+                            format!("<figcaption>{}</figcaption>", xml_safe_escape(alt))
+                        };
+                        body_parts.push(format!(
+                            "  <figure class=\"illustration\"><img src=\"../{}\" alt=\"{}\"/>{}</figure>",
+                            ihref,
+                            xml_safe_escape(alt_txt),
+                            cap
+                        ));
+                        images.push((iid, ihref, mime, bytes.clone(), false));
                     }
                 }
                 EpubBlock::Text(t) => {
@@ -1414,13 +1453,17 @@ fn write_standard_epub_and_deliver(
     }
 
     let size_bytes = fs::metadata(&staged_epub)?.len();
+    let has_cover = images.iter().any(|(_, _, _, _, is_cov)| *is_cov);
     let mode = spec.output_mode.trim();
     let wants_library = mode == "library" || mode == "library_and_export";
     let wants_vault = mode == "vault" || mode == "vault_and_export";
-    let wants_export =
-        mode == "export" || mode == "library_and_export" || mode == "vault_and_export";
+    let wants_overwrite = mode == "overwrite" || mode == "overwrite_and_export";
+    let wants_export = mode == "export"
+        || mode == "library_and_export"
+        || mode == "vault_and_export"
+        || mode == "overwrite_and_export";
 
-    if !wants_library && !wants_vault && !wants_export {
+    if !wants_library && !wants_vault && !wants_overwrite && !wants_export {
         return Err(anyhow!("无效的输出模式: {}", mode));
     }
 
@@ -1440,6 +1483,33 @@ fn write_standard_epub_and_deliver(
         fs::copy(&staged_epub, &tmp)?;
         atomic_replace_file(&tmp, &dest)?;
         output_paths.push(dest.to_string_lossy().to_string());
+    }
+
+    if wants_overwrite {
+        if let Some(vid) = spec
+            .overwrite_vault_novel_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !vault::is_unlocked() {
+                return Err(anyhow!("隐私空间未解锁，无法更新原隐私图书"));
+            }
+            vault::replace_vault_epub_from_file(vid, &staged_epub, &title, &author, has_cover)?;
+            imported_to_vault = true;
+        } else if let Some(target_raw) = spec
+            .overwrite_target_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let dest = Path::new(target_raw);
+            let tmp = dest.with_file_name(format!(".{}.aio_tmp_{}", safe_stem, now_ms()));
+            fs::copy(&staged_epub, &tmp)?;
+            atomic_replace_file(&tmp, dest)?;
+            novel::invalidate_epub_cache(target_raw);
+            output_paths.push(target_raw.to_string());
+        } else {
+            return Err(anyhow!("未指定要覆盖保存的原 EPUB 目标"));
+        }
     }
 
     if wants_library {
@@ -1535,6 +1605,8 @@ pub fn build_epub_from_source(req: EpubBuildRequest) -> Result<EpubBuildResult> 
             output_mode: &req.output_mode,
             library_root: &req.library_root,
             export_dir: req.export_dir.as_deref(),
+            overwrite_target_path: None,
+            overwrite_vault_novel_id: None,
         },
     )
 }
@@ -1596,7 +1668,7 @@ fn blocks_to_plain_body(blocks: &[EpubBlock]) -> String {
                 }
             }
             EpubBlock::Divider => lines.push("---".to_string()),
-            EpubBlock::Image { .. } => {}
+            EpubBlock::Image { .. } | EpubBlock::InlineImageBytes { .. } => {}
         }
     }
     lines.join("\n\n")
@@ -1739,10 +1811,213 @@ pub fn parse_pasted_novel_text(
     })
 }
 
-/// Builds a standard dual-compatible EPUB 3 directly from manually curated / stitched chapters.
+/// Opens an existing `.epub` (local disk OR `aiov://` Vault URI) and extracts its metadata,
+/// cover preview, and every chapter for bidirectional editing / chapter appending.
+pub fn inspect_existing_epub(epub_path: &str) -> Result<ExistingEpubInspectResult> {
+    let trimmed = epub_path.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("EPUB 路径为空"));
+    }
+    if !vault::is_vault_uri(trimmed) && !Path::new(trimmed).is_file() {
+        return Err(anyhow!("未找到 EPUB 文件: {}", trimmed));
+    }
+
+    let toc = novel::get_toc(trimmed, "epub")?;
+    let raw_cover = novel::get_novel_cover_bytes(trimmed, "epub", None).ok().flatten();
+    let has_cover = raw_cover.as_ref().map(|b| !b.is_empty()).unwrap_or(false);
+    let cover_preview_bytes = raw_cover.and_then(|b| decode_avif_to_bmp_if_needed(b).ok());
+
+    let mut chapters: Vec<ExistingEpubChapter> = Vec::with_capacity(toc.chapters.len());
+    let mut total_chars = 0u64;
+
+    for meta in &toc.chapters {
+        if let Ok(ch) = novel::get_chapter(trimmed, "epub", meta.index) {
+            let mut text_lines: Vec<String> = Vec::new();
+            let mut has_images = false;
+            let mut ch_chars = 0u32;
+            let mut para_count = 0u32;
+
+            for b in &ch.blocks {
+                match b.kind.as_str() {
+                    "image" => has_images = true,
+                    "divider" => text_lines.push("---".to_string()),
+                    _ => {
+                        let t = b.value.trim();
+                        if !t.is_empty() {
+                            ch_chars = ch_chars.saturating_add(t.chars().count() as u32);
+                            para_count += 1;
+                            text_lines.push(t.to_string());
+                        }
+                    }
+                }
+            }
+            total_chars += ch_chars as u64;
+            let ch_title = if !meta.title.trim().is_empty() {
+                meta.title.trim().to_string()
+            } else if !ch.title.trim().is_empty() {
+                ch.title.trim().to_string()
+            } else {
+                format!("第 {} 章", meta.index + 1)
+            };
+            chapters.push(ExistingEpubChapter {
+                source_index: meta.index,
+                title: ch_title,
+                body: text_lines.join("\n\n"),
+                char_count: ch_chars,
+                paragraph_count: para_count,
+                has_images,
+            });
+        }
+    }
+
+    if chapters.is_empty() {
+        return Err(anyhow!("该 EPUB 中未找到可编辑的正文章节"));
+    }
+
+    let fallback_title = if !toc.title.trim().is_empty() {
+        toc.title.trim().to_string()
+    } else if !vault::is_vault_uri(trimmed) {
+        Path::new(trimmed)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "未命名图书".to_string())
+    } else {
+        "未命名图书".to_string()
+    };
+
+    Ok(ExistingEpubInspectResult {
+        source_path: trimmed.to_string(),
+        title: fallback_title,
+        author: toc.author,
+        description: toc.description,
+        tags: toc.tags,
+        has_cover,
+        cover_preview_bytes,
+        total_chars,
+        chapters,
+    })
+}
+
+/// Decodes a `.txt` / `.md` file and splits it into editable chapters for appending into an open EPUB.
+pub fn parse_novel_file_to_chapters(
+    source_path: &str,
+    rule_preset: &str,
+    custom_regex: Option<&str>,
+    max_heading_len: u32,
+    strip_indent: bool,
+) -> Result<PastedNovelParseResult> {
+    let parsed = parse_novel_for_epub(
+        source_path,
+        rule_preset,
+        custom_regex,
+        max_heading_len,
+        strip_indent,
+    )?;
+    let chapters = parsed
+        .chapters
+        .into_iter()
+        .map(|ch| PastedNovelChapter {
+            title: ch.title,
+            body: blocks_to_plain_body(&ch.blocks),
+            char_count: ch.char_count,
+            paragraph_count: ch.paragraph_count,
+        })
+        .collect();
+    Ok(PastedNovelParseResult {
+        inferred_title: parsed.meta.title,
+        inferred_author: parsed.meta.author,
+        inferred_description: parsed.meta.description,
+        inferred_tags: parsed.meta.tags,
+        regex_error: parsed.regex_error,
+        chapters,
+    })
+}
+
+/// Builds a standard dual-compatible EPUB 3 directly from manually curated / stitched / edited chapters.
+/// Preserves untouched chapters' original illustrations & structure when editing an existing `.epub`.
 pub fn build_epub_from_chapters(req: EpubChaptersBuildRequest) -> Result<EpubBuildResult> {
+    let src_epub_opt = req
+        .source_epub_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let mut parsed_chapters: Vec<ParsedChapter> = Vec::with_capacity(req.chapters.len());
     for (idx, raw_ch) in req.chapters.iter().enumerate() {
+        let ch_title = if raw_ch.title.trim().is_empty() {
+            format!("第 {} 章", idx + 1)
+        } else {
+            raw_ch.title.trim().to_string()
+        };
+
+        if !raw_ch.body_modified {
+            if let (Some(src_epub), Some(src_idx)) = (src_epub_opt, raw_ch.source_epub_chapter_index)
+            {
+                if let Ok(orig) = novel::get_chapter(src_epub, "epub", src_idx) {
+                    let mut blocks: Vec<EpubBlock> = Vec::with_capacity(orig.blocks.len());
+                    let mut char_count = 0u32;
+                    let mut paragraph_count = 0u32;
+
+                    for b in orig.blocks {
+                        match b.kind.as_str() {
+                            "heading" => {
+                                let v = b.value.trim().to_string();
+                                if !v.is_empty() {
+                                    char_count = char_count.saturating_add(v.chars().count() as u32);
+                                    blocks.push(EpubBlock::Heading(v));
+                                }
+                            }
+                            "quote" => {
+                                let v = b.value.trim().to_string();
+                                if !v.is_empty() {
+                                    char_count = char_count.saturating_add(v.chars().count() as u32);
+                                    paragraph_count += 1;
+                                    blocks.push(EpubBlock::Quote(v));
+                                }
+                            }
+                            "divider" => blocks.push(EpubBlock::Divider),
+                            "image" => {
+                                if let Ok(Some(img_bytes)) =
+                                    novel::get_novel_image_bytes(src_epub, "epub", &b.value)
+                                {
+                                    if !img_bytes.is_empty() {
+                                        let hint = Path::new(&b.value)
+                                            .extension()
+                                            .and_then(|e| e.to_str());
+                                        let (ext, mime) = detect_image_format(&img_bytes, hint);
+                                        blocks.push(EpubBlock::InlineImageBytes {
+                                            bytes: img_bytes,
+                                            ext,
+                                            mime,
+                                            alt: b.alt,
+                                        });
+                                    }
+                                }
+                            }
+                            _ => {
+                                let v = clean_paragraph_line(&b.value, req.strip_indent);
+                                if !v.trim().is_empty() {
+                                    char_count = char_count.saturating_add(v.chars().count() as u32);
+                                    paragraph_count += 1;
+                                    blocks.push(EpubBlock::Text(v));
+                                }
+                            }
+                        }
+                    }
+
+                    if !blocks.is_empty() {
+                        parsed_chapters.push(ParsedChapter {
+                            title: ch_title,
+                            blocks,
+                            char_count,
+                            paragraph_count,
+                        });
+                        continue;
+                    }
+                }
+            }
+        }
+
         let cleaned = clean_web_copied_text(&raw_ch.body);
         let mut blocks: Vec<EpubBlock> = Vec::new();
         let mut char_count = 0u32;
@@ -1767,11 +2042,6 @@ pub fn build_epub_from_chapters(req: EpubChaptersBuildRequest) -> Result<EpubBui
         if blocks.is_empty() {
             continue;
         }
-        let ch_title = if raw_ch.title.trim().is_empty() {
-            format!("第 {} 章", idx + 1)
-        } else {
-            raw_ch.title.trim().to_string()
-        };
         parsed_chapters.push(ParsedChapter {
             title: ch_title,
             blocks,
@@ -1784,6 +2054,23 @@ pub fn build_epub_from_chapters(req: EpubChaptersBuildRequest) -> Result<EpubBui
         return Err(anyhow!("请至少添加一个有正文的章节"));
     }
 
+    let fallback_source_cover = if req.keep_source_cover
+        && req.cover_bytes.as_ref().map(|b| b.is_empty()).unwrap_or(true)
+        && req.cover_path.as_deref().map(str::trim).unwrap_or("").is_empty()
+    {
+        src_epub_opt
+            .and_then(|ep| novel::get_novel_cover_bytes(ep, "epub", None).ok().flatten())
+            .filter(|b| !b.is_empty())
+    } else {
+        None
+    };
+
+    let effective_cover_bytes = req
+        .cover_bytes
+        .as_deref()
+        .filter(|b| !b.is_empty())
+        .or(fallback_source_cover.as_deref());
+
     write_standard_epub_and_deliver(
         &parsed_chapters,
         EpubDeliverySpec {
@@ -1793,12 +2080,14 @@ pub fn build_epub_from_chapters(req: EpubChaptersBuildRequest) -> Result<EpubBui
             tags: req.tags,
             language: req.language,
             cover_path: req.cover_path.as_deref(),
-            cover_bytes: req.cover_bytes.as_deref(),
+            cover_bytes: effective_cover_bytes,
             cover_ext: req.cover_ext.as_deref(),
             base_dir: None,
             output_mode: &req.output_mode,
             library_root: &req.library_root,
             export_dir: req.export_dir.as_deref(),
+            overwrite_target_path: req.overwrite_target_path.as_deref(),
+            overwrite_vault_novel_id: req.overwrite_vault_novel_id.as_deref(),
         },
     )
 }
@@ -3388,6 +3677,24 @@ pub fn build_comic_cbz_series(req: ComicBuildRequest) -> Result<ComicBuildResult
                     )?
                 }
             }
+            "vault_cbz" => {
+                let cbz_bytes = vault::read_vault_blob_bytes(&ch.source_path)?;
+                let mut sub_arch = ZipArchive::new(Cursor::new(cbz_bytes))?;
+                pack_zip_subset_to_standard_cbz(
+                    &mut sub_arch,
+                    None,
+                    &dest_cbz,
+                    &series_title,
+                    &ch_title,
+                    &ch_num,
+                    &author,
+                    &description,
+                    &tags,
+                    req.manga_rtl,
+                    req.webtoon,
+                    need_first_page,
+                )?
+            }
             other => return Err(anyhow!("未知的章节来源类型: {}", other)),
         };
 
@@ -3447,6 +3754,11 @@ pub fn build_comic_cbz_series(req: ComicBuildRequest) -> Result<ComicBuildResult
             } else {
                 None
             }
+        } else if vault::is_vault_uri(raw_cov) {
+            vault::read_vault_blob_bytes(raw_cov).ok().map(|b| {
+                let (ext, _) = detect_image_format(&b, None);
+                (b, ext.to_string())
+            })
         } else {
             let p = Path::new(raw_cov);
             if p.is_file() {
@@ -3474,10 +3786,13 @@ pub fn build_comic_cbz_series(req: ComicBuildRequest) -> Result<ComicBuildResult
     let mode = req.output_mode.trim();
     let wants_library = mode == "library" || mode == "library_and_export";
     let wants_vault = mode == "vault" || mode == "vault_and_export";
-    let wants_export =
-        mode == "export" || mode == "library_and_export" || mode == "vault_and_export";
+    let wants_overwrite = mode == "overwrite" || mode == "overwrite_and_export";
+    let wants_export = mode == "export"
+        || mode == "library_and_export"
+        || mode == "vault_and_export"
+        || mode == "overwrite_and_export";
 
-    if !wants_library && !wants_vault && !wants_export {
+    if !wants_library && !wants_vault && !wants_overwrite && !wants_export {
         return Err(anyhow!("无效的输出模式: {}", mode));
     }
 
@@ -3494,6 +3809,54 @@ pub fn build_comic_cbz_series(req: ComicBuildRequest) -> Result<ComicBuildResult
         let dest_dir = Path::new(exp_dir_raw).join(&safe_series_dir_name);
         copy_dir_recursive(&staged_series_dir, &dest_dir)?;
         output_paths.push(dest_dir.to_string_lossy().to_string());
+    }
+
+    if wants_overwrite {
+        if let Some(vsid) = req
+            .overwrite_vault_series_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !vault::is_unlocked() {
+                return Err(anyhow!("隐私空间未解锁，无法更新原隐私漫画"));
+            }
+            vault::replace_vault_comic_from_dir(vsid, &staged_series_dir)?;
+            imported_to_vault = true;
+        } else if let Some(target_raw) = req
+            .overwrite_series_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let target_path = Path::new(target_raw);
+            if target_path.is_file() && is_comic_archive_ext(target_path) {
+                if req.chapters.len() == 1 {
+                    let built_cbz = fs::read_dir(&staged_series_dir)?
+                        .flatten()
+                        .map(|e| e.path())
+                        .find(|p| p.is_file() && is_comic_archive_ext(p))
+                        .ok_or_else(|| anyhow!("未找到打包后的 CBZ 文件"))?;
+                    let tmp = target_path.with_file_name(format!(".aio_cbz_tmp_{}", now_ms()));
+                    fs::copy(&built_cbz, &tmp)?;
+                    atomic_replace_file(&tmp, target_path)?;
+                    output_paths.push(target_raw.to_string());
+                } else {
+                    let parent = target_path
+                        .parent()
+                        .ok_or_else(|| anyhow!("无法确定漫画目录父路径"))?;
+                    let upgraded_dir = parent.join(&safe_series_dir_name);
+                    replace_comic_series_dir_contents(&staged_series_dir, &upgraded_dir)?;
+                    let _ = fs::remove_file(target_path);
+                    output_paths.push(upgraded_dir.to_string_lossy().to_string());
+                }
+            } else {
+                replace_comic_series_dir_contents(&staged_series_dir, target_path)?;
+                output_paths.push(target_path.to_string_lossy().to_string());
+            }
+        } else {
+            return Err(anyhow!("未指定要覆盖更新的原漫画目录"));
+        }
     }
 
     if wants_library {
@@ -3528,6 +3891,95 @@ pub fn build_comic_cbz_series(req: ComicBuildRequest) -> Result<ComicBuildResult
         total_pages,
         total_size_bytes,
         imported_to_vault,
+    })
+}
+
+fn replace_comic_series_dir_contents(staged_dir: &Path, dest_dir: &Path) -> Result<()> {
+    fs::create_dir_all(dest_dir)?;
+    if let Ok(rd) = fs::read_dir(dest_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let name = ent.file_name().to_string_lossy().to_string();
+            if p.is_file()
+                && (is_comic_archive_ext(&p)
+                    || name.eq_ignore_ascii_case("ComicInfo.xml")
+                    || is_series_cover_filename(&name))
+            {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+    copy_dir_recursive(staged_dir, dest_dir)?;
+    Ok(())
+}
+
+/// Inspects an existing Encrypted Vault comic series for editing / reordering / appending chapters.
+pub fn inspect_vault_comic_organize(series_id: &str) -> Result<ComicOrganizePreview> {
+    let series = vault::inspect_vault_comic_series(series_id)?;
+    let mut chapters: Vec<ComicOrganizeChapter> = Vec::with_capacity(series.volumes.len());
+    let mut total_pages = 0u32;
+    let mut total_size_bytes = 0u64;
+
+    for (i, vol) in series.volumes.iter().enumerate() {
+        let seq = i + 1;
+        let num = vol
+            .number_sort
+            .map(|n| {
+                if (n - n.round()).abs() < 1e-6 {
+                    format!("{}", n.round() as i64)
+                } else {
+                    format!("{}", n)
+                }
+            })
+            .unwrap_or_else(|| extract_chapter_number_hint(&vol.title, seq));
+        total_pages += vol.page_count;
+        total_size_bytes += vol.size_bytes;
+        chapters.push(ComicOrganizeChapter {
+            id: format!("vch_{}", seq),
+            source_kind: "vault_cbz".to_string(),
+            source_path: vol.abs_path.clone(),
+            inner_path: String::new(),
+            title: vol.title.clone(),
+            number_label: num,
+            page_count: vol.page_count,
+            formats_summary: "隐私空间 CBZ".to_string(),
+            size_bytes: vol.size_bytes,
+        });
+    }
+
+    let detected_cover_path = if series.cover_volume_kind == "file"
+        && !series.cover_volume_path.is_empty()
+    {
+        Some(series.cover_volume_path.clone())
+    } else {
+        None
+    };
+    let detected_cover_label = if detected_cover_path.is_some() {
+        "已加载隐私空间原封面".to_string()
+    } else {
+        "未设置独立封面（保存时默认取第 1 话首图）".to_string()
+    };
+    let cover_preview_bytes = crate::core::comic::read_cover_bytes(
+        &series.cover_volume_path,
+        &series.cover_volume_kind,
+    )
+    .ok()
+    .flatten();
+
+    Ok(ComicOrganizePreview {
+        source_paths: vec![format!("vault_comic://{}", series_id)],
+        inferred_title: series.title,
+        inferred_author: series.author,
+        inferred_description: series.description,
+        inferred_tags: series.tags,
+        inferred_manga_rtl: series.manga_rtl_hint,
+        inferred_webtoon: series.webtoon_hint,
+        detected_cover_path,
+        detected_cover_label,
+        cover_preview_bytes,
+        total_pages,
+        total_size_bytes,
+        chapters,
     })
 }
 
@@ -3697,6 +4149,8 @@ mod tests {
             output_mode: "library".to_string(),
             library_root: lib.to_string_lossy().to_string(),
             export_dir: None,
+            overwrite_series_dir: None,
+            overwrite_vault_series_id: None,
         })
         .unwrap();
 
@@ -3768,6 +4222,8 @@ mod tests {
             output_mode: "vault".to_string(),
             library_root: vlib.to_string_lossy().to_string(),
             export_dir: None,
+            overwrite_series_dir: None,
+            overwrite_vault_series_id: None,
         })
         .unwrap();
         assert!(vres.imported_to_vault);
@@ -3813,14 +4269,20 @@ mod tests {
             ManualEpubChapterInput {
                 title: parsed.chapters[1].title.clone(),
                 body: parsed.chapters[1].body.clone(),
+                source_epub_chapter_index: None,
+                body_modified: true,
             },
             ManualEpubChapterInput {
                 title: parsed.chapters[2].title.clone(),
                 body: parsed.chapters[2].body.clone(),
+                source_epub_chapter_index: None,
+                body_modified: true,
             },
             ManualEpubChapterInput {
                 title: extra.chapters[0].title.clone(),
                 body: extra.chapters[0].body.clone(),
+                source_epub_chapter_index: None,
+                body_modified: true,
             },
         ];
         // Ensure divider line works too
@@ -3833,6 +4295,8 @@ mod tests {
             tags: vec!["短篇".to_string(), "治愈".to_string()],
             language: "zh-CN".to_string(),
             strip_indent: true,
+            source_epub_path: None,
+            keep_source_cover: false,
             cover_path: None,
             cover_bytes: Some(TINY_PNG.to_vec()),
             cover_ext: Some("png".to_string()),
@@ -3840,6 +4304,8 @@ mod tests {
             output_mode: "library".to_string(),
             library_root: lib.to_string_lossy().to_string(),
             export_dir: None,
+            overwrite_target_path: None,
+            overwrite_vault_novel_id: None,
         })
         .unwrap();
         assert_eq!(res.chapter_count, 3);
@@ -3850,11 +4316,153 @@ mod tests {
         assert_eq!(scanned[0].title, "雨夜便利店");
         assert!(scanned[0].has_embedded_cover);
 
-        let toc = novel::get_toc(&scanned[0].abs_path, "epub").unwrap();
-        assert_eq!(toc.chapters.len(), 3);
-        assert_eq!(toc.chapters[2].title, "番外 晴天");
-        let ch2 = novel::get_chapter(&scanned[0].abs_path, "epub", 2).unwrap();
-        assert!(ch2.paragraphs.iter().any(|p| p.contains("清晨阳光")));
+        // 4. Re-open the generated EPUB, edit chapter 2, append chapter 4, and overwrite in-place!
+        let epub_file = scanned[0].abs_path.clone();
+        let opened = inspect_existing_epub(&epub_file).unwrap();
+        assert_eq!(opened.title, "雨夜便利店");
+        assert!(opened.has_cover);
+        assert_eq!(opened.chapters.len(), 3);
+
+        let mut edited_chapters: Vec<ManualEpubChapterInput> = opened
+            .chapters
+            .iter()
+            .map(|c| ManualEpubChapterInput {
+                title: c.title.clone(),
+                body: c.body.clone(),
+                source_epub_chapter_index: Some(c.source_index),
+                body_modified: false,
+            })
+            .collect();
+        edited_chapters[1].title = "第二章 热关东煮（修订）".to_string();
+        edited_chapters[1].body = "重新校对过的温暖对话。".to_string();
+        edited_chapters[1].body_modified = true;
+        edited_chapters.push(ManualEpubChapterInput {
+            title: "第三章 追更的新章节".to_string(),
+            body: "清晨的第一缕阳光照进便利店。".to_string(),
+            source_epub_chapter_index: None,
+            body_modified: true,
+        });
+
+        let ov = build_epub_from_chapters(EpubChaptersBuildRequest {
+            title: opened.title.clone(),
+            author: opened.author.clone(),
+            description: opened.description.clone(),
+            tags: opened.tags.clone(),
+            language: "zh-CN".to_string(),
+            strip_indent: true,
+            source_epub_path: Some(epub_file.clone()),
+            keep_source_cover: true,
+            cover_path: None,
+            cover_bytes: None,
+            cover_ext: None,
+            chapters: edited_chapters,
+            output_mode: "overwrite".to_string(),
+            library_root: lib.to_string_lossy().to_string(),
+            export_dir: None,
+            overwrite_target_path: Some(epub_file.clone()),
+            overwrite_vault_novel_id: None,
+        })
+        .unwrap();
+        assert_eq!(ov.chapter_count, 4);
+
+        let toc2 = novel::get_toc(&epub_file, "epub").unwrap();
+        assert_eq!(toc2.chapters.len(), 4);
+        assert_eq!(toc2.chapters[1].title, "第二章 热关东煮（修订）");
+        assert_eq!(toc2.chapters[3].title, "第三章 追更的新章节");
+        let cov_after = novel::get_novel_cover_bytes(&epub_file, "epub", None).unwrap();
+        assert_eq!(cov_after.as_deref(), Some(TINY_PNG));
+
+        // 5. Verify in-place Comic overwrite removes deleted chapters and preserves appended ones!
+        let comics_dir = lib.join("Comics").join("追更漫画");
+        fs::create_dir_all(comics_dir.join("raw_ch1")).unwrap();
+        fs::create_dir_all(comics_dir.join("raw_ch2")).unwrap();
+        fs::write(comics_dir.join("raw_ch1").join("01.png"), TINY_PNG).unwrap();
+        fs::write(comics_dir.join("raw_ch2").join("01.png"), TINY_PNG).unwrap();
+        let cprev = inspect_comic_organize(vec![comics_dir.to_string_lossy().to_string()]).unwrap();
+        let cspecs: Vec<ComicChapterBuildSpec> = cprev
+            .chapters
+            .iter()
+            .map(|c| ComicChapterBuildSpec {
+                source_kind: c.source_kind.clone(),
+                source_path: c.source_path.clone(),
+                inner_path: c.inner_path.clone(),
+                title: c.title.clone(),
+                number_label: c.number_label.clone(),
+            })
+            .collect();
+        let target_series = lib.join("Comics").join("测试连载");
+        build_comic_cbz_series(ComicBuildRequest {
+            series_title: "测试连载".to_string(),
+            author: "画师".to_string(),
+            description: String::new(),
+            tags: vec![],
+            manga_rtl: true,
+            webtoon: false,
+            auto_prefix_number: true,
+            cover_path: None,
+            cover_bytes: None,
+            cover_ext: None,
+            use_first_page_as_cover: true,
+            chapters: cspecs,
+            output_mode: "overwrite".to_string(),
+            library_root: lib.to_string_lossy().to_string(),
+            export_dir: None,
+            overwrite_series_dir: Some(target_series.to_string_lossy().to_string()),
+            overwrite_vault_series_id: None,
+        })
+        .unwrap();
+        let sc1 = comic::scan_comics_dir(&lib, &lib.join("Comics"));
+        let ser = sc1.iter().find(|s| s.title == "测试连载").unwrap();
+        assert_eq!(ser.volumes.len(), 2);
+
+        // Re-open existing series, drop ch1, append ch3, overwrite in-place -> old 001.cbz cleaned!
+        let ch3_dir = base.join("第3话 新章");
+        fs::create_dir_all(&ch3_dir).unwrap();
+        fs::write(ch3_dir.join("01.png"), TINY_PNG).unwrap();
+        let existing_prev =
+            inspect_comic_organize(vec![target_series.to_string_lossy().to_string()]).unwrap();
+        let extra_prev = inspect_comic_organize(vec![ch3_dir.to_string_lossy().to_string()]).unwrap();
+        let updated_specs = vec![
+            ComicChapterBuildSpec {
+                source_kind: existing_prev.chapters[1].source_kind.clone(),
+                source_path: existing_prev.chapters[1].source_path.clone(),
+                inner_path: existing_prev.chapters[1].inner_path.clone(),
+                title: "第2话".to_string(),
+                number_label: "2".to_string(),
+            },
+            ComicChapterBuildSpec {
+                source_kind: extra_prev.chapters[0].source_kind.clone(),
+                source_path: extra_prev.chapters[0].source_path.clone(),
+                inner_path: extra_prev.chapters[0].inner_path.clone(),
+                title: "第3话 新章".to_string(),
+                number_label: "3".to_string(),
+            },
+        ];
+        build_comic_cbz_series(ComicBuildRequest {
+            series_title: "测试连载".to_string(),
+            author: "画师".to_string(),
+            description: "已追更".to_string(),
+            tags: vec!["连载".to_string()],
+            manga_rtl: true,
+            webtoon: false,
+            auto_prefix_number: true,
+            cover_path: existing_prev.detected_cover_path.clone(),
+            cover_bytes: None,
+            cover_ext: None,
+            use_first_page_as_cover: false,
+            chapters: updated_specs,
+            output_mode: "overwrite".to_string(),
+            library_root: lib.to_string_lossy().to_string(),
+            export_dir: None,
+            overwrite_series_dir: Some(target_series.to_string_lossy().to_string()),
+            overwrite_vault_series_id: None,
+        })
+        .unwrap();
+        let sc2 = comic::scan_comics_dir(&lib, &lib.join("Comics"));
+        let ser2 = sc2.iter().find(|s| s.title == "测试连载").unwrap();
+        assert_eq!(ser2.volumes.len(), 2);
+        assert_eq!(ser2.volumes[0].title, "第2话");
+        assert_eq!(ser2.volumes[1].title, "第3话 新章");
 
         let _ = fs::remove_dir_all(&base);
     }

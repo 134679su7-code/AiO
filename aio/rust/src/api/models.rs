@@ -260,9 +260,34 @@ pub struct PastedNovelParseResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExistingEpubChapter {
+    pub source_index: u32,
+    pub title: String,
+    pub body: String,
+    pub char_count: u32,
+    pub paragraph_count: u32,
+    pub has_images: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExistingEpubInspectResult {
+    pub source_path: String,
+    pub title: String,
+    pub author: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub has_cover: bool,
+    pub cover_preview_bytes: Option<Vec<u8>>,
+    pub total_chars: u64,
+    pub chapters: Vec<ExistingEpubChapter>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManualEpubChapterInput {
     pub title: String,
     pub body: String,
+    pub source_epub_chapter_index: Option<u32>,
+    pub body_modified: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,14 +298,18 @@ pub struct EpubChaptersBuildRequest {
     pub tags: Vec<String>,
     pub language: String,
     pub strip_indent: bool,
+    pub source_epub_path: Option<String>,
+    pub keep_source_cover: bool,
     pub cover_path: Option<String>,
     pub cover_bytes: Option<Vec<u8>>,
     pub cover_ext: Option<String>,
     pub chapters: Vec<ManualEpubChapterInput>,
-    /// "library" | "vault" | "export" | "library_and_export" | "vault_and_export"
+    /// "library" | "vault" | "export" | "library_and_export" | "vault_and_export" | "overwrite" | "overwrite_and_export"
     pub output_mode: String,
     pub library_root: String,
     pub export_dir: Option<String>,
+    pub overwrite_target_path: Option<String>,
+    pub overwrite_vault_novel_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -337,10 +366,12 @@ pub struct ComicBuildRequest {
     pub cover_ext: Option<String>,
     pub use_first_page_as_cover: bool,
     pub chapters: Vec<ComicChapterBuildSpec>,
-    /// "library" | "vault" | "export" | "library_and_export" | "vault_and_export"
+    /// "library" | "vault" | "export" | "library_and_export" | "vault_and_export" | "overwrite" | "overwrite_and_export"
     pub output_mode: String,
     pub library_root: String,
     pub export_dir: Option<String>,
+    pub overwrite_series_dir: Option<String>,
+    pub overwrite_vault_series_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

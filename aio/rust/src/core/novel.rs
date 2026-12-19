@@ -71,6 +71,14 @@ pub fn clear_vault_caches() {
     }
 }
 
+pub fn invalidate_epub_cache(path: &str) {
+    if let Some(cache) = EPUB_STRUCT_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.retain(|b| b.path != path);
+        }
+    }
+}
+
 fn parse_novel_item(library_root: &Path, novels_root: &Path, path: &Path, fmt: &str) -> Result<NovelItem> {
     let meta = fs::metadata(path)?;
     let rel_path = normalize_rel_path(library_root, path);

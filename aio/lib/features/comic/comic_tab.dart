@@ -25,6 +25,7 @@ class ComicTab extends StatefulWidget {
   final SyncController sync;
   final VoidCallback onOpenSettings;
   final Widget? mobileStatusBadge;
+  final void Function(ComicSeries series)? onEditComicInOrganizer;
 
   const ComicTab({
     super.key,
@@ -33,6 +34,7 @@ class ComicTab extends StatefulWidget {
     required this.sync,
     required this.onOpenSettings,
     this.mobileStatusBadge,
+    this.onEditComicInOrganizer,
   });
 
   @override
@@ -217,6 +219,12 @@ class _ComicTabState extends State<ComicTab> {
               title: const Text('编辑信息与封面'),
               onTap: () => Navigator.pop(ctx, 'edit'),
             ),
+            if (widget.onEditComicInOrganizer != null)
+              ListTile(
+                leading: const Icon(Icons.collections_bookmark_outlined),
+                title: const Text('编辑章节与追加新话…'),
+                onTap: () => Navigator.pop(ctx, 'organize_comic'),
+              ),
             ListTile(
               leading: const Icon(Icons.info_outline_rounded),
               title: const Text('查看详情'),
@@ -278,6 +286,8 @@ class _ComicTabState extends State<ComicTab> {
       );
     } else if (choice == 'edit') {
       await MediaMetadataEditor.editComic(context, widget.appState, series);
+    } else if (choice == 'organize_comic') {
+      widget.onEditComicInOrganizer?.call(series);
     } else if (choice == 'detail') {
       _openComicDetail(series);
     } else if (choice == 'open') {
@@ -310,6 +320,11 @@ class _ComicTabState extends State<ComicTab> {
       items: [
         const PopupMenuItem(value: 'category', child: Text('加入分类')),
         const PopupMenuItem(value: 'edit', child: Text('编辑信息与封面')),
+        if (widget.onEditComicInOrganizer != null)
+          const PopupMenuItem(
+            value: 'organize_comic',
+            child: Text('编辑章节与追加新话…'),
+          ),
         const PopupMenuItem(value: 'detail', child: Text('查看详情')),
         const PopupMenuItem(value: 'open', child: Text('直接阅读')),
         if (isVault)
@@ -337,6 +352,8 @@ class _ComicTabState extends State<ComicTab> {
       );
     } else if (choice == 'edit') {
       await MediaMetadataEditor.editComic(context, widget.appState, series);
+    } else if (choice == 'organize_comic') {
+      widget.onEditComicInOrganizer?.call(series);
     } else if (choice == 'detail') {
       _openComicDetail(series);
     } else if (choice == 'open') {

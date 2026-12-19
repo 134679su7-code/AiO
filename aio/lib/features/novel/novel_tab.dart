@@ -171,6 +171,15 @@ class _NovelTabState extends State<NovelTab> {
                 title: const Text('编辑信息与封面'),
                 onTap: () => Navigator.pop(ctx, 'edit'),
               ),
+            if ((novel.format == 'epub' || novel.format == 'txt') &&
+                widget.onConvertTxtToEpub != null)
+              ListTile(
+                leading: const Icon(Icons.auto_fix_high_rounded),
+                title: Text(
+                  novel.format == 'epub' ? '编辑章节与续更…' : '整理为标准 EPUB 3…',
+                ),
+                onTap: () => Navigator.pop(ctx, 'to_epub'),
+              ),
             ListTile(
               leading: const Icon(Icons.info_outline_rounded),
               title: const Text('查看详情'),
@@ -290,8 +299,14 @@ class _NovelTabState extends State<NovelTab> {
         const PopupMenuItem(value: 'category', child: Text('加入分类')),
         if (novel.format == 'epub')
           const PopupMenuItem(value: 'edit', child: Text('编辑信息与封面')),
-        if (novel.format == 'txt' && widget.onConvertTxtToEpub != null)
-          const PopupMenuItem(value: 'to_epub', child: Text('整理为标准 EPUB 3…')),
+        if ((novel.format == 'epub' || novel.format == 'txt') &&
+            widget.onConvertTxtToEpub != null)
+          PopupMenuItem(
+            value: 'to_epub',
+            child: Text(
+              novel.format == 'epub' ? '编辑章节与续更…' : '整理为标准 EPUB 3…',
+            ),
+          ),
         const PopupMenuItem(value: 'detail', child: Text('查看详情')),
         const PopupMenuItem(value: 'open', child: Text('直接阅读')),
         if (isVault)

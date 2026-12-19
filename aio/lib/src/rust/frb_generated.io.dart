@@ -114,6 +114,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   EpubPreviewChapter dco_decode_epub_preview_chapter(dynamic raw);
 
   @protected
+  ExistingEpubChapter dco_decode_existing_epub_chapter(dynamic raw);
+
+  @protected
+  ExistingEpubInspectResult dco_decode_existing_epub_inspect_result(
+    dynamic raw,
+  );
+
+  @protected
   double dco_decode_f_64(dynamic raw);
 
   @protected
@@ -157,6 +165,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<EpubPreviewChapter> dco_decode_list_epub_preview_chapter(dynamic raw);
+
+  @protected
+  List<ExistingEpubChapter> dco_decode_list_existing_epub_chapter(dynamic raw);
 
   @protected
   List<LrcLine> dco_decode_list_lrc_line(dynamic raw);
@@ -407,6 +418,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  ExistingEpubChapter sse_decode_existing_epub_chapter(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ExistingEpubInspectResult sse_decode_existing_epub_inspect_result(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   double sse_decode_f_64(SseDeserializer deserializer);
 
   @protected
@@ -458,6 +479,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<EpubPreviewChapter> sse_decode_list_epub_preview_chapter(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<ExistingEpubChapter> sse_decode_list_existing_epub_chapter(
     SseDeserializer deserializer,
   );
 
@@ -776,6 +802,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_existing_epub_chapter(
+    ExistingEpubChapter self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_existing_epub_inspect_result(
+    ExistingEpubInspectResult self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_f_64(double self, SseSerializer serializer);
 
   @protected
@@ -841,6 +879,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_epub_preview_chapter(
     List<EpubPreviewChapter> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_existing_epub_chapter(
+    List<ExistingEpubChapter> self,
     SseSerializer serializer,
   );
 
