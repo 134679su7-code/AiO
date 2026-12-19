@@ -777,9 +777,9 @@ pub fn list_pages(abs_path: &str, kind: &str) -> Result<Vec<ComicPageInfo>> {
         .collect())
 }
 
-pub fn read_page_bytes(abs_path: &str, kind: &str, page_index: u32) -> Result<Vec<u8>> {
+pub fn read_page_raw_bytes(abs_path: &str, kind: &str, page_index: u32) -> Result<Vec<u8>> {
     let path = Path::new(abs_path);
-    let raw = if kind == "cbz" {
+    if kind == "cbz" {
         let names = list_cbz_image_names_cached(path)?;
         let target = names
             .get(page_index as usize)
@@ -790,22 +790,26 @@ pub fn read_page_bytes(abs_path: &str, kind: &str, page_index: u32) -> Result<Ve
             let mut entry = archive.by_name(target)?;
             let mut buf = Vec::with_capacity(entry.size() as usize);
             entry.read_to_end(&mut buf)?;
-            buf
+            Ok(buf)
         } else {
             let file = File::open(path)?;
             let mut archive = ZipArchive::new(file)?;
             let mut entry = archive.by_name(target)?;
             let mut buf = Vec::with_capacity(entry.size() as usize);
             entry.read_to_end(&mut buf)?;
-            buf
+            Ok(buf)
         }
     } else {
         let paths = list_dir_image_paths(path)?;
         let target = paths
             .get(page_index as usize)
             .ok_or_else(|| anyhow!("Page {} out of range", page_index))?;
-        fs::read(target)?
-    };
+        Ok(fs::read(target)?)
+    }
+}
+
+pub fn read_page_bytes(abs_path: &str, kind: &str, page_index: u32) -> Result<Vec<u8>> {
+    let raw = read_page_raw_bytes(abs_path, kind, page_index)?;
     crate::core::avif::decode_avif_to_bmp_if_needed(raw)
 }
 

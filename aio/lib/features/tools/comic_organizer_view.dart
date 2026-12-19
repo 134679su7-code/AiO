@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/core/utils/chapter_title_formatter.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
@@ -463,28 +464,42 @@ class ComicOrganizerViewState extends State<ComicOrganizerView> {
   }
 
   void _renumberSequentially() {
+    int seq = 1;
     setState(() {
-      int seq = 1;
       for (final ch in _chapters) {
         if (ch.included) {
           ch.numberLabel = '$seq';
+          ch.title = formatSequentiallyRenumberedTitle(seq, ch.title);
           seq++;
         }
       }
     });
-    AioToast.show(context, '已按当前顺序重新编排话号 1..N', tone: AioToastTone.neutral);
+    AioToast.show(
+      context,
+      '已按当前顺序重编为 1..${seq - 1}（数字 + 标题）',
+      tone: AioToastTone.neutral,
+    );
   }
 
   String _previewOutputFilename(int activeSeq, int totalActive, String title) {
-    final clean = title.trim().isEmpty ? '第$activeSeq话' : title.trim();
+    final seqStr = '$activeSeq';
+    final clean = title.trim().isEmpty ? seqStr : title.trim();
     if (!_autoPrefixNumber) return '$clean.cbz';
     final pad = totalActive.toString().length.clamp(3, 6);
     final prefix = activeSeq.toString().padLeft(pad, '0');
+    if (clean == prefix || clean == seqStr) {
+      return '$prefix.cbz';
+    }
+    if (clean.startsWith('$seqStr ')) {
+      final rest = clean.substring(seqStr.length + 1).trim();
+      if (rest.isNotEmpty) {
+        return '$prefix - $rest.cbz';
+      }
+    }
     if (clean.startsWith('$prefix - ') ||
         clean.startsWith('$prefix-') ||
         clean.startsWith('${prefix}_') ||
-        clean.startsWith('$prefix ') ||
-        clean == prefix) {
+        clean.startsWith('$prefix ')) {
       return '$clean.cbz';
     }
     return '$prefix - $clean.cbz';
@@ -1382,7 +1397,7 @@ class ComicOrganizerViewState extends State<ComicOrganizerView> {
                 ),
                 TextButton(
                   onPressed: _building ? null : _renumberSequentially,
-                  child: const Text('重编话号'),
+                  child: const Text('按顺序重编'),
                 ),
                 Text(
                   '${activeChapters.length} 话${activePages > 0 ? ' · $activePages 页' : ''} · ${_fmtBytes(activeSize)}',
@@ -1470,6 +1485,7 @@ class ComicOrganizerViewState extends State<ComicOrganizerView> {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontWeight: FontWeight.w500,
+                              fontFeatures: kTabularFigures,
                               decoration: ch.included
                                   ? null
                                   : TextDecoration.lineThrough,

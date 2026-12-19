@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/services/native_pdf_service.dart';
 import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/core/utils/chapter_title_formatter.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/async_cover.dart';
 import 'package:aio/core/widgets/media_extra_dialogs.dart';
@@ -251,7 +252,7 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
       return ExtraPickEntry(
         id: ch.index.toString(),
         orderNumber: i + 1,
-        title: _convert(ch.title),
+        title: _convert(formatUnifiedChapterTitle(ch.title)),
         subtitle: _fmtChars(ch.charCount),
         otherGroupName: otherName,
       );
@@ -694,7 +695,10 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
           final matched = scopeChapters
               .where((c) =>
                   c.title.toLowerCase().contains(q) ||
-                  _convert(c.title).toLowerCase().contains(q))
+                  _convert(c.title).toLowerCase().contains(q) ||
+                  _convert(formatUnifiedChapterTitle(c.title))
+                      .toLowerCase()
+                      .contains(q))
               .toList();
           visibleChapters = _reverseToc ? matched.reversed.toList() : matched;
         }
@@ -1279,11 +1283,12 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                                 : null,
                             minLeadingWidth: 18,
                             title: Text(
-                              _convert(ch.title),
+                              _convert(formatUnifiedChapterTitle(ch.title)),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 fontSize: 14,
+                                fontFeatures: kTabularFigures,
                                 fontWeight: isCurrent
                                     ? FontWeight.w600
                                     : FontWeight.w400,

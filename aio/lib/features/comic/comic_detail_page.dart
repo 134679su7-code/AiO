@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/core/utils/chapter_title_formatter.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/async_cover.dart';
 import 'package:aio/core/widgets/media_extra_dialogs.dart';
@@ -231,7 +232,7 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
       return ExtraPickEntry(
         id: vol.id,
         orderNumber: i + 1,
-        title: vol.title,
+        title: formatUnifiedChapterTitle(vol.title),
         subtitle:
             volSize.isNotEmpty ? '${vol.pageCount} 页 · $volSize' : '${vol.pageCount} 页',
         otherGroupName: otherName,
@@ -370,7 +371,7 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
         title: const Text('仅删除这一话？'),
         content: Text(
           widget.appState.global.useLocalTrash
-              ? '将把《${s.title}》的「${vol.title}」移入本地回收站，其余章节不受影响（方便替换为正常文件）。'
+              ? '将把《${s.title}》的「${formatUnifiedChapterTitle(vol.title)}」移入本地回收站，其余章节不受影响（方便替换为正常文件）。'
               : '将永久删除「${vol.relPath}」，其余章节不受影响。',
         ),
         actions: [
@@ -395,7 +396,7 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
       if (deleted) {
         AioToast.show(
           context,
-          '已删除章节「${vol.title}」',
+          '已删除章节「${formatUnifiedChapterTitle(vol.title)}」',
           tone: AioToastTone.success,
         );
         if (_resolveLatest() == null) {
@@ -511,7 +512,11 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
           if (_chapterQuery.isNotEmpty) {
             final q = _chapterQuery.toLowerCase();
             list = list
-                .where((e) => e.volume.title.toLowerCase().contains(q))
+                .where((e) =>
+                    e.volume.title.toLowerCase().contains(q) ||
+                    formatUnifiedChapterTitle(e.volume.title)
+                        .toLowerCase()
+                        .contains(q))
                 .toList();
           }
           return _reverseChapters ? list.reversed.toList() : list;
@@ -670,7 +675,7 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                                     const SizedBox(height: 5),
                                     Text(
                                       currentVol != null
-                                          ? '已读 $pct% · ${currentVol.title} 第 ${progress.pageIndex + 1}/${progress.totalPages} 页'
+                                          ? '已读 $pct% · ${formatUnifiedChapterTitle(currentVol.title)} 第 ${progress.pageIndex + 1}/${progress.totalPages} 页'
                                           : '已读 $pct% · 第 ${progress.pageIndex + 1}/${progress.totalPages} 页',
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
@@ -1071,11 +1076,12 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                                   ),
                             minLeadingWidth: 20,
                             title: Text(
-                              vol.title,
+                              formatUnifiedChapterTitle(vol.title),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 fontSize: 14,
+                                fontFeatures: kTabularFigures,
                                 fontWeight: isCurrent
                                     ? FontWeight.w600
                                     : FontWeight.w400,

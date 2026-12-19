@@ -1,11 +1,13 @@
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/gestures.dart' show PointerDeviceKind, kPrimaryMouseButton;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
+import 'package:aio/core/widgets/desktop_drop_overlay.dart';
 import 'package:aio/features/sync/quick_drop_picker_sheet.dart';
 import 'package:aio/features/sync/quick_drop_platform.dart';
 import 'package:aio/features/sync/sync_controller.dart';
@@ -89,12 +91,28 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
   Set<String> _selectedDeviceIds = <String>{};
   final TextEditingController _textCtrl = TextEditingController();
   final FocusNode _textFocus = FocusNode();
+  final List<String> _stagedFilePaths = [];
+  bool _dropHovering = false;
+  DesktopDropModalInterceptor? _dropInterceptor;
   bool _sending = false;
 
   @override
   void initState() {
     super.initState();
     _tabIndex = widget.initialTab.clamp(0, 1);
+    if (Platform.isWindows) {
+      _dropInterceptor = DesktopDropModalInterceptor(
+        onDrop: _handleDroppedPathsIntoComposer,
+        onDraggingChanged: (dragging) {
+          if (mounted && _dropHovering != dragging) {
+            setState(() => _dropHovering = dragging);
+          }
+        },
+        overlayTitle: '松手添加到 AiO 互传',
+        overlaySubtitle: '文件将直接加入互传发送框，选好目标设备后点发送即可',
+      );
+      DesktopDropHost.pushModalInterceptor(_dropInterceptor!);
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         widget.sync.refreshDropHistoryNow();
@@ -104,9 +122,128 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
 
   @override
   void dispose() {
+    if (_dropInterceptor != null) {
+      DesktopDropHost.popModalInterceptor(_dropInterceptor!);
+      _dropInterceptor = null;
+    }
     _textCtrl.dispose();
     _textFocus.dispose();
     super.dispose();
+  }
+
+  bool _handleDroppedPathsIntoComposer(List<String> paths) {
+    if (!mounted) return false;
+    final regularFiles = paths
+        .map((p) => p.trim())
+        .where((p) => p.isNotEmpty && File(p).existsSync())
+        .toList();
+    if (regularFiles.isEmpty) {
+      AioToast.show(
+        context,
+        '暂不支持直接互传文件夹，请拖入文件或图片',
+        tone: AioToastTone.warning,
+      );
+      return true;
+    }
+    final existingLower = _stagedFilePaths.map((e) => e.toLowerCase()).toSet();
+    final newlyAdded = <String>[];
+    for (final p in regularFiles) {
+      if (existingLower.add(p.toLowerCase())) {
+        newlyAdded.add(p);
+      }
+    }
+    setState(() {
+      _tabIndex = 0;
+      _dropHovering = false;
+      _stagedFilePaths.addAll(newlyAdded);
+    });
+    AioToast.show(
+      context,
+      newlyAdded.isEmpty
+          ? '所选文件已在互传发送框中'
+          : (newlyAdded.length == 1
+              ? '已添加到互传框：${quickDropFileName(newlyAdded.first)}'
+              : '已添加 ${newlyAdded.length} 个文件到互传框，点发送即可传输'),
+      tone: AioToastTone.success,
+      duration: const Duration(milliseconds: 2200),
+    );
+    return true;
+  }
+
+  Future<void> _submitComposer() async {
+    if (_sending) return;
+    final rawText = _textCtrl.text;
+    final hasText = rawText.trim().isNotEmpty;
+    final hasFiles = _stagedFilePaths.isNotEmpty;
+    if (!hasText && !hasFiles) return;
+
+    // Preserve local-only Vault unlock trigger when only `::passphrase` is entered
+    if (hasText && !hasFiles) {
+      await _sendText(rawText);
+      return;
+    }
+
+    if (!widget.sync.isEnabled || widget.sync.otherDevices.isEmpty) {
+      if (mounted) {
+        AioToast.show(
+          context,
+          !widget.sync.isEnabled
+              ? '当前处于离线模式，连接云端后可互传给其他设备'
+              : '请先配对第二台设备后再发送互传内容',
+          tone: AioToastTone.warning,
+          duration: const Duration(milliseconds: 2200),
+        );
+      }
+      return;
+    }
+
+    final filesToSend = List<String>.from(_stagedFilePaths);
+    final targets = _resolvedTargetIds();
+    setState(() => _sending = true);
+    try {
+      if (hasText) {
+        await widget.sync.sendDropText(
+          targetDeviceIds: targets,
+          text: rawText,
+        );
+        _textCtrl.clear();
+      }
+      if (filesToSend.isNotEmpty) {
+        await widget.sync.sendDropFiles(
+          targetDeviceIds: targets,
+          absPaths: filesToSend,
+        );
+        if (mounted) {
+          setState(() => _stagedFilePaths.clear());
+        } else {
+          _stagedFilePaths.clear();
+        }
+      }
+      if (mounted) {
+        final msg = filesToSend.isNotEmpty && hasText
+            ? '已发送文字与 ${filesToSend.length} 个文件'
+            : (filesToSend.length == 1
+                ? '已加入互传队列'
+                : '已加入 ${filesToSend.length} 个互传文件');
+        AioToast.show(
+          context,
+          msg,
+          tone: AioToastTone.success,
+          duration: const Duration(milliseconds: 1800),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        AioToast.show(
+          context,
+          e.toString().replaceFirst('Exception: ', ''),
+          tone: AioToastTone.error,
+          duration: const Duration(milliseconds: 2800),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
   }
 
   IconData _categoryIcon(String cat) {
@@ -921,7 +1058,9 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
           const SizedBox(height: 14),
           Center(
             child: Text(
-              '接收的文件保存在 Library/Inbox/，不混入书架',
+              Platform.isWindows
+                  ? '接收的文件保存在 Library/Inbox/，可按住文件卡片直接拖出到桌面复制'
+                  : '接收的文件保存在 Library/Inbox/，不混入书架',
               style: TextStyle(
                 fontSize: 11.5,
                 color: scheme.onSurfaceVariant.withValues(alpha: 0.78),
@@ -937,25 +1076,60 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
     ColorScheme scheme, {
     required bool canNetworkDrop,
   }) {
-    return Container(
+    final canSend =
+        !_sending && (_textCtrl.text.trim().isNotEmpty || _stagedFilePaths.isNotEmpty);
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 140),
       padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
       decoration: BoxDecoration(
-        color: scheme.surface,
+        color: _dropHovering
+            ? scheme.primary.withValues(alpha: 0.08)
+            : scheme.surface,
         borderRadius: BorderRadius.circular(16),
         border: Border.all(
-          color: scheme.outlineVariant.withValues(alpha: 0.75),
+          width: _dropHovering ? 1.8 : 1.0,
+          color: _dropHovering
+              ? scheme.primary
+              : scheme.outlineVariant.withValues(alpha: 0.75),
         ),
       ),
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (_dropHovering)
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: BoxDecoration(
+                color: scheme.primary.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.file_download_outlined, size: 16, color: scheme.primary),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '松手将文件添加到此处，即可互传给目标设备',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: scheme.primary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           Focus(
             onKeyEvent: (_, event) {
               if (Platform.isWindows &&
                   event is KeyDownEvent &&
                   event.logicalKey == LogicalKeyboardKey.enter &&
                   !HardwareKeyboard.instance.isShiftPressed) {
-                if (_textCtrl.text.trim().isNotEmpty) {
-                  _sendText(_textCtrl.text);
+                if (_textCtrl.text.trim().isNotEmpty || _stagedFilePaths.isNotEmpty) {
+                  _submitComposer();
                   return KeyEventResult.handled;
                 }
               }
@@ -973,7 +1147,9 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
                 isDense: true,
                 border: InputBorder.none,
                 contentPadding: const EdgeInsets.symmetric(vertical: 4),
-                hintText: '输入文字、链接发给其他设备…',
+                hintText: Platform.isWindows
+                    ? '输入文字、链接，或直接拖入文件到这里发送…'
+                    : '输入文字、链接发给其他设备…',
                 hintStyle: TextStyle(
                   fontSize: 13.5,
                   color: scheme.onSurfaceVariant.withValues(alpha: 0.65),
@@ -981,6 +1157,17 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
               ),
             ),
           ),
+          if (_stagedFilePaths.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (var idx = 0; idx < _stagedFilePaths.length; idx++)
+                  _buildStagedFilePill(scheme, _stagedFilePaths[idx], idx),
+              ],
+            ),
+          ],
           const SizedBox(height: 8),
           Row(
             children: [
@@ -1008,9 +1195,7 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
                     borderRadius: BorderRadius.circular(10),
                   ),
                 ),
-                onPressed: (_sending || _textCtrl.text.trim().isEmpty)
-                    ? null
-                    : () => _sendText(_textCtrl.text),
+                onPressed: canSend ? _submitComposer : null,
                 icon: _sending
                     ? const SizedBox(
                         width: 14,
@@ -1021,9 +1206,71 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
                         ),
                       )
                     : const Icon(Icons.send_rounded, size: 15),
-                label: const Text('发送', style: TextStyle(fontSize: 12.5)),
+                label: Text(
+                  _stagedFilePaths.isNotEmpty
+                      ? '发送 (${_stagedFilePaths.length})'
+                      : '发送',
+                  style: const TextStyle(fontSize: 12.5),
+                ),
               ),
             ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStagedFilePill(ColorScheme scheme, String path, int index) {
+    final isImg = isQuickDropImagePath(path);
+    final name = quickDropFileName(path);
+    int? sizeBytes;
+    try {
+      sizeBytes = File(path).lengthSync();
+    } catch (_) {}
+    final sizeLabel = sizeBytes != null ? ' · ${formatDropBytes(sizeBytes)}' : '';
+    return Container(
+      constraints: const BoxConstraints(maxWidth: 240),
+      padding: const EdgeInsets.fromLTRB(8, 4, 4, 4),
+      decoration: BoxDecoration(
+        color: scheme.primary.withValues(alpha: 0.1),
+        borderRadius: BorderRadius.circular(9),
+        border: Border.all(color: scheme.primary.withValues(alpha: 0.28)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            isImg ? Icons.image_outlined : Icons.insert_drive_file_outlined,
+            size: 14,
+            color: scheme.primary,
+          ),
+          const SizedBox(width: 5),
+          Flexible(
+            child: Text(
+              '$name$sizeLabel',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w500,
+                color: scheme.onSurface,
+              ),
+            ),
+          ),
+          const SizedBox(width: 2),
+          InkWell(
+            borderRadius: BorderRadius.circular(99),
+            onTap: _sending
+                ? null
+                : () => setState(() => _stagedFilePaths.removeAt(index)),
+            child: Padding(
+              padding: const EdgeInsets.all(2),
+              child: Icon(
+                Icons.close_rounded,
+                size: 14,
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
           ),
         ],
       ),
@@ -1226,7 +1473,13 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
             ? File(localPath)
             : null);
 
-    return Container(
+    final canWindowsDragOut = Platform.isWindows &&
+        isCompleted &&
+        item.kind != 'text' &&
+        hasLocalPath &&
+        !isLocalDeleted;
+
+    final card = Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: scheme.surface,
@@ -1291,14 +1544,31 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
                         ),
                       ),
                     const SizedBox(height: 3),
-                    Text(
-                      detailLine,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        color: isFailed ? scheme.error : scheme.onSurfaceVariant,
-                      ),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            detailLine,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: isFailed ? scheme.error : scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                        if (canWindowsDragOut) ...[
+                          const SizedBox(width: 4),
+                          Tooltip(
+                            message: '按住卡片可直接拖出到桌面或其他软件复制',
+                            child: Icon(
+                              Icons.drag_indicator_rounded,
+                              size: 14,
+                              color: scheme.onSurfaceVariant.withValues(alpha: 0.55),
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                   ],
                 ),
@@ -1474,6 +1744,22 @@ class _SyncQueueSheetState extends State<SyncQueueSheet> {
           ],
         ],
       ),
+    );
+
+    if (!canWindowsDragOut) return card;
+
+    return _WindowsDraggableDropCard(
+      onTriggerDragOut: () {
+        final exists = widget.sync.verifyDropFileExistsOrMarkDeleted(item);
+        if (!exists) {
+          if (mounted) {
+            AioToast.show(context, '原文件已删除，已更新记录状态', tone: AioToastTone.warning);
+          }
+          return;
+        }
+        QuickDropPlatform.startFileDrag(localPath);
+      },
+      child: card,
     );
   }
 
@@ -1999,6 +2285,68 @@ class _QuickDropImageViewerPage extends StatelessWidget {
               ),
             ),
         ],
+      ),
+    );
+  }
+}
+
+/// WeChat-style Windows drag-out wrapper for completed local Quick Drop file cards:
+/// holding the primary mouse button and dragging >= 8px starts a native OLE
+/// `DoDragDrop(DROPEFFECT_COPY)` so users can drop the file straight onto the
+/// Windows Desktop, File Explorer, or chat apps while keeping normal clicks intact.
+class _WindowsDraggableDropCard extends StatefulWidget {
+  final VoidCallback onTriggerDragOut;
+  final Widget child;
+
+  const _WindowsDraggableDropCard({
+    required this.onTriggerDragOut,
+    required this.child,
+  });
+
+  @override
+  State<_WindowsDraggableDropCard> createState() =>
+      _WindowsDraggableDropCardState();
+}
+
+class _WindowsDraggableDropCardState extends State<_WindowsDraggableDropCard> {
+  static const double _kDragThresholdPx = 8.0;
+  Offset? _downPos;
+  bool _dragTriggered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.grab,
+      child: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: (e) {
+          if (e.kind == PointerDeviceKind.mouse &&
+              (e.buttons & kPrimaryMouseButton) != 0) {
+            _downPos = e.position;
+            _dragTriggered = false;
+          }
+        },
+        onPointerMove: (e) {
+          if (_downPos == null || _dragTriggered) return;
+          if ((e.buttons & kPrimaryMouseButton) == 0) {
+            _downPos = null;
+            return;
+          }
+          if ((e.position - _downPos!).distance >= _kDragThresholdPx) {
+            _dragTriggered = true;
+            _downPos = null;
+            widget.onTriggerDragOut();
+          }
+        },
+        onPointerUp: (_) {
+          _downPos = null;
+          _dragTriggered = false;
+        },
+        onPointerCancel: (_) {
+          _downPos = null;
+          _dragTriggered = false;
+        },
+        child: widget.child,
       ),
     );
   }

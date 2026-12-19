@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
+import 'package:aio/core/utils/chapter_title_formatter.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/features/novel/novel_session_cache.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
@@ -502,12 +503,13 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
         }
         _pasteRegexError = res.regexError;
         _applyInferredMetaIfEmpty(res);
-        final startIdx = _stitchedChapters.length;
         for (var i = 0; i < res.chapters.length; i++) {
           final ch = res.chapters[i];
           final title = ch.title.trim().isEmpty
-              ? '第 ${startIdx + i + 1} 章'
-              : ch.title.trim();
+              ? nextSequentialChapterNumber(
+                  _stitchedChapters.map((c) => c.title).toList(),
+                )
+              : formatUnifiedChapterTitle(ch.title);
           _stitchedChapters.add(
             _StitchedChapter(
               id: 'st_${++_stitchedIdSeq}',
@@ -559,8 +561,12 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
       if (!mounted || res.chapters.isEmpty) return;
 
       final ch = res.chapters.first;
-      final nextNum = _stitchedChapters.length + 1;
-      final title = ch.title.trim().isEmpty ? '第 $nextNum 章' : ch.title.trim();
+      final nextNum = nextSequentialChapterNumber(
+        _stitchedChapters.map((c) => c.title).toList(),
+      );
+      final title = ch.title.trim().isEmpty
+          ? nextNum
+          : formatUnifiedChapterTitle(ch.title);
 
       setState(() {
         _inputMode = _EpubInputMode.paste;
@@ -579,7 +585,7 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
 
       AioToast.show(
         context,
-        '已追加第 $nextNum 章「$title」（${ch.charCount} 字）',
+        '已追加章节「$title」（${ch.charCount} 字）',
         tone: AioToastTone.success,
       );
     } catch (e) {
@@ -636,8 +642,10 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
               _StitchedChapter(
                 id: 'app_${++_stitchedIdSeq}',
                 title: ch.title.trim().isEmpty
-                    ? '第 ${_stitchedChapters.length + 1} 章'
-                    : ch.title.trim(),
+                    ? nextSequentialChapterNumber(
+                        _stitchedChapters.map((c) => c.title).toList(),
+                      )
+                    : formatUnifiedChapterTitle(ch.title),
                 body: ch.body,
               ),
             );
@@ -658,7 +666,10 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
 
   Future<void> _openChapterEditor({_StitchedChapter? editing}) async {
     final isNew = editing == null;
-    final initialTitle = editing?.title ?? '第 ${_stitchedChapters.length + 1} 章';
+    final initialTitle = editing?.title ??
+        nextSequentialChapterNumber(
+          _stitchedChapters.map((c) => c.title).toList(),
+        );
     final initialBody = editing?.body ?? '';
     final hasOrigImages = editing?.hasOriginalImages == true &&
         editing?.bodyModified == false;
@@ -700,7 +711,9 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
             _StitchedChapter(
               id: 'st_${++_stitchedIdSeq}',
               title: res!.title.isEmpty
-                  ? '第 ${_stitchedChapters.length + 1} 章'
+                  ? nextSequentialChapterNumber(
+                      _stitchedChapters.map((c) => c.title).toList(),
+                    )
                   : res.title,
               body: res.body,
             ),
@@ -907,6 +920,45 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
       newlyExcluded > 0
           ? '已取消勾选 $newlyExcluded 个极短章节（<50字）'
           : '没有发现新的极短章节（<50字）',
+      tone: AioToastTone.neutral,
+    );
+  }
+
+  void _renumberFileChaptersSequentially() {
+    final preview = _preview;
+    if (preview == null || preview.chapters.isEmpty) return;
+    int seq = 1;
+    setState(() {
+      for (final ch in preview.chapters) {
+        if (_excludedIndices.contains(ch.index)) continue;
+        final current = _titleOverrides[ch.index] ?? ch.title;
+        final next = formatSequentiallyRenumberedTitle(seq++, current);
+        if (next == ch.title) {
+          _titleOverrides.remove(ch.index);
+        } else {
+          _titleOverrides[ch.index] = next;
+        }
+      }
+    });
+    AioToast.show(
+      context,
+      '已按当前顺序重编为 1..${seq - 1}（数字 + 标题）',
+      tone: AioToastTone.neutral,
+    );
+  }
+
+  void _renumberStitchedChaptersSequentially() {
+    if (_stitchedChapters.isEmpty) return;
+    int seq = 1;
+    setState(() {
+      for (final ch in _stitchedChapters) {
+        if (!ch.included) continue;
+        ch.title = formatSequentiallyRenumberedTitle(seq++, ch.title);
+      }
+    });
+    AioToast.show(
+      context,
+      '已按当前顺序重编为 1..${seq - 1}（数字 + 标题）',
       tone: AioToastTone.neutral,
     );
   }
@@ -1976,6 +2028,13 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
                   icon: const Icon(Icons.edit_note_rounded, size: 18),
                   label: const Text('手动输入'),
                 ),
+                if (_stitchedChapters.isNotEmpty)
+                  TextButton(
+                    onPressed: _building
+                        ? null
+                        : _renumberStitchedChaptersSequentially,
+                    child: const Text('按顺序重编'),
+                  ),
                 if (_stitchedChapters.length >= 2)
                   TextButton(
                     onPressed: _building ? null : _excludeShortStitchedChapters,
@@ -2087,6 +2146,7 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
                                     fontWeight: FontWeight.w500,
+                                    fontFeatures: kTabularFigures,
                                     decoration: ch.included
                                         ? null
                                         : TextDecoration.lineThrough,
@@ -2290,6 +2350,10 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
                     ? null
                     : () => setState(() => _excludedIndices.clear()),
                 child: const Text('全选'),
+              ),
+              TextButton(
+                onPressed: _building ? null : _renumberFileChaptersSequentially,
+                child: const Text('按顺序重编'),
               ),
               TextButton(
                 onPressed: _building ? null : _excludeShortFileChapters,

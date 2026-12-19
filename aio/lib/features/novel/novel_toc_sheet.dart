@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
+import 'package:aio/core/utils/chapter_title_formatter.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
 
@@ -536,11 +537,14 @@ class _NovelTocSheetState extends State<NovelTocSheet> {
                                           : null,
                                       minLeadingWidth: 18,
                                       title: Text(
-                                        widget.convertText(ch.title),
+                                        widget.convertText(
+                                          formatUnifiedChapterTitle(ch.title),
+                                        ),
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(
                                           fontSize: 14,
+                                          fontFeatures: kTabularFigures,
                                           fontWeight: isCurrent
                                               ? FontWeight.w600
                                               : FontWeight.w400,

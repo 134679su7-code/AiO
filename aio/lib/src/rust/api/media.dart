@@ -206,6 +206,16 @@ Future<Uint8List> readComicPage({
   pageIndex: pageIndex,
 );
 
+Future<Uint8List> readComicPageRaw({
+  required String absPath,
+  required String kind,
+  required int pageIndex,
+}) => RustLib.instance.api.crateApiMediaReadComicPageRaw(
+  absPath: absPath,
+  kind: kind,
+  pageIndex: pageIndex,
+);
+
 Future<Uint8List?> readComicCover({
   required String absPath,
   required String kind,

@@ -128,7 +128,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('添加此章'));
     await tester.pumpAndSettle();
-    expect(find.text('第 1 章'), findsOneWidget);
+    expect(find.text('1'), findsOneWidget);
     expect(find.text('1 / 1 章'), findsOneWidget);
 
     // Return to hub
@@ -192,7 +192,7 @@ void main() {
       await tester.tap(find.text('添加'));
       await tester.pumpAndSettle();
       expect(find.text('章节 (1)'), findsOneWidget);
-      expect(find.text('第 1 章'), findsOneWidget);
+      expect(find.text('1'), findsOneWidget);
 
       // Switch to metadata/output tab cleanly
       await tester.tap(find.text('信息与输出'));

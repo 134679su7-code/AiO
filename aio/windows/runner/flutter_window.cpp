@@ -14,9 +14,11 @@
 #include <dwmapi.h>
 #include <flutter/standard_method_codec.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <windowsx.h>
 
 #include <atomic>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <vector>
@@ -162,6 +164,113 @@ constexpr UINT_PTR kAioKeySubclassId = 0xA105;
 constexpr UINT kWmNetworkChanged = WM_APP + 109;
 constexpr UINT kWmPdfResult = WM_APP + 110;
 constexpr UINT kWmFramePacerTick = WM_APP + 111;
+constexpr UINT kWmStartFileDrag = WM_APP + 112;
+
+bool CopyRgbaImageToClipboard(HWND owner, int width, int height,
+                              const std::vector<uint8_t>& rgba) {
+  if (width <= 0 || height <= 0) return false;
+  const size_t pixel_count =
+      static_cast<size_t>(width) * static_cast<size_t>(height);
+  if (pixel_count == 0 || rgba.size() != pixel_count * 4) return false;
+  const size_t dib_size = sizeof(BITMAPINFOHEADER) + pixel_count * 4;
+  HGLOBAL hmem = ::GlobalAlloc(GMEM_MOVEABLE, dib_size);
+  if (!hmem) return false;
+
+  auto* dst = static_cast<uint8_t*>(::GlobalLock(hmem));
+  if (!dst) {
+    ::GlobalFree(hmem);
+    return false;
+  }
+
+  BITMAPINFOHEADER bih{};
+  bih.biSize = sizeof(BITMAPINFOHEADER);
+  bih.biWidth = width;
+  bih.biHeight = height;  // positive => standard bottom-up DIB
+  bih.biPlanes = 1;
+  bih.biBitCount = 32;
+  bih.biCompression = BI_RGB;
+  bih.biSizeImage = static_cast<DWORD>(pixel_count * 4);
+  std::memcpy(dst, &bih, sizeof(BITMAPINFOHEADER));
+
+  uint8_t* pixels = dst + sizeof(BITMAPINFOHEADER);
+  const size_t row_bytes = static_cast<size_t>(width) * 4;
+  for (int y = 0; y < height; ++y) {
+    const uint8_t* src_row = rgba.data() + static_cast<size_t>(height - 1 - y) * row_bytes;
+    uint8_t* dst_row = pixels + static_cast<size_t>(y) * row_bytes;
+    for (int x = 0; x < width; ++x) {
+      const uint8_t r = src_row[x * 4 + 0];
+      const uint8_t g = src_row[x * 4 + 1];
+      const uint8_t b = src_row[x * 4 + 2];
+      const uint8_t a = src_row[x * 4 + 3];
+      if (a == 255) {
+        dst_row[x * 4 + 0] = b;
+        dst_row[x * 4 + 1] = g;
+        dst_row[x * 4 + 2] = r;
+        dst_row[x * 4 + 3] = 255;
+      } else {
+        const uint32_t inv = 255u - a;
+        dst_row[x * 4 + 0] = static_cast<uint8_t>((b * a + 255u * inv) / 255u);
+        dst_row[x * 4 + 1] = static_cast<uint8_t>((g * a + 255u * inv) / 255u);
+        dst_row[x * 4 + 2] = static_cast<uint8_t>((r * a + 255u * inv) / 255u);
+        dst_row[x * 4 + 3] = 255;
+      }
+    }
+  }
+  ::GlobalUnlock(hmem);
+
+  if (!::OpenClipboard(owner)) {
+    ::GlobalFree(hmem);
+    return false;
+  }
+  ::EmptyClipboard();
+  HANDLE set_ok = ::SetClipboardData(CF_DIB, hmem);
+  ::CloseClipboard();
+  if (!set_ok) {
+    ::GlobalFree(hmem);
+    return false;
+  }
+  return true;
+}
+
+class AioDropSource : public IDropSource {
+ public:
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
+                                           void** ppvObject) override {
+    if (!ppvObject) return E_POINTER;
+    if (riid == IID_IUnknown || riid == IID_IDropSource) {
+      *ppvObject = static_cast<IDropSource*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppvObject = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_count_; }
+
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG count = --ref_count_;
+    if (count == 0) {
+      delete this;
+    }
+    return count;
+  }
+
+  HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL fEscapePressed,
+                                              DWORD grfKeyState) override {
+    if (fEscapePressed) return DRAGDROP_S_CANCEL;
+    if ((grfKeyState & MK_LBUTTON) == 0) return DRAGDROP_S_DROP;
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD dwEffect) override {
+    (void)dwEffect;
+    return DRAGDROP_S_USEDEFAULTCURSORS;
+  }
+
+ private:
+  std::atomic<ULONG> ref_count_{1};
+};
 
 void WINAPI OnIpInterfaceChanged(PVOID caller_context,
                                  PMIB_IPINTERFACE_ROW row,
@@ -261,11 +370,14 @@ LRESULT CALLBACK FlutterViewKeySubclassProc(HWND hwnd, UINT msg,
 
 class AioDropTarget : public IDropTarget {
  public:
-  explicit AioDropTarget(
-      flutter::MethodChannel<flutter::EncodableValue>* channel)
-      : channel_(channel) {}
+  AioDropTarget(flutter::MethodChannel<flutter::EncodableValue>* channel,
+                std::atomic<bool>* outgoing_drag_active)
+      : channel_(channel), outgoing_drag_active_(outgoing_drag_active) {}
 
-  void DetachChannel() { channel_ = nullptr; }
+  void DetachChannel() {
+    channel_ = nullptr;
+    outgoing_drag_active_ = nullptr;
+  }
 
   // IUnknown
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
@@ -295,6 +407,12 @@ class AioDropTarget : public IDropTarget {
                                       POINTL pt, DWORD* pdwEffect) override {
     (void)grfKeyState;
     (void)pt;
+    if (outgoing_drag_active_ &&
+        outgoing_drag_active_->load(std::memory_order_acquire)) {
+      has_files_ = false;
+      if (pdwEffect) *pdwEffect = DROPEFFECT_NONE;
+      return S_OK;
+    }
     has_files_ = HasHDrop(pDataObj);
     if (pdwEffect) {
       *pdwEffect = has_files_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
@@ -309,6 +427,11 @@ class AioDropTarget : public IDropTarget {
                                      DWORD* pdwEffect) override {
     (void)grfKeyState;
     (void)pt;
+    if (outgoing_drag_active_ &&
+        outgoing_drag_active_->load(std::memory_order_acquire)) {
+      if (pdwEffect) *pdwEffect = DROPEFFECT_NONE;
+      return S_OK;
+    }
     if (pdwEffect) {
       *pdwEffect = has_files_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
     }
@@ -330,6 +453,10 @@ class AioDropTarget : public IDropTarget {
     has_files_ = false;
     if (pdwEffect) {
       *pdwEffect = DROPEFFECT_NONE;
+    }
+    if (outgoing_drag_active_ &&
+        outgoing_drag_active_->load(std::memory_order_acquire)) {
+      return S_OK;
     }
     if (!pDataObj || !channel_) return S_OK;
 
@@ -372,6 +499,7 @@ class AioDropTarget : public IDropTarget {
 
   std::atomic<ULONG> ref_count_{1};
   flutter::MethodChannel<flutter::EncodableValue>* channel_;
+  std::atomic<bool>* outgoing_drag_active_ = nullptr;
   bool has_files_ = false;
 };
 
@@ -544,7 +672,7 @@ bool FlutterWindow::OnCreate() {
           flutter_controller_->engine()->messenger(),
           "com.aio.media.aio/desktop_drop",
           &flutter::StandardMethodCodec::GetInstance());
-  drop_target_ = new AioDropTarget(drop_channel_.get());
+  drop_target_ = new AioDropTarget(drop_channel_.get(), &outgoing_drag_active_);
   drop_target_hwnd_ = view_hwnd;
   ::RegisterDragDrop(drop_target_hwnd_, drop_target_);
 
@@ -732,6 +860,58 @@ bool FlutterWindow::OnCreate() {
           }
         } else if (call.method_name() == "clearVaultSession") {
           result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "copyRgbaImageToClipboard") {
+          bool ok = false;
+          if (const auto* args =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            int width = 0;
+            int height = 0;
+            const std::vector<uint8_t>* rgba = nullptr;
+            auto it_w = args->find(flutter::EncodableValue("width"));
+            if (it_w != args->end()) {
+              if (const auto* v32 = std::get_if<int32_t>(&it_w->second)) {
+                width = *v32;
+              } else if (const auto* v64 = std::get_if<int64_t>(&it_w->second)) {
+                width = static_cast<int>(*v64);
+              }
+            }
+            auto it_h = args->find(flutter::EncodableValue("height"));
+            if (it_h != args->end()) {
+              if (const auto* v32 = std::get_if<int32_t>(&it_h->second)) {
+                height = *v32;
+              } else if (const auto* v64 = std::get_if<int64_t>(&it_h->second)) {
+                height = static_cast<int>(*v64);
+              }
+            }
+            auto it_b = args->find(flutter::EncodableValue("rgba"));
+            if (it_b != args->end()) {
+              rgba = std::get_if<std::vector<uint8_t>>(&it_b->second);
+            }
+            if (rgba != nullptr) {
+              ok = CopyRgbaImageToClipboard(GetHandle(), width, height, *rgba);
+            }
+          }
+          result->Success(flutter::EncodableValue(ok));
+        } else if (call.method_name() == "startFileDrag") {
+          bool scheduled = false;
+          if (!outgoing_drag_active_.load(std::memory_order_acquire)) {
+            if (const auto* path_utf8 =
+                    std::get_if<std::string>(call.arguments())) {
+              std::wstring wpath = Utf8ToWide(*path_utf8);
+              for (auto& ch : wpath) {
+                if (ch == L'/') ch = L'\\';
+              }
+              if (!wpath.empty() &&
+                  ::GetFileAttributesW(wpath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                pending_drag_file_path_ = std::move(wpath);
+                if (HWND top = GetHandle()) {
+                  ::PostMessageW(top, kWmStartFileDrag, 0, 0);
+                  scheduled = true;
+                }
+              }
+            }
+          }
+          result->Success(flutter::EncodableValue(scheduled));
         } else {
           result->NotImplemented();
         }
@@ -1041,6 +1221,54 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
               "framePacerTick",
               std::make_unique<flutter::EncodableValue>(now_us));
         }
+      }
+      return 0;
+    }
+    case kWmStartFileDrag: {
+      std::wstring path = std::move(pending_drag_file_path_);
+      pending_drag_file_path_.clear();
+      if (path.empty() || outgoing_drag_active_.load(std::memory_order_acquire)) {
+        return 0;
+      }
+      if ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
+        return 0;
+      }
+      PIDLIST_ABSOLUTE pidl = nullptr;
+      if (SUCCEEDED(::SHParseDisplayName(path.c_str(), nullptr, &pidl, 0,
+                                         nullptr)) &&
+          pidl != nullptr) {
+        IShellFolder* folder = nullptr;
+        PCUITEMID_CHILD child = nullptr;
+        if (SUCCEEDED(::SHBindToParent(pidl, IID_IShellFolder,
+                                       reinterpret_cast<void**>(&folder),
+                                       &child)) &&
+            folder != nullptr) {
+          IDataObject* data_obj = nullptr;
+          if (SUCCEEDED(folder->GetUIObjectOf(
+                  hwnd, 1, &child, IID_IDataObject, nullptr,
+                  reinterpret_cast<void**>(&data_obj))) &&
+              data_obj != nullptr) {
+            auto* drop_source = new AioDropSource();
+            outgoing_drag_active_.store(true, std::memory_order_release);
+            ::ReleaseCapture();
+            DWORD effect = DROPEFFECT_NONE;
+            ::DoDragDrop(data_obj, drop_source, DROPEFFECT_COPY, &effect);
+            outgoing_drag_active_.store(false, std::memory_order_release);
+            drop_source->Release();
+            data_obj->Release();
+
+            // Notify Flutter view that mouse button was released during native drag loop
+            if (drop_target_hwnd_ && ::IsWindow(drop_target_hwnd_)) {
+              POINT pt{};
+              ::GetCursorPos(&pt);
+              ::ScreenToClient(drop_target_hwnd_, &pt);
+              ::PostMessageW(drop_target_hwnd_, WM_LBUTTONUP, 0,
+                             MAKELPARAM(pt.x, pt.y));
+            }
+          }
+          folder->Release();
+        }
+        ::CoTaskMemFree(pidl);
       }
       return 0;
     }

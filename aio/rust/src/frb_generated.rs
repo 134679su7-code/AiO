@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1147621894;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1205694968;
 
 // Section: executor
 
@@ -1242,6 +1242,47 @@ fn wire__crate__api__media__read_comic_page_impl(
                 transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
                     (move || {
                         let output_ok = crate::api::media::read_comic_page(
+                            api_abs_path,
+                            api_kind,
+                            api_page_index,
+                        )?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__media__read_comic_page_raw_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "read_comic_page_raw",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_abs_path = <String>::sse_decode(&mut deserializer);
+            let api_kind = <String>::sse_decode(&mut deserializer);
+            let api_page_index = <u32>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok = crate::api::media::read_comic_page_raw(
                             api_abs_path,
                             api_kind,
                             api_page_index,
@@ -4688,108 +4729,109 @@ fn pde_ffi_dispatcher_primary_impl(
         }
         31 => wire__crate__api__media__read_comic_cover_impl(port, ptr, rust_vec_len, data_len),
         32 => wire__crate__api__media__read_comic_page_impl(port, ptr, rust_vec_len, data_len),
-        33 => {
+        33 => wire__crate__api__media__read_comic_page_raw_impl(port, ptr, rust_vec_len, data_len),
+        34 => {
             wire__crate__api__media__read_track_raw_lyrics_impl(port, ptr, rust_vec_len, data_len)
         }
-        34 => wire__crate__api__media__restore_trash_item_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__media__scan_library_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__media__search_novel_chapter_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__media__search_novel_text_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__sync__sync_drop_cancel_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__sync__sync_drop_send_files_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__sync__sync_drop_send_text_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__sync__sync_emit_delete_impl(port, ptr, rust_vec_len, data_len),
-        51 => {
+        35 => wire__crate__api__media__restore_trash_item_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__media__scan_library_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__media__search_novel_chapter_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__media__search_novel_text_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__sync__sync_drop_cancel_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__sync__sync_drop_send_files_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__sync__sync_drop_send_text_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__sync__sync_emit_delete_impl(port, ptr, rust_vec_len, data_len),
+        52 => {
             wire__crate__api__sync__sync_push_global_state_impl(port, ptr, rust_vec_len, data_len)
         }
-        52 => wire__crate__api__sync__sync_remove_device_impl(port, ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__sync__sync_start_impl(port, ptr, rust_vec_len, data_len),
-        54 => wire__crate__api__sync__sync_status_snapshot_default_impl(
+        53 => wire__crate__api__sync__sync_remove_device_impl(port, ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__sync__sync_start_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__sync__sync_status_snapshot_default_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        55 => wire__crate__api__sync__sync_stop_impl(port, ptr, rust_vec_len, data_len),
-        56 => wire__crate__api__sync__sync_test_server_impl(port, ptr, rust_vec_len, data_len),
-        58 => {
+        56 => wire__crate__api__sync__sync_stop_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__sync__sync_test_server_impl(port, ptr, rust_vec_len, data_len),
+        59 => {
             wire__crate__api__sync__sync_update_device_name_impl(port, ptr, rust_vec_len, data_len)
         }
-        59 => wire__crate__api__sync__sync_vault_drop_send_impl(port, ptr, rust_vec_len, data_len),
-        60 => wire__crate__api__media__update_comic_series_metadata_impl(
+        60 => wire__crate__api__sync__sync_vault_drop_send_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__media__update_comic_series_metadata_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        61 => wire__crate__api__media__update_epub_metadata_impl(port, ptr, rust_vec_len, data_len),
-        62 => {
+        62 => wire__crate__api__media__update_epub_metadata_impl(port, ptr, rust_vec_len, data_len),
+        63 => {
             wire__crate__api__media__update_music_metadata_impl(port, ptr, rust_vec_len, data_len)
         }
-        63 => {
+        64 => {
             wire__crate__api__vault__vault_change_passphrase_impl(port, ptr, rust_vec_len, data_len)
         }
-        64 => wire__crate__api__vault__vault_delete_item_impl(port, ptr, rust_vec_len, data_len),
-        65 => wire__crate__api__vault__vault_destroy_impl(port, ptr, rust_vec_len, data_len),
-        66 => wire__crate__api__vault__vault_drain_sealed_inbox_impl(
+        65 => wire__crate__api__vault__vault_delete_item_impl(port, ptr, rust_vec_len, data_len),
+        66 => wire__crate__api__vault__vault_destroy_impl(port, ptr, rust_vec_len, data_len),
+        67 => wire__crate__api__vault__vault_drain_sealed_inbox_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        67 => wire__crate__api__vault__vault_export_item_to_public_impl(
+        68 => wire__crate__api__vault__vault_export_item_to_public_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        68 => wire__crate__api__vault__vault_get_stream_url_impl(port, ptr, rust_vec_len, data_len),
-        69 => wire__crate__api__vault__vault_import_paths_impl(port, ptr, rust_vec_len, data_len),
-        70 => wire__crate__api__vault__vault_is_configured_impl(port, ptr, rust_vec_len, data_len),
-        71 => wire__crate__api__vault__vault_is_unlocked_impl(port, ptr, rust_vec_len, data_len),
-        72 => wire__crate__api__vault__vault_lock_impl(port, ptr, rust_vec_len, data_len),
-        73 => wire__crate__api__vault__vault_materialize_temp_pdf_impl(
+        69 => wire__crate__api__vault__vault_get_stream_url_impl(port, ptr, rust_vec_len, data_len),
+        70 => wire__crate__api__vault__vault_import_paths_impl(port, ptr, rust_vec_len, data_len),
+        71 => wire__crate__api__vault__vault_is_configured_impl(port, ptr, rust_vec_len, data_len),
+        72 => wire__crate__api__vault__vault_is_unlocked_impl(port, ptr, rust_vec_len, data_len),
+        73 => wire__crate__api__vault__vault_lock_impl(port, ptr, rust_vec_len, data_len),
+        74 => wire__crate__api__vault__vault_materialize_temp_pdf_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        74 => {
+        75 => {
             wire__crate__api__vault__vault_read_state_json_impl(port, ptr, rust_vec_len, data_len)
         }
-        75 => wire__crate__api__vault__vault_scan_library_impl(port, ptr, rust_vec_len, data_len),
-        76 => wire__crate__api__vault__vault_setup_impl(port, ptr, rust_vec_len, data_len),
-        77 => wire__crate__api__vault__vault_unlock_with_passphrase_impl(
+        76 => wire__crate__api__vault__vault_scan_library_impl(port, ptr, rust_vec_len, data_len),
+        77 => wire__crate__api__vault__vault_setup_impl(port, ptr, rust_vec_len, data_len),
+        78 => wire__crate__api__vault__vault_unlock_with_passphrase_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        78 => wire__crate__api__vault__vault_unlock_with_raw_key_impl(
+        79 => wire__crate__api__vault__vault_unlock_with_raw_key_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        79 => wire__crate__api__vault__vault_update_comic_metadata_impl(
+        80 => wire__crate__api__vault__vault_update_comic_metadata_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        80 => wire__crate__api__vault__vault_update_epub_metadata_impl(
+        81 => wire__crate__api__vault__vault_update_epub_metadata_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        81 => wire__crate__api__vault__vault_update_music_metadata_impl(
+        82 => wire__crate__api__vault__vault_update_music_metadata_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        82 => {
+        83 => {
             wire__crate__api__vault__vault_write_state_json_impl(port, ptr, rust_vec_len, data_len)
         }
         _ => unreachable!(),
@@ -4805,16 +4847,16 @@ fn pde_ffi_dispatcher_sync_impl(
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
         7 => wire__crate__api__media__convert_chinese_script_impl(ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__sync__sync_build_pairing_uri_impl(ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__sync__sync_clear_completed_impl(ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__sync__sync_derive_auth_token_impl(ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__sync__sync_drop_clear_history_impl(ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__sync__sync_generate_family_key_impl(ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__sync__sync_get_status_impl(ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__sync__sync_load_drop_history_impl(ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__sync__sync_network_changed_impl(ptr, rust_vec_len, data_len),
-        50 => wire__crate__api__sync__sync_parse_pairing_uri_impl(ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__sync__sync_trigger_now_impl(ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__sync__sync_build_pairing_uri_impl(ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__sync__sync_clear_completed_impl(ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__sync__sync_derive_auth_token_impl(ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__sync__sync_drop_clear_history_impl(ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__sync__sync_generate_family_key_impl(ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__sync__sync_get_status_impl(ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__sync__sync_load_drop_history_impl(ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__sync__sync_network_changed_impl(ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__sync__sync_parse_pairing_uri_impl(ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__sync__sync_trigger_now_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }

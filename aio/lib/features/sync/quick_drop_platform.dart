@@ -21,6 +21,7 @@ class QuickDropIncomingShare {
 /// - Windows: opens received files with the default app or reveals them selected in File Explorer.
 class QuickDropPlatform {
   static const _channel = MethodChannel('com.aio.media.aio/share_drop');
+  static const _chromeChannel = MethodChannel('com.aio.media.aio/window_chrome');
   static void Function(QuickDropIncomingShare)? _onShare;
 
   static Future<void> init(
@@ -98,6 +99,58 @@ class QuickDropPlatform {
   static Future<void> saveImageToGallery(String absPath) async {
     if (!Platform.isAndroid) return;
     await _channel.invokeMethod<bool>('saveImageToGallery', absPath);
+  }
+
+  /// Writes untouched raw image bytes directly into Android MediaStore gallery
+  /// (`Pictures/AiO/<fileName>`) without creating plaintext temporary files or transcoding.
+  static Future<void> saveImageBytesToGallery(
+    Uint8List bytes, {
+    required String fileName,
+  }) async {
+    if (!Platform.isAndroid || bytes.isEmpty) return;
+    await _channel.invokeMethod<bool>('saveImageBytesToGallery', {
+      'bytes': bytes,
+      'fileName': fileName,
+    });
+  }
+
+  /// Copies an RGBA8888 decoded bitmap directly to the Windows clipboard as standard `CF_DIB`.
+  static Future<bool> copyRgbaImageToClipboard({
+    required int width,
+    required int height,
+    required Uint8List rgba,
+  }) async {
+    if (!Platform.isWindows || width <= 0 || height <= 0 || rgba.isEmpty) {
+      return false;
+    }
+    try {
+      final ok = await _chromeChannel.invokeMethod<bool>(
+        'copyRgbaImageToClipboard',
+        {
+          'width': width,
+          'height': height,
+          'rgba': rgba,
+        },
+      );
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Initiates a native Windows OLE `DoDragDrop` (`DROPEFFECT_COPY`) for a local file so
+  /// users can drag files out of AiO directly onto the Desktop, Explorer, WeChat, etc.
+  static Future<bool> startFileDrag(String absPath) async {
+    if (!Platform.isWindows || absPath.trim().isEmpty) return false;
+    try {
+      final ok = await _chromeChannel.invokeMethod<bool>(
+        'startFileDrag',
+        absPath.trim(),
+      );
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
   }
 
   static Future<void> shareFile(String absPath) async {

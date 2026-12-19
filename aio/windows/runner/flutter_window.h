@@ -55,6 +55,8 @@ class FlutterWindow : public Win32Window {
   bool lyrics_user_enabled_ = false;
   HWND drop_target_hwnd_ = nullptr;
   AioDropTarget* drop_target_ = nullptr;
+  std::atomic<bool> outgoing_drag_active_{false};
+  std::wstring pending_drag_file_path_;
   std::unique_ptr<AioKeyPatchState> key_patch_state_;
   bool key_subclass_installed_ = false;
   HANDLE net_notify_handle_ = nullptr;

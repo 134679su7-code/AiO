@@ -598,6 +598,25 @@ class MainActivity : AudioServiceActivity() {
                         }
                     }
                 }
+                "saveImageBytesToGallery" -> {
+                    val args = call.arguments as? Map<*, *>
+                    val bytes = args?.get("bytes") as? ByteArray
+                    val fileName = (args?.get("fileName") as? String)?.trim() ?: ""
+                    if (bytes == null || bytes.isEmpty() || fileName.isEmpty()) {
+                        result.error("BAD_ARG", "图片数据或文件名为空", null)
+                        return@setMethodCallHandler
+                    }
+                    shareExecutor.execute {
+                        try {
+                            saveImageBytesToGallery(bytes, fileName)
+                            mainHandler.post { result.success(true) }
+                        } catch (e: Exception) {
+                            mainHandler.post {
+                                result.error("SAVE_ERR", e.message ?: "保存到相册失败", null)
+                            }
+                        }
+                    }
+                }
                 "openFileWithSystem" -> {
                     val path = (call.arguments as? String)?.trim() ?: ""
                     if (path.isEmpty()) {
@@ -753,7 +772,9 @@ class MainActivity : AudioServiceActivity() {
             "jpg", "jpeg" -> "image/jpeg"
             "png" -> "image/png"
             "webp" -> "image/webp"
+            "avif" -> "image/avif"
             "gif" -> "image/gif"
+            "bmp" -> "image/bmp"
             "pdf" -> "application/pdf"
             "txt" -> "text/plain"
             "apk" -> "application/vnd.android.package-archive"
@@ -800,6 +821,46 @@ class MainActivity : AudioServiceActivity() {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         startActivity(chooser)
+    }
+
+    private fun saveImageBytesToGallery(bytes: ByteArray, fileName: String) {
+        val safeName = fileName.replace(Regex("""[\\/:*?"<>|\r\n]+"""), "_").trim().ifEmpty { "comic_page.jpg" }
+        val mime = detectMimeType(File(safeName)).let { if (it.startsWith("image/")) it else "image/jpeg" }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, safeName)
+                put(MediaStore.Images.Media.MIME_TYPE, mime)
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/AiO")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("无法写入系统相册")
+            try {
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(bytes)
+                } ?: throw IllegalStateException("无法打开相册输出流")
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+            } catch (e: Exception) {
+                contentResolver.delete(uri, null, null)
+                throw e
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val picsDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                "AiO"
+            ).apply { mkdirs() }
+            val dest = File(picsDir, safeName)
+            dest.writeBytes(bytes)
+            MediaScannerConnection.scanFile(
+                applicationContext,
+                arrayOf(dest.absolutePath),
+                arrayOf(mime),
+                null
+            )
+        }
     }
 
     private fun saveImageFileToGallery(file: File) {

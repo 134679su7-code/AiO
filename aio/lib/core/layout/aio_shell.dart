@@ -317,6 +317,11 @@ class _AioShellState extends State<AioShell>
         msg = '收到来自 ${item.fromDeviceName} 的文件：${item.title}';
         icon = Icons.insert_drive_file_outlined;
     }
+    final localPath = item.localPath?.trim();
+    final revealDirectlyOnWindows = Platform.isWindows &&
+        item.kind != 'text' &&
+        localPath != null &&
+        localPath.isNotEmpty;
     AioToast.show(
       context,
       msg,
@@ -324,7 +329,24 @@ class _AioShellState extends State<AioShell>
       icon: icon,
       actionLabel: '查看',
       duration: const Duration(milliseconds: 3600),
-      onTap: () {
+      onTap: () async {
+        if (!mounted) return;
+        if (revealDirectlyOnWindows) {
+          final exists = widget.sync.verifyDropFileExistsOrMarkDeleted(item);
+          if (exists) {
+            try {
+              await QuickDropPlatform.revealInFolder(localPath);
+              return;
+            } catch (_) {}
+          } else {
+            AioToast.show(
+              context,
+              '原文件已删除，已更新记录状态',
+              tone: AioToastTone.warning,
+            );
+            return;
+          }
+        }
         if (mounted) _openSyncQueue(initialTab: 0);
       },
     );

@@ -12,6 +12,23 @@ import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
 
+/// High-priority drop interceptor registered by open modal sheets (e.g., `SyncQueueSheet`
+/// or `QuickDropPickerSheet`) so dragging files while a modal is visible routes into the
+/// active modal instead of falling through to the background library importer.
+class DesktopDropModalInterceptor {
+  final bool Function(List<String> paths) onDrop;
+  final ValueChanged<bool>? onDraggingChanged;
+  final String? overlayTitle;
+  final String? overlaySubtitle;
+
+  const DesktopDropModalInterceptor({
+    required this.onDrop,
+    this.onDraggingChanged,
+    this.overlayTitle,
+    this.overlaySubtitle,
+  });
+}
+
 /// Listens for native Windows OLE drag-and-drop events and handles smart media import
 /// as well as instant AiO 互传 for arbitrary non-library files.
 /// On non-Windows platforms this widget is a zero-cost transparent pass-through.
@@ -24,6 +41,25 @@ class DesktopDropHost extends StatefulWidget {
   final String? customDropTitle;
   final String? customDropSubtitle;
   final Widget child;
+
+  static final List<DesktopDropModalInterceptor> _modalInterceptors = [];
+
+  static DesktopDropModalInterceptor? get activeModalInterceptor =>
+      _modalInterceptors.isEmpty ? null : _modalInterceptors.last;
+
+  static void pushModalInterceptor(DesktopDropModalInterceptor interceptor) {
+    _modalInterceptors.remove(interceptor);
+    _modalInterceptors.add(interceptor);
+  }
+
+  static void popModalInterceptor(DesktopDropModalInterceptor interceptor) {
+    final wasTop = _modalInterceptors.isNotEmpty &&
+        identical(_modalInterceptors.last, interceptor);
+    _modalInterceptors.remove(interceptor);
+    if (wasTop) {
+      interceptor.onDraggingChanged?.call(false);
+    }
+  }
 
   const DesktopDropHost({
     super.key,
@@ -64,12 +100,16 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
 
   Future<void> _handleNativeDrop(MethodCall call) async {
     if (!mounted) return;
+    final modal = DesktopDropHost.activeModalInterceptor;
     switch (call.method) {
       case 'dragEnter':
+        modal?.onDraggingChanged?.call(true);
         setState(() => _dragging = true);
       case 'dragLeave':
+        modal?.onDraggingChanged?.call(false);
         setState(() => _dragging = false);
       case 'drop':
+        modal?.onDraggingChanged?.call(false);
         setState(() => _dragging = false);
         final raw = call.arguments as List<dynamic>? ?? const [];
         final paths = raw.map((e) => e.toString()).where((s) => s.isNotEmpty).toList();
@@ -80,6 +120,11 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
   }
 
   Future<void> _processDrop(List<String> paths) async {
+    final modal = DesktopDropHost.activeModalInterceptor;
+    if (modal != null) {
+      modal.onDrop(paths);
+      return;
+    }
     if (_importing) return;
     final interceptor = widget.onInterceptDrop;
     if (interceptor != null) {
@@ -511,7 +556,8 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
     if (!Platform.isWindows) return widget.child;
     final scheme = Theme.of(context).colorScheme;
     final hasRoot = widget.appState.device.libraryRootPath.isNotEmpty;
-    final inVault = widget.appState.isVaultUnlocked;
+    final modal = DesktopDropHost.activeModalInterceptor;
+    final inVault = modal == null && widget.appState.isVaultUnlocked;
     final accent = inVault ? const Color(0xFFFF9F0A) : const Color(0xFF0A84FF);
 
     return Stack(
@@ -558,7 +604,8 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
                                 ? (inVault
                                     ? '正在加密写入本机隐私空间…'
                                     : '正在整理归位到本地目录…')
-                                : (widget.customDropTitle ??
+                                : (modal?.overlayTitle ??
+                                    widget.customDropTitle ??
                                     (inVault
                                         ? '松手加密导入本机隐私空间'
                                         : (hasRoot
@@ -575,7 +622,8 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
                                 ? (inVault
                                     ? '不经过公开书库，绝不触发跨端同步'
                                     : '原文件结构保持开放透明')
-                                : (widget.customDropSubtitle ??
+                                : (modal?.overlaySubtitle ??
+                                    widget.customDropSubtitle ??
                                     (inVault
                                         ? '自动加密保存图书 / 漫画 / 音乐 · 仅本机可见，不参与同步'
                                         : '自动识别音乐 / 图书 / 漫画入库 · 其他文件自动唤起 AiO 互传')),

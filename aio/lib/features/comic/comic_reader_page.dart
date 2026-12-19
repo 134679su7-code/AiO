@@ -2,7 +2,9 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -11,12 +13,14 @@ import 'package:material_ui/material_ui.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/theme/window_chrome.dart';
+import 'package:aio/core/utils/chapter_title_formatter.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/desktop_edge_turn_arrows.dart';
 import 'package:aio/features/comic/comic_detail_page.dart';
 import 'package:aio/features/comic/comic_image_header.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/music/reader_music_strip.dart';
+import 'package:aio/features/sync/quick_drop_platform.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
 
@@ -1073,7 +1077,10 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     final targetPage = jumpToEnd && pages.isNotEmpty ? pages.length - 1 : 0;
     await _jumpToVolumeAndPage(prevVol, pageIdx: targetPage);
     if (mounted && prevVol < vols.length) {
-      AioToast.show(context, '已切换至：${vols[prevVol].title}');
+      AioToast.show(
+        context,
+        '已切换至：${formatUnifiedChapterTitle(vols[prevVol].title)}',
+      );
     }
   }
 
@@ -1089,7 +1096,10 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     final nextVol = _volumeIndex + 1;
     await _jumpToVolumeAndPage(nextVol, pageIdx: 0);
     if (mounted && nextVol < vols.length) {
-      AioToast.show(context, '已切换至：${vols[nextVol].title}');
+      AioToast.show(
+        context,
+        '已切换至：${formatUnifiedChapterTitle(vols[nextVol].title)}',
+      );
     }
   }
 
@@ -1493,8 +1503,13 @@ class _ComicReaderPageState extends State<ComicReaderPage>
               ? indexed
               : indexed
                   .where(
-                    (e) =>
-                        e.$2.title.toLowerCase().contains(query.toLowerCase()),
+                    (e) {
+                      final q = query.toLowerCase();
+                      return e.$2.title.toLowerCase().contains(q) ||
+                          formatUnifiedChapterTitle(e.$2.title)
+                              .toLowerCase()
+                              .contains(q);
+                    },
                   )
                   .toList();
           if (reverse) filtered = filtered.reversed.toList();
@@ -1648,11 +1663,12 @@ class _ComicReaderPageState extends State<ComicReaderPage>
                                     : null,
                                 minLeadingWidth: 18,
                                 title: Text(
-                                  v.title,
+                                  formatUnifiedChapterTitle(v.title),
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
                                     fontSize: 14,
+                                    fontFeatures: kTabularFigures,
                                     fontWeight: isActiveReading
                                         ? FontWeight.w600
                                         : FontWeight.w400,
@@ -1698,6 +1714,390 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     );
   }
 
+  // --- Per-Page Image Save & Copy (Untouched Original Format) ---
+
+  static String _detectImageExt(String? pageName, Uint8List bytes) {
+    if (pageName != null && pageName.isNotEmpty) {
+      final dot = pageName.lastIndexOf('.');
+      if (dot >= 0 && dot + 1 < pageName.length) {
+        final rawExt = pageName.substring(dot + 1).toLowerCase();
+        switch (rawExt) {
+          case 'jpeg':
+          case 'jpg':
+            return 'jpg';
+          case 'png':
+          case 'webp':
+          case 'avif':
+          case 'gif':
+          case 'bmp':
+            return rawExt;
+        }
+      }
+    }
+    if (bytes.length >= 4 &&
+        bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47) {
+      return 'png';
+    }
+    if (bytes.length >= 3 &&
+        bytes[0] == 0xFF &&
+        bytes[1] == 0xD8 &&
+        bytes[2] == 0xFF) {
+      return 'jpg';
+    }
+    if (bytes.length >= 12 &&
+        bytes[0] == 0x52 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x46 &&
+        bytes[8] == 0x57 &&
+        bytes[9] == 0x45 &&
+        bytes[10] == 0x42 &&
+        bytes[11] == 0x50) {
+      return 'webp';
+    }
+    if (bytes.length >= 12 &&
+        bytes[4] == 0x66 &&
+        bytes[5] == 0x74 &&
+        bytes[6] == 0x79 &&
+        bytes[7] == 0x70) {
+      final brand = String.fromCharCodes(bytes.sublist(8, 12));
+      if (brand == 'avif' || brand == 'avis' || brand == 'mif1') {
+        return 'avif';
+      }
+    }
+    if (bytes.length >= 4 &&
+        bytes[0] == 0x47 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x38) {
+      return 'gif';
+    }
+    if (bytes.length >= 2 && bytes[0] == 0x42 && bytes[1] == 0x4D) {
+      return 'bmp';
+    }
+    return 'jpg';
+  }
+
+  static String _mimeForImageExt(String ext) {
+    switch (ext) {
+      case 'png':
+        return 'image/png';
+      case 'webp':
+        return 'image/webp';
+      case 'avif':
+        return 'image/avif';
+      case 'gif':
+        return 'image/gif';
+      case 'bmp':
+        return 'image/bmp';
+      default:
+        return 'image/jpeg';
+    }
+  }
+
+  static String _sanitizeFilePart(String raw) {
+    final cleaned = raw
+        .trim()
+        .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F]+'), '_')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .replaceAll(RegExp(r'^[\.\s_]+|[\.\s_]+$'), '');
+    if (cleaned.length > 48) return cleaned.substring(0, 48).trim();
+    return cleaned;
+  }
+
+  String _suggestPageFileName(int volIdx, int pageIdx, String ext) {
+    final vols = _activeVolumes;
+    final seriesPart = _sanitizeFilePart(_series.title);
+    final volPart = (volIdx >= 0 && volIdx < vols.length)
+        ? _sanitizeFilePart(formatUnifiedChapterTitle(vols[volIdx].title))
+        : '';
+    final pageStr = 'P${(pageIdx + 1).toString().padLeft(3, '0')}';
+    final parts = <String>[
+      if (seriesPart.isNotEmpty) seriesPart,
+      if (volPart.isNotEmpty && volPart != seriesPart) volPart,
+      pageStr,
+    ];
+    final base = parts.isEmpty ? 'AiO_$pageStr' : parts.join('_');
+    return '$base.$ext';
+  }
+
+  Future<(Uint8List rawBytes, String ext, String fileName)?> _loadRawPageData(
+    int volIdx,
+    int pageIdx,
+  ) async {
+    final vols = _activeVolumes;
+    if (volIdx < 0 || volIdx >= vols.length) return null;
+    final vol = vols[volIdx];
+    final raw = await rust.readComicPageRaw(
+      absPath: vol.absPath,
+      kind: vol.kind,
+      pageIndex: pageIdx,
+    );
+    final pages = _volumePages[vol.id];
+    final pageName =
+        (pages != null && pageIdx >= 0 && pageIdx < pages.length)
+            ? pages[pageIdx].name
+            : null;
+    final ext = _detectImageExt(pageName, raw);
+    final fileName = _suggestPageFileName(volIdx, pageIdx, ext);
+    return (raw, ext, fileName);
+  }
+
+  Future<void> _saveComicPageAsWindows(int volIdx, int pageIdx) async {
+    try {
+      final loaded = await _loadRawPageData(volIdx, pageIdx);
+      if (loaded == null || !mounted) return;
+      final (raw, ext, fileName) = loaded;
+      final savedUri = await FilePicker.saveFile(
+        fileName: fileName,
+        bytes: raw,
+        mimeType: _mimeForImageExt(ext),
+        dialogTitle: '另存为原图',
+      );
+      if (!mounted || savedUri == null) return;
+      final localPath = savedUri.scheme == 'file' ? savedUri.toFilePath() : null;
+      AioToast.show(
+        context,
+        '已保存原图（${ext.toUpperCase()}）',
+        tone: AioToastTone.success,
+        actionLabel: localPath != null ? '查看' : null,
+        onTap: localPath != null
+            ? () => QuickDropPlatform.revealInFolder(localPath)
+            : null,
+      );
+    } catch (e) {
+      if (mounted) {
+        AioToast.show(context, '保存失败：$e', tone: AioToastTone.error);
+      }
+    }
+  }
+
+  Future<void> _copyComicPageToClipboardWindows(int volIdx, int pageIdx) async {
+    ui.Codec? codec;
+    ui.Image? image;
+    try {
+      final vols = _activeVolumes;
+      if (volIdx < 0 || volIdx >= vols.length) return;
+      final vol = vols[volIdx];
+      final key = _pageKey(volIdx, pageIdx);
+      final displayBytes = _pageBytesCache[key] ??
+          await rust.readComicPage(
+            absPath: vol.absPath,
+            kind: vol.kind,
+            pageIndex: pageIdx,
+          );
+      codec = await ui.instantiateImageCodec(displayBytes);
+      final frame = await codec.getNextFrame();
+      image = frame.image;
+      final rgba = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      if (rgba == null) {
+        throw StateError('无法解码图片像素数据');
+      }
+      final ok = await QuickDropPlatform.copyRgbaImageToClipboard(
+        width: image.width,
+        height: image.height,
+        rgba: rgba.buffer.asUint8List(
+          rgba.offsetInBytes,
+          rgba.lengthInBytes,
+        ),
+      );
+      if (!mounted) return;
+      if (ok) {
+        AioToast.show(
+          context,
+          '已复制本张图片到剪贴板',
+          tone: AioToastTone.success,
+          duration: const Duration(milliseconds: 1600),
+        );
+      } else {
+        AioToast.show(context, '复制到剪贴板失败', tone: AioToastTone.error);
+      }
+    } catch (e) {
+      if (mounted) {
+        AioToast.show(context, '复制失败：$e', tone: AioToastTone.error);
+      }
+    } finally {
+      image?.dispose();
+      codec?.dispose();
+    }
+  }
+
+  Future<void> _saveComicPageOriginalAndroid(int volIdx, int pageIdx) async {
+    try {
+      final loaded = await _loadRawPageData(volIdx, pageIdx);
+      if (loaded == null || !mounted) return;
+      final (raw, ext, fileName) = loaded;
+      await QuickDropPlatform.saveImageBytesToGallery(
+        raw,
+        fileName: fileName,
+      );
+      if (!mounted) return;
+      AioToast.show(
+        context,
+        '已保存原图到相册（Pictures/AiO · ${ext.toUpperCase()}）',
+        tone: AioToastTone.success,
+      );
+    } catch (e) {
+      if (mounted) {
+        AioToast.show(context, '保存到相册失败：$e', tone: AioToastTone.error);
+      }
+    }
+  }
+
+  Future<void> _showDesktopPageContextMenu(
+    int volIdx,
+    int pageIdx,
+    Offset globalPos,
+  ) async {
+    final overlay =
+        Overlay.of(context).context.findRenderObject() as RenderBox?;
+    final size = overlay?.size ?? MediaQuery.sizeOf(context);
+    final action = await showMenu<String>(
+      context: context,
+      color: const Color(0xFF1B1E28),
+      elevation: 10,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: const BorderSide(color: _kComicHudBorder),
+      ),
+      position: RelativeRect.fromLTRB(
+        globalPos.dx,
+        globalPos.dy,
+        math.max(0.0, size.width - globalPos.dx),
+        math.max(0.0, size.height - globalPos.dy),
+      ),
+      items: const [
+        PopupMenuItem<String>(
+          value: 'save_as',
+          height: 40,
+          child: Row(
+            children: [
+              Icon(Icons.save_alt_rounded, size: 17, color: Colors.white),
+              SizedBox(width: 10),
+              Text(
+                '另存为…',
+                style: TextStyle(color: Colors.white, fontSize: 13.5),
+              ),
+            ],
+          ),
+        ),
+        PopupMenuItem<String>(
+          value: 'copy',
+          height: 40,
+          child: Row(
+            children: [
+              Icon(Icons.copy_rounded, size: 17, color: Colors.white),
+              SizedBox(width: 10),
+              Text(
+                '复制本张',
+                style: TextStyle(color: Colors.white, fontSize: 13.5),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+    if (!mounted || action == null) return;
+    if (action == 'save_as') {
+      await _saveComicPageAsWindows(volIdx, pageIdx);
+    } else if (action == 'copy') {
+      await _copyComicPageToClipboardWindows(volIdx, pageIdx);
+    }
+  }
+
+  Future<void> _showMobilePageActionSheet(int volIdx, int pageIdx) async {
+    HapticFeedback.mediumImpact();
+    final vols = _activeVolumes;
+    final volTitle = (volIdx >= 0 && volIdx < vols.length)
+        ? formatUnifiedChapterTitle(vols[volIdx].title)
+        : '';
+    final chosen = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: const Color(0xFF15171F),
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        volTitle.isNotEmpty
+                            ? '$volTitle · 第 ${pageIdx + 1} 页'
+                            : '第 ${pageIdx + 1} 页',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white60,
+                          fontSize: 12.5,
+                          fontFeatures: kTabularFigures,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              ListTile(
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                leading: const Icon(
+                  Icons.download_rounded,
+                  color: Colors.white,
+                ),
+                title: const Text(
+                  '保存原图到相册',
+                  style: TextStyle(color: Colors.white, fontSize: 15),
+                ),
+                subtitle: const Text(
+                  '保持原格式无损保存到 Pictures/AiO',
+                  style: TextStyle(color: Colors.white54, fontSize: 12),
+                ),
+                onTap: () => Navigator.pop(ctx, 'save_gallery'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (Platform.isAndroid) {
+      WindowChrome.setImmersive(true);
+    }
+    if (!mounted || chosen != 'save_gallery') return;
+    await _saveComicPageOriginalAndroid(volIdx, pageIdx);
+  }
+
+  Widget _wrapPageImageGestures({
+    required int volIdx,
+    required int pageIdx,
+    required Widget child,
+  }) {
+    if (Platform.isWindows) {
+      return GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onSecondaryTapUp: (d) =>
+            _showDesktopPageContextMenu(volIdx, pageIdx, d.globalPosition),
+        child: child,
+      );
+    }
+    if (Platform.isAndroid) {
+      return GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onLongPress: () => _showMobilePageActionSheet(volIdx, pageIdx),
+        child: child,
+      );
+    }
+    return child;
+  }
+
   // --- Page Image Widgets ---
 
   Widget _buildWebtoonPageWidget(int volIdx, int pageIdx, double colW) {
@@ -1718,13 +2118,17 @@ class _ComicReaderPageState extends State<ComicReaderPage>
           width: colW,
           height: estH,
           child: bytes != null
-              ? Image.memory(
-                  bytes,
-                  width: colW,
-                  height: estH,
-                  fit: BoxFit.fill,
-                  gaplessPlayback: true,
-                  filterQuality: FilterQuality.medium,
+              ? _wrapPageImageGestures(
+                  volIdx: volIdx,
+                  pageIdx: pageIdx,
+                  child: Image.memory(
+                    bytes,
+                    width: colW,
+                    height: estH,
+                    fit: BoxFit.fill,
+                    gaplessPlayback: true,
+                    filterQuality: FilterQuality.medium,
+                  ),
                 )
               : failed
                   ? Container(
@@ -1812,12 +2216,13 @@ class _ComicReaderPageState extends State<ComicReaderPage>
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 10),
                 child: Text(
-                  '${vol.title} · ${vol.pageCount}页',
+                  '${formatUnifiedChapterTitle(vol.title)} · ${vol.pageCount}页',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
                     color: Colors.white54,
                     fontSize: 11.5,
+                    fontFeatures: kTabularFigures,
                     fontWeight: FontWeight.w500,
                     letterSpacing: 0.2,
                   ),
@@ -1956,7 +2361,6 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
       onTapUp: (d) => _handleReaderTap(d, contentSize),
-      onSecondaryTapUp: (_) => _toggleHud(),
       onDoubleTapDown: (d) => _doubleTapLocalPos = d.localPosition,
       onDoubleTap: () => _handleDoubleTapZoom(
         _webtoonZoomCtrl,
@@ -2051,11 +2455,15 @@ class _ComicReaderPageState extends State<ComicReaderPage>
         ),
       );
     }
-    return Image.memory(
-      bytes,
-      fit: BoxFit.contain,
-      gaplessPlayback: true,
-      filterQuality: FilterQuality.medium,
+    return _wrapPageImageGestures(
+      volIdx: volIdx,
+      pageIdx: pageIdx,
+      child: Image.memory(
+        bytes,
+        fit: BoxFit.contain,
+        gaplessPlayback: true,
+        filterQuality: FilterQuality.medium,
+      ),
     );
   }
 
@@ -2066,7 +2474,6 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
       onTapUp: (d) => _handleReaderTap(d, contentSize),
-      onSecondaryTapUp: (_) => _toggleHud(),
       child: NotificationListener<ScrollNotification>(
         onNotification: (n) {
           if (_pagedScale > 1.03 || count == 0) return false;
@@ -2189,11 +2596,12 @@ class _ComicReaderPageState extends State<ComicReaderPage>
             child: Text(
               () {
                 final extraName = _activeExtraGroupName;
+                final volDisplay = formatUnifiedChapterTitle(_volume.title);
                 if (extraName != null) {
-                  return '番外 · $extraName · ${_volume.title}';
+                  return '番外 · $extraName · $volDisplay';
                 }
                 return _series.volumes.length > 1
-                    ? '${_series.title} · ${_volume.title}'
+                    ? '${_series.title} · $volDisplay'
                     : _series.title;
               }(),
               maxLines: 1,
@@ -2303,13 +2711,14 @@ class _ComicReaderPageState extends State<ComicReaderPage>
                       ),
                       Text(
                         _activeExtraGroupName != null
-                            ? '番外 · $_activeExtraGroupName · ${_volume.title}'
-                            : _volume.title,
+                            ? '番外 · $_activeExtraGroupName · ${formatUnifiedChapterTitle(_volume.title)}'
+                            : formatUnifiedChapterTitle(_volume.title),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
                           color: Colors.white60,
                           fontSize: 11.5,
+                          fontFeatures: kTabularFigures,
                         ),
                       ),
                     ],

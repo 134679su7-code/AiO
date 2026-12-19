@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/widgets/aio_toast.dart';
+import 'package:aio/core/widgets/desktop_drop_overlay.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/src/rust/api/sync.dart';
 
@@ -218,25 +219,70 @@ class QuickDropPickerSheet extends StatefulWidget {
 class _QuickDropPickerSheetState extends State<QuickDropPickerSheet> {
   Set<String> _selectedIds = <String>{};
   bool _sending = false;
-  late final List<String> _validFiles;
-  late final int _totalFileBytes;
+  late List<String> _validFiles;
+  int _totalFileBytes = 0;
+  DesktopDropModalInterceptor? _dropInterceptor;
 
   @override
   void initState() {
     super.initState();
-    final files = <String>[];
-    var total = 0;
-    for (final p in widget.filePaths) {
+    _validFiles = <String>[];
+    _appendValidPaths(widget.filePaths);
+    if (Platform.isWindows) {
+      _dropInterceptor = DesktopDropModalInterceptor(
+        onDrop: _handleMoreDroppedPaths,
+        overlayTitle: '松手继续添加到本次互传',
+        overlaySubtitle: '可一次连续拖入多个文件或图片后统一发送',
+      );
+      DesktopDropHost.pushModalInterceptor(_dropInterceptor!);
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_dropInterceptor != null) {
+      DesktopDropHost.popModalInterceptor(_dropInterceptor!);
+      _dropInterceptor = null;
+    }
+    super.dispose();
+  }
+
+  int _appendValidPaths(List<String> incoming) {
+    final seen = _validFiles.map((e) => e.toLowerCase()).toSet();
+    int added = 0;
+    for (final raw in incoming) {
+      final p = raw.trim();
+      if (p.isEmpty || !seen.add(p.toLowerCase())) continue;
       final f = File(p);
       if (f.existsSync()) {
-        files.add(p);
+        _validFiles.add(p);
+        added++;
         try {
-          total += f.lengthSync();
+          _totalFileBytes += f.lengthSync();
         } catch (_) {}
       }
     }
-    _validFiles = files;
-    _totalFileBytes = total;
+    return added;
+  }
+
+  bool _handleMoreDroppedPaths(List<String> paths) {
+    if (!mounted) return false;
+    final added = _appendValidPaths(paths);
+    if (added == 0) {
+      AioToast.show(
+        context,
+        '未发现可追加的新文件（暂不支持直接互传文件夹）',
+        tone: AioToastTone.warning,
+      );
+      return true;
+    }
+    setState(() {});
+    AioToast.show(
+      context,
+      '已追加 $added 个文件到本次互传',
+      tone: AioToastTone.success,
+    );
+    return true;
   }
 
   bool get _hasText =>

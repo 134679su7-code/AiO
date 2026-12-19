@@ -120,6 +120,335 @@ fn strip_invalid_xml_chars(input: &str) -> String {
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// High-Precision Unified Chapter / Episode Title Normalizer (`数字 标题名` / `数字`)
+// Mirrors `aio/lib/core/utils/chapter_title_formatter.dart` 1:1.
+// ---------------------------------------------------------------------------
+
+struct ParsedUnifiedTitle {
+    volume_prefix: Option<String>,
+    number: Option<String>,
+    title: String,
+}
+
+impl ParsedUnifiedTitle {
+    fn format(&self) -> String {
+        let Some(ref num) = self.number else {
+            return self.title.clone();
+        };
+        if num.is_empty() {
+            return self.title.clone();
+        }
+        let prefix = match self.volume_prefix.as_deref() {
+            Some(vp) if !vp.is_empty() => format!("{} · {}", vp, num),
+            _ => num.clone(),
+        };
+        if self.title.is_empty() {
+            prefix
+        } else {
+            format!("{} {}", prefix, self.title)
+        }
+    }
+}
+
+fn normalize_arabic_number_exact(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((int_p, frac_p)) = s.split_once('.') {
+        let int_trim = int_p.trim_start_matches('0');
+        let int_s = if int_trim.is_empty() { "0" } else { int_trim };
+        if frac_p.is_empty() {
+            Some(int_s.to_string())
+        } else {
+            Some(format!("{}.{}", int_s, frac_p))
+        }
+    } else {
+        let int_trim = s.trim_start_matches('0');
+        Some(if int_trim.is_empty() {
+            "0".to_string()
+        } else {
+            int_trim.to_string()
+        })
+    }
+}
+
+fn parse_cn_or_arabic_num(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return normalize_arabic_number_exact(s);
+    }
+
+    let digit_val = |c: char| -> Option<u64> {
+        match c {
+            '零' | '〇' => Some(0),
+            '一' => Some(1),
+            '二' | '两' | '兩' => Some(2),
+            '三' => Some(3),
+            '四' => Some(4),
+            '五' => Some(5),
+            '六' => Some(6),
+            '七' => Some(7),
+            '八' => Some(8),
+            '九' => Some(9),
+            _ => None,
+        }
+    };
+    let unit_val = |c: char| -> Option<u64> {
+        match c {
+            '十' => Some(10),
+            '百' => Some(100),
+            '千' => Some(1000),
+            '万' => Some(10000),
+            _ => None,
+        }
+    };
+
+    let has_unit = s.chars().any(|c| unit_val(c).is_some());
+    if !has_unit {
+        let mut val = 0u64;
+        for c in s.chars() {
+            let d = digit_val(c)?;
+            val = val.checked_mul(10)?.checked_add(d)?;
+        }
+        return Some(val.to_string());
+    }
+
+    let mut total = 0u64;
+    let mut section = 0u64;
+    let mut cur_digit = 0u64;
+    let mut has_cur = false;
+
+    for c in s.chars() {
+        if let Some(d) = digit_val(c) {
+            if d == 0 {
+                cur_digit = 0;
+                has_cur = false;
+            } else {
+                cur_digit = d;
+                has_cur = true;
+            }
+        } else if let Some(u) = unit_val(c) {
+            if u == 10000 {
+                section = section.checked_add(if has_cur { cur_digit } else { 0 })?;
+                if section == 0 {
+                    section = 1;
+                }
+                total = total.checked_add(section.checked_mul(10000)?)?;
+                section = 0;
+                cur_digit = 0;
+                has_cur = false;
+            } else {
+                let factor = if has_cur { cur_digit } else { 1 };
+                section = section.checked_add(factor.checked_mul(u)?)?;
+                cur_digit = 0;
+                has_cur = false;
+            }
+        } else {
+            return None;
+        }
+    }
+    total = total
+        .checked_add(section)?
+        .checked_add(if has_cur { cur_digit } else { 0 })?;
+    Some(total.to_string())
+}
+
+fn clean_rest_chapter_title(raw: Option<&str>) -> String {
+    let Some(s) = raw else {
+        return String::new();
+    };
+    s.trim()
+        .trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ':' | '：' | '·' | '-' | '—' | '_' | '、' | '.')
+        })
+        .trim()
+        .to_string()
+}
+
+fn parse_explicit_marker_only(s: &str) -> Option<ParsedUnifiedTitle> {
+    static RE_VOL_CH: OnceLock<Regex> = OnceLock::new();
+    static RE_CN_STRICT: OnceLock<Regex> = OnceLock::new();
+    static RE_CN_SEP: OnceLock<Regex> = OnceLock::new();
+    static RE_EN: OnceLock<Regex> = OnceLock::new();
+
+    let re_vol = RE_VOL_CH.get_or_init(|| {
+        Regex::new(r"^(?:正文\s*)?第\s*([0-9]+(?:\.[0-9]+)?|[零〇一二三四五六七八九十百千万两兩]+)\s*[卷部篇集册冊]\s+第\s*([0-9]+(?:\.[0-9]+)?|[零〇一二三四五六七八九十百千万两兩]+)\s*[章节節回话話集幕](?:[\s:：·\-—_、\.]+(.*))?$").unwrap()
+    });
+    if let Some(c) = re_vol.captures(s) {
+        if let (Some(v), Some(ch)) = (
+            parse_cn_or_arabic_num(c.get(1)?.as_str()),
+            parse_cn_or_arabic_num(c.get(2)?.as_str()),
+        ) {
+            return Some(ParsedUnifiedTitle {
+                volume_prefix: Some(format!("卷{}", v)),
+                number: Some(ch),
+                title: clean_rest_chapter_title(c.get(3).map(|m| m.as_str())),
+            });
+        }
+    }
+
+    let re_cn1 = RE_CN_STRICT.get_or_init(|| {
+        Regex::new(r"^(?:正文\s*)?第\s*([0-9]+(?:\.[0-9]+)?|[零〇一二三四五六七八九十百千万两兩]+)\s*[章回话話](?:[\s:：·\-—_、\.]*(.*))?$").unwrap()
+    });
+    if let Some(c) = re_cn1.captures(s) {
+        if let Some(n) = parse_cn_or_arabic_num(c.get(1)?.as_str()) {
+            return Some(ParsedUnifiedTitle {
+                volume_prefix: None,
+                number: Some(n),
+                title: clean_rest_chapter_title(c.get(2).map(|m| m.as_str())),
+            });
+        }
+    }
+
+    let re_cn2 = RE_CN_SEP.get_or_init(|| {
+        Regex::new(r"^(?:正文\s*)?第\s*([0-9]+(?:\.[0-9]+)?|[零〇一二三四五六七八九十百千万两兩]+)\s*[节節集幕卷篇](?:$|[\s:：·\-—_、\.]+(.*))$").unwrap()
+    });
+    if let Some(c) = re_cn2.captures(s) {
+        if let Some(n) = parse_cn_or_arabic_num(c.get(1)?.as_str()) {
+            return Some(ParsedUnifiedTitle {
+                volume_prefix: None,
+                number: Some(n),
+                title: clean_rest_chapter_title(c.get(2).map(|m| m.as_str())),
+            });
+        }
+    }
+
+    let re_en = RE_EN.get_or_init(|| {
+        Regex::new(r"(?i)^(?:Chapter|Ch\.?|Episode|Ep\.?)\s*([0-9]+(?:\.[0-9]+)?)(?:$|[\s:：·\-—_\.]+(.*))$").unwrap()
+    });
+    if let Some(c) = re_en.captures(s) {
+        if let Some(n) = normalize_arabic_number_exact(c.get(1)?.as_str()) {
+            return Some(ParsedUnifiedTitle {
+                volume_prefix: None,
+                number: Some(n),
+                title: clean_rest_chapter_title(c.get(2).map(|m| m.as_str())),
+            });
+        }
+    }
+
+    None
+}
+
+fn is_four_digit_year(num_str: &str) -> bool {
+    !num_str.contains('.')
+        && num_str
+            .parse::<u32>()
+            .map(|v| (1900..=2100).contains(&v))
+            .unwrap_or(false)
+}
+
+fn starts_with_unsafe_measure(rest: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "小时", "分钟", "公里", "千米", "厘米", "毫米", "公斤", "年", "月", "日", "天", "时",
+        "分", "秒", "岁", "个", "位", "名", "人", "次", "倍", "米", "斤", "克", "吨", "元", "块",
+        "毛", "万", "亿", "千", "百", "%", "％", "度", "号",
+    ];
+    PREFIXES.iter().any(|p| rest.starts_with(p))
+}
+
+fn parse_unified_chapter_title(raw: &str) -> ParsedUnifiedTitle {
+    static RE_PURE: OnceLock<Regex> = OnceLock::new();
+    static RE_PUNCT: OnceLock<Regex> = OnceLock::new();
+    static RE_SPACE: OnceLock<Regex> = OnceLock::new();
+
+    let s = raw.trim();
+    if s.is_empty() {
+        return ParsedUnifiedTitle {
+            volume_prefix: None,
+            number: None,
+            title: String::new(),
+        };
+    }
+
+    if let Some(explicit) = parse_explicit_marker_only(s) {
+        return explicit;
+    }
+
+    let re_pure = RE_PURE.get_or_init(|| Regex::new(r"^([0-9]+(?:\.[0-9]+)?)$").unwrap());
+    if let Some(c) = re_pure.captures(s) {
+        if let Some(n) = normalize_arabic_number_exact(c.get(1).unwrap().as_str()) {
+            return ParsedUnifiedTitle {
+                volume_prefix: None,
+                number: Some(n),
+                title: String::new(),
+            };
+        }
+    }
+
+    let re_punct = RE_PUNCT
+        .get_or_init(|| Regex::new(r"^([0-9]{1,5}(?:\.[0-9]+)?)\s*[\.、:：\-—_]+\s*(.+)$").unwrap());
+    if let Some(c) = re_punct.captures(s) {
+        let raw_num = c.get(1).unwrap().as_str();
+        let rest = c.get(2).unwrap().as_str().trim();
+        if let Some(n) = normalize_arabic_number_exact(raw_num) {
+            if !rest.is_empty() {
+                if is_four_digit_year(&n) && rest.starts_with('年') {
+                    return ParsedUnifiedTitle {
+                        volume_prefix: None,
+                        number: None,
+                        title: s.to_string(),
+                    };
+                }
+                if let Some(nested) = parse_explicit_marker_only(rest) {
+                    if nested.number.as_deref() == Some(n.as_str()) || raw_num.starts_with('0') {
+                        return nested;
+                    }
+                }
+                return ParsedUnifiedTitle {
+                    volume_prefix: None,
+                    number: Some(n),
+                    title: rest.to_string(),
+                };
+            }
+        }
+    }
+
+    let re_space =
+        RE_SPACE.get_or_init(|| Regex::new(r"^([0-9]{1,5}(?:\.[0-9]+)?)\s+(.+)$").unwrap());
+    if let Some(c) = re_space.captures(s) {
+        let raw_num = c.get(1).unwrap().as_str();
+        let rest = c.get(2).unwrap().as_str().trim();
+        if let Some(n) = normalize_arabic_number_exact(raw_num) {
+            if !rest.is_empty() {
+                if (is_four_digit_year(&n) && rest.starts_with('年'))
+                    || starts_with_unsafe_measure(rest)
+                {
+                    return ParsedUnifiedTitle {
+                        volume_prefix: None,
+                        number: None,
+                        title: s.to_string(),
+                    };
+                }
+                if let Some(nested) = parse_explicit_marker_only(rest) {
+                    if nested.number.as_deref() == Some(n.as_str()) || raw_num.starts_with('0') {
+                        return nested;
+                    }
+                }
+                return ParsedUnifiedTitle {
+                    volume_prefix: None,
+                    number: Some(n),
+                    title: rest.to_string(),
+                };
+            }
+        }
+    }
+
+    ParsedUnifiedTitle {
+        volume_prefix: None,
+        number: None,
+        title: s.to_string(),
+    }
+}
+
+pub(crate) fn normalize_unified_chapter_title(raw: &str) -> String {
+    parse_unified_chapter_title(raw).format()
+}
+
 fn xml_safe_escape(input: &str) -> String {
     xml_escape(&strip_invalid_xml_chars(input))
 }
@@ -663,9 +992,9 @@ fn parse_markdown_source(
                         cur_paras = 0;
                     }
                     cur_title = if next_title.is_empty() {
-                        format!("第 {} 章", chapters.len() + 1)
+                        format!("{}", chapters.len() + 1)
                     } else {
-                        next_title
+                        normalize_unified_chapter_title(&next_title)
                     };
                     continue;
                 }
@@ -739,7 +1068,7 @@ fn split_text_by_chunks(text: &str, strip_indent: bool, target_chars: u32) -> Ve
         if cur_chars > 0 && cur_chars.saturating_add(c) > target_chars {
             let idx = chapters.len() + 1;
             chapters.push(ParsedChapter {
-                title: format!("第 {} 节", idx),
+                title: format!("{}", idx),
                 blocks: std::mem::take(&mut cur_blocks),
                 char_count: cur_chars,
                 paragraph_count: cur_paras,
@@ -755,7 +1084,7 @@ fn split_text_by_chunks(text: &str, strip_indent: bool, target_chars: u32) -> Ve
     if !cur_blocks.is_empty() || chapters.is_empty() {
         let idx = chapters.len() + 1;
         chapters.push(ParsedChapter {
-            title: format!("第 {} 节", idx),
+            title: format!("{}", idx),
             blocks: cur_blocks,
             char_count: cur_chars,
             paragraph_count: cur_paras,
@@ -795,7 +1124,7 @@ fn parse_txt_with_regex(
                 cur_chars = 0;
                 cur_paras = 0;
             }
-            cur_title = trimmed.to_string();
+            cur_title = normalize_unified_chapter_title(trimmed);
             continue;
         }
         let line = clean_paragraph_line(raw, strip_indent);
@@ -1146,7 +1475,7 @@ fn write_standard_epub_and_deliver(
         let ch_id = format!("ch{:04}", ch_idx);
         let ch_href = format!("text/{}.xhtml", ch_id);
         let ch_title = if ch.title.trim().is_empty() {
-            format!("第 {} 章", ch_idx)
+            format!("{}", ch_idx)
         } else {
             ch.title.trim().to_string()
         };
@@ -1776,7 +2105,7 @@ pub fn parse_pasted_novel_text(
     {
         if let EpubBlock::Text(first_line) = &parsed_chapters[0].blocks[0] {
             if looks_like_standalone_heading(first_line) {
-                let heading = first_line.clone();
+                let heading = normalize_unified_chapter_title(first_line);
                 let removed_chars = heading.chars().count() as u32;
                 parsed_chapters[0].blocks.remove(0);
                 parsed_chapters[0].title = heading.clone();
@@ -1853,11 +2182,11 @@ pub fn inspect_existing_epub(epub_path: &str) -> Result<ExistingEpubInspectResul
             }
             total_chars += ch_chars as u64;
             let ch_title = if !meta.title.trim().is_empty() {
-                meta.title.trim().to_string()
+                normalize_unified_chapter_title(meta.title.trim())
             } else if !ch.title.trim().is_empty() {
-                ch.title.trim().to_string()
+                normalize_unified_chapter_title(ch.title.trim())
             } else {
-                format!("第 {} 章", meta.index + 1)
+                format!("{}", meta.index + 1)
             };
             chapters.push(ExistingEpubChapter {
                 source_index: meta.index,
@@ -1945,7 +2274,7 @@ pub fn build_epub_from_chapters(req: EpubChaptersBuildRequest) -> Result<EpubBui
     let mut parsed_chapters: Vec<ParsedChapter> = Vec::with_capacity(req.chapters.len());
     for (idx, raw_ch) in req.chapters.iter().enumerate() {
         let ch_title = if raw_ch.title.trim().is_empty() {
-            format!("第 {} 章", idx + 1)
+            format!("{}", idx + 1)
         } else {
             raw_ch.title.trim().to_string()
         };
@@ -2251,31 +2580,18 @@ fn build_comic_info_xml_string(
 }
 
 fn extract_chapter_number_hint(title: &str, fallback_seq: usize) -> String {
-    static RE_CN: OnceLock<Regex> = OnceLock::new();
-    static RE_CH: OnceLock<Regex> = OnceLock::new();
-    static RE_LEAD: OnceLock<Regex> = OnceLock::new();
-
-    let re_cn = RE_CN.get_or_init(|| {
-        Regex::new(r"第\s*([0-9]+(?:\.[0-9]+)?)\s*[话話章回卷集部]").unwrap()
-    });
-    if let Some(c) = re_cn.captures(title) {
-        if let Some(m) = c.get(1) {
-            return normalize_number_str(m.as_str());
+    let parsed = parse_unified_chapter_title(title);
+    if let Some(n) = parsed.number {
+        if !n.is_empty() {
+            return n;
         }
     }
-
+    static RE_CH: OnceLock<Regex> = OnceLock::new();
     let re_ch = RE_CH.get_or_init(|| {
         Regex::new(r"(?i)(?:ch(?:apter)?|vol(?:ume)?|ep(?:isode)?|issue|#)\s*\.?\s*([0-9]+(?:\.[0-9]+)?)")
             .unwrap()
     });
     if let Some(c) = re_ch.captures(title) {
-        if let Some(m) = c.get(1) {
-            return normalize_number_str(m.as_str());
-        }
-    }
-
-    let re_lead = RE_LEAD.get_or_init(|| Regex::new(r"^([0-9]+(?:\.[0-9]+)?)(?:[\s\-_—\.·]|$)").unwrap());
-    if let Some(c) = re_lead.captures(title.trim()) {
         if let Some(m) = c.get(1) {
             return normalize_number_str(m.as_str());
         }
@@ -2555,12 +2871,13 @@ pub fn inspect_comic_organize(source_paths: Vec<String>) -> Result<ComicOrganize
                             }
                             let seq = chapters.len() + 1;
                             let num = extract_chapter_number_hint(&name, seq);
+                            let norm_title = normalize_unified_chapter_title(&name);
                             chapters.push(ComicOrganizeChapter {
                                 id: format!("ch_{}", seq),
                                 source_kind: "dir".to_string(),
                                 source_path: child.to_string_lossy().to_string(),
                                 inner_path: String::new(),
-                                title: name,
+                                title: norm_title,
                                 number_label: num,
                                 page_count: imgs.len() as u32,
                                 formats_summary: format_exts_summary(&exts),
@@ -2641,15 +2958,16 @@ pub fn inspect_comic_organize(source_paths: Vec<String>) -> Result<ComicOrganize
                     let name = p
                         .file_name()
                         .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| format!("第{}话", chapters.len() + 1));
+                        .unwrap_or_else(|| format!("{}", chapters.len() + 1));
                     let seq = chapters.len() + 1;
                     let num = extract_chapter_number_hint(&name, seq);
+                    let norm_title = normalize_unified_chapter_title(&name);
                     chapters.push(ComicOrganizeChapter {
                         id: format!("ch_{}", seq),
                         source_kind: "dir".to_string(),
                         source_path: p.to_string_lossy().to_string(),
                         inner_path: String::new(),
-                        title: name,
+                        title: norm_title,
                         number_label: num,
                         page_count: imgs.len() as u32,
                         formats_summary: format_exts_summary(&exts),
@@ -2738,9 +3056,10 @@ fn append_single_archive_chapter(
     let stem = arc
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| format!("第{}话", chapters.len() + 1));
+        .unwrap_or_else(|| format!("{}", chapters.len() + 1));
     let seq = chapters.len() + 1;
     let num = extract_chapter_number_hint(&stem, seq);
+    let norm_stem = normalize_unified_chapter_title(&stem);
 
     if is_comic_archive_ext(arc) {
         if let Ok((pages, exts, sz, first_img)) = inspect_single_zip_chapter(arc) {
@@ -2753,7 +3072,7 @@ fn append_single_archive_chapter(
                     source_kind: "cbz_file".to_string(),
                     source_path: arc.to_string_lossy().to_string(),
                     inner_path: String::new(),
-                    title: stem,
+                    title: norm_stem,
                     number_label: num,
                     page_count: pages,
                     formats_summary: format_exts_summary(&exts),
@@ -2769,7 +3088,7 @@ fn append_single_archive_chapter(
                     source_kind: "7z_file".to_string(),
                     source_path: arc.to_string_lossy().to_string(),
                     inner_path: String::new(),
-                    title: stem,
+                    title: norm_stem,
                     number_label: num,
                     page_count: pages,
                     formats_summary: format_exts_summary(&exts),
@@ -2974,12 +3293,13 @@ fn inspect_zip_bundle_source(
             }
             let seq = chapters.len() + 1;
             let num = extract_chapter_number_hint(&stem, seq);
+            let norm_stem = normalize_unified_chapter_title(&stem);
             chapters.push(ComicOrganizeChapter {
                 id: format!("ch_{}", seq),
                 source_kind: "zip_nested_archive".to_string(),
                 source_path: zip_str.clone(),
                 inner_path: inner,
-                title: stem,
+                title: norm_stem,
                 number_label: num,
                 page_count: pages,
                 formats_summary: if exts.is_empty() {
@@ -3008,12 +3328,13 @@ fn inspect_zip_bundle_source(
             let ch_title = key.rsplit('/').next().unwrap_or(&key).to_string();
             let seq = chapters.len() + 1;
             let num = extract_chapter_number_hint(&ch_title, seq);
+            let norm_title = normalize_unified_chapter_title(&ch_title);
             chapters.push(ComicOrganizeChapter {
                 id: format!("ch_{}", seq),
                 source_kind: "zip_entry_dir".to_string(),
                 source_path: zip_str.clone(),
                 inner_path: key,
-                title: ch_title,
+                title: norm_title,
                 number_label: num,
                 page_count: pages,
                 formats_summary: format_exts_summary(&exts),
@@ -3150,12 +3471,13 @@ fn inspect_7z_bundle_source(
                 .unwrap_or_else(|| leaf.to_string());
             let seq = chapters.len() + 1;
             let num = extract_chapter_number_hint(&stem, seq);
+            let norm_stem = normalize_unified_chapter_title(&stem);
             chapters.push(ComicOrganizeChapter {
                 id: format!("ch_{}", seq),
                 source_kind: "7z_nested_archive".to_string(),
                 source_path: path_str.clone(),
                 inner_path: inner,
-                title: stem,
+                title: norm_stem,
                 number_label: num,
                 page_count: 0,
                 formats_summary: "7Z 内嵌章节包".to_string(),
@@ -3170,12 +3492,13 @@ fn inspect_7z_bundle_source(
             let ch_title = key.rsplit('/').next().unwrap_or(&key).to_string();
             let seq = chapters.len() + 1;
             let num = extract_chapter_number_hint(&ch_title, seq);
+            let norm_title = normalize_unified_chapter_title(&ch_title);
             chapters.push(ComicOrganizeChapter {
                 id: format!("ch_{}", seq),
                 source_kind: "7z_entry_dir".to_string(),
                 source_path: path_str.clone(),
                 inner_path: key,
-                title: ch_title,
+                title: norm_title,
                 number_label: num,
                 page_count: pages,
                 formats_summary: format_exts_summary(&exts),
@@ -3206,17 +3529,26 @@ fn format_chapter_cbz_filename(
     raw_title: &str,
     auto_prefix: bool,
 ) -> String {
-    let safe_title = sanitize_fs_name(raw_title, &format!("第{}话", seq_one_based));
+    let seq_str = seq_one_based.to_string();
+    let safe_title = sanitize_fs_name(raw_title, &seq_str);
     if !auto_prefix {
         return format!("{}.cbz", safe_title);
     }
     let prefix = format!("{:0width$}", seq_one_based, width = pad_width);
+    if safe_title == prefix || safe_title == seq_str {
+        return format!("{}.cbz", prefix);
+    }
+    if let Some(rest) = safe_title.strip_prefix(&format!("{} ", seq_str)) {
+        let rest_trimmed = rest.trim();
+        if !rest_trimmed.is_empty() {
+            return format!("{} - {}.cbz", prefix, rest_trimmed);
+        }
+    }
     // Avoid double-prefixing if title already begins with matching zero-padded number like `001 - ` or `001_`
     let already_prefixed = safe_title.starts_with(&format!("{} - ", prefix))
         || safe_title.starts_with(&format!("{}-", prefix))
         || safe_title.starts_with(&format!("{}_", prefix))
-        || safe_title.starts_with(&format!("{} ", prefix))
-        || safe_title == prefix;
+        || safe_title.starts_with(&format!("{} ", prefix));
     if already_prefixed {
         format!("{}.cbz", safe_title)
     } else {
@@ -3485,7 +3817,7 @@ pub fn build_comic_cbz_series(req: ComicBuildRequest) -> Result<ComicBuildResult
     for (idx, ch) in req.chapters.iter().enumerate() {
         let seq = idx + 1;
         let ch_title = if ch.title.trim().is_empty() {
-            format!("第{}话", seq)
+            format!("{}", seq)
         } else {
             ch.title.trim().to_string()
         };
@@ -3939,7 +4271,7 @@ pub fn inspect_vault_comic_organize(series_id: &str) -> Result<ComicOrganizePrev
             source_kind: "vault_cbz".to_string(),
             source_path: vol.abs_path.clone(),
             inner_path: String::new(),
-            title: vol.title.clone(),
+            title: normalize_unified_chapter_title(&vol.title),
             number_label: num,
             page_count: vol.page_count,
             formats_summary: "隐私空间 CBZ".to_string(),
@@ -4110,7 +4442,7 @@ mod tests {
         let preview = inspect_comic_organize(vec![raw_dir.to_string_lossy().to_string()]).unwrap();
         assert_eq!(preview.inferred_title, "蓝溪测试原稿");
         assert_eq!(preview.chapters.len(), 2);
-        assert_eq!(preview.chapters[0].title, "第1话 初遇");
+        assert_eq!(preview.chapters[0].title, "1 初遇");
         assert_eq!(preview.chapters[0].number_label, "1");
         assert_eq!(preview.chapters[0].page_count, 2);
         assert!(preview.detected_cover_path.is_some());
@@ -4160,7 +4492,7 @@ mod tests {
         // Verify lossless AVIF bytes on disk and ZIP_STORED inside CBZ
         let series_dir = lib.join("Comics").join("蓝溪测试");
         assert_eq!(fs::read(series_dir.join("cover.avif")).unwrap(), avif_bytes);
-        let ch1_cbz = series_dir.join("001 - 第1话 初遇.cbz");
+        let ch1_cbz = series_dir.join("001 - 初遇.cbz");
         assert!(ch1_cbz.is_file());
         {
             let mut z = ZipArchive::new(File::open(&ch1_cbz).unwrap()).unwrap();
@@ -4180,8 +4512,8 @@ mod tests {
         assert!(s.webtoon_hint);
         assert!(!s.manga_rtl_hint);
         assert_eq!(s.volumes.len(), 2);
-        assert_eq!(s.volumes[0].title, "第1话 初遇");
-        assert_eq!(s.volumes[1].title, "第2话 远行");
+        assert_eq!(s.volumes[0].title, "1 初遇");
+        assert_eq!(s.volumes[1].title, "2 远行");
 
         // Also verify 7z multi-chapter inspection & Vault build
         let sevenz_path = base.join("bundle.7z");
@@ -4465,5 +4797,38 @@ mod tests {
         assert_eq!(ser2.volumes[1].title, "第3话 新章");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unified_chapter_title_normalizer_is_strict_and_accurate() {
+        // Explicit Chinese / English / numeric prefixes
+        assert_eq!(normalize_unified_chapter_title("第66章"), "66");
+        assert_eq!(normalize_unified_chapter_title("第 71 章"), "71");
+        assert_eq!(normalize_unified_chapter_title("第六十六章 逃亡"), "66 逃亡");
+        assert_eq!(normalize_unified_chapter_title("第66章：逃亡"), "66 逃亡");
+        assert_eq!(normalize_unified_chapter_title("第12.5话 特典"), "12.5 特典");
+        assert_eq!(normalize_unified_chapter_title("第01話 迷宫干"), "1 迷宫干");
+        assert_eq!(normalize_unified_chapter_title("Chapter 66: Escape"), "66 Escape");
+        assert_eq!(normalize_unified_chapter_title("Ch.12.5 Bonus"), "12.5 Bonus");
+        assert_eq!(normalize_unified_chapter_title("EP 03"), "3");
+        assert_eq!(normalize_unified_chapter_title("001"), "1");
+        assert_eq!(normalize_unified_chapter_title("012.5"), "12.5");
+        assert_eq!(normalize_unified_chapter_title("001_迷宫干"), "1 迷宫干");
+        assert_eq!(normalize_unified_chapter_title("001 - 第1话 初遇"), "1 初遇");
+        assert_eq!(normalize_unified_chapter_title("013 - 第12.5话 特典"), "12.5 特典");
+        assert_eq!(normalize_unified_chapter_title("第二卷 第1章 重逢"), "卷2 · 1 重逢");
+
+        // Strict preservation: never misparse unnumbered or prose titles
+        assert_eq!(normalize_unified_chapter_title("序章 启航"), "序章 启航");
+        assert_eq!(normalize_unified_chapter_title("楔子"), "楔子");
+        assert_eq!(normalize_unified_chapter_title("后记"), "后记");
+        assert_eq!(normalize_unified_chapter_title("番外：婚礼"), "番外：婚礼");
+        assert_eq!(normalize_unified_chapter_title("三体世界"), "三体世界");
+        assert_eq!(normalize_unified_chapter_title("2077年的雨"), "2077年的雨");
+        assert_eq!(normalize_unified_chapter_title("2077 年的雨"), "2077 年的雨");
+        assert_eq!(normalize_unified_chapter_title("3 天的约定"), "3 天的约定");
+        assert_eq!(normalize_unified_chapter_title("第一印象"), "第一印象");
+        assert_eq!(normalize_unified_chapter_title("第一节课"), "第一节课");
+        assert_eq!(normalize_unified_chapter_title("1984"), "1984");
     }
 }

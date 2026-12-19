@@ -388,21 +388,21 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Main tab shows 3 chapters; chapters 4 & 5 are moved out of Main
+      // Main tab shows 3 chapters (unified display format: `1`, `2`, `3`); chapters 4 & 5 are moved out of Main
       expect(find.text('3+2 话'), findsOneWidget);
       expect(find.text('正文'), findsOneWidget);
       expect(find.text('婚后番外'), findsOneWidget);
-      expect(find.text('第 1 话'), findsOneWidget);
-      expect(find.text('第 4 话'), findsNothing);
+      expect(find.text('1'), findsOneWidget);
+      expect(find.text('4'), findsNothing);
       expect(find.text('阅读'), findsOneWidget);
 
       // Switch to Extra group pill
       await tester.tap(find.text('婚后番外'));
       await tester.pumpAndSettle();
 
-      expect(find.text('第 4 话'), findsOneWidget);
-      expect(find.text('第 5 话'), findsOneWidget);
-      expect(find.text('第 1 话'), findsNothing);
+      expect(find.text('4'), findsOneWidget);
+      expect(find.text('5'), findsOneWidget);
+      expect(find.text('1'), findsNothing);
       expect(find.text('阅读番外'), findsOneWidget);
     });
 
@@ -544,7 +544,7 @@ void main() {
       expect(find.text('目录（3+2）'), findsOneWidget);
       expect(find.text('正文'), findsOneWidget);
       expect(find.text('IF 线'), findsOneWidget);
-      expect(find.text('第一章'), findsOneWidget);
+      expect(find.text('1'), findsOneWidget);
       expect(find.text('IF 线一'), findsNothing);
 
       // Switch to IF 线 pill and tap IF 线二

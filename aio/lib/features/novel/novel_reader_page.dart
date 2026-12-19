@@ -12,6 +12,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/theme/window_chrome.dart';
+import 'package:aio/core/utils/chapter_title_formatter.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/desktop_edge_turn_arrows.dart';
 import 'package:aio/features/music/music_controller.dart';
@@ -1182,7 +1183,7 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     }
 
     // Chapter title at top of page 0
-    final chTitle = _convertText(ch.title);
+    final chTitle = _convertText(formatUnifiedChapterTitle(ch.title));
     final titleH = measureText(chTitle, titleStyle, colWidth) + 22;
     curPage.add(_PageItem(origBlockIndex: -1, kind: 'title', text: chTitle));
     usedH += titleH;
@@ -1778,7 +1779,9 @@ class _NovelReaderPageState extends State<NovelReaderPage>
       id: 'bm_${DateTime.now().millisecondsSinceEpoch}',
       name: customName.trim().isEmpty ? defaultName : customName.trim(),
       chapterIndex: _chapterIndex,
-      chapterTitle: ch?.title ?? '第 ${_chapterIndex + 1} 章',
+      chapterTitle: ch != null
+          ? formatUnifiedChapterTitle(ch.title)
+          : '${_chapterIndex + 1}',
       snippet: cleanSnippet.length > 140
           ? '${cleanSnippet.substring(0, 140)}…'
           : cleanSnippet,
@@ -1840,7 +1843,9 @@ class _NovelReaderPageState extends State<NovelReaderPage>
         chapterIndex: _chapterIndex,
         scrollRatio: _currentChapterProgressValue(),
         spreadIdx: _currentSpreadIdx,
-        chapterTitle: _chapter?.title ?? '第 ${_chapterIndex + 1} 章',
+        chapterTitle: _chapter != null
+            ? formatUnifiedChapterTitle(_chapter!.title)
+            : '${_chapterIndex + 1}',
       );
     }
     setState(() {
@@ -2353,10 +2358,11 @@ class _NovelReaderPageState extends State<NovelReaderPage>
                 ),
               ),
             Text(
-              _convertText(ch.title),
+              _convertText(formatUnifiedChapterTitle(ch.title)),
               style: textStyle.copyWith(
                 fontSize: g.novelFontSize + 5,
                 fontWeight: FontWeight.w700,
+                fontFeatures: kTabularFigures,
                 height: 1.4,
               ),
             ),
@@ -2997,7 +3003,11 @@ class _NovelReaderPageState extends State<NovelReaderPage>
     NovelReaderPalette pal,
     GlobalSettings g,
   ) {
-    final rawChTitle = _convertText(_chapter?.title ?? widget.novel.title);
+    final rawChTitle = _convertText(
+      _chapter != null
+          ? formatUnifiedChapterTitle(_chapter!.title)
+          : widget.novel.title,
+    );
     final extraName = _activeExtraGroupName();
     final chTitle = extraName != null ? '番外 · $extraName · $rawChTitle' : rawChTitle;
     final pct = (_currentChapterProgressValue() * 100).round();

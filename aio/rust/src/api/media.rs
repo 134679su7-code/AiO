@@ -246,6 +246,10 @@ pub fn read_comic_page(abs_path: String, kind: String, page_index: u32) -> Resul
     comic::read_page_bytes(&abs_path, &kind, page_index)
 }
 
+pub fn read_comic_page_raw(abs_path: String, kind: String, page_index: u32) -> Result<Vec<u8>> {
+    comic::read_page_raw_bytes(&abs_path, &kind, page_index)
+}
+
 pub fn read_comic_cover(abs_path: String, kind: String) -> Result<Option<Vec<u8>>> {
     comic::read_cover_bytes(&abs_path, &kind)
 }

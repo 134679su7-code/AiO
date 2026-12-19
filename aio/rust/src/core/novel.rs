@@ -280,7 +280,7 @@ fn split_txt_chapters(text: &str) -> Vec<SplitChapter> {
             let c = p.chars().count() as u32;
             if count > 0 && count + c > 6_000 {
                 chapters.push(SplitChapter {
-                    title: format!("第 {} 节", idx),
+                    title: format!("{}", idx),
                     paragraphs: std::mem::take(&mut buf),
                     char_count: count,
                 });
@@ -292,7 +292,7 @@ fn split_txt_chapters(text: &str) -> Vec<SplitChapter> {
         }
         if !buf.is_empty() {
             chapters.push(SplitChapter {
-                title: format!("第 {} 节", idx),
+                title: format!("{}", idx),
                 paragraphs: buf,
                 char_count: count,
             });
@@ -1001,7 +1001,7 @@ pub fn get_toc(abs_path: &str, format: &str) -> Result<NovelTocResult> {
                 .toc_titles
                 .get(href)
                 .cloned()
-                .unwrap_or_else(|| format!("第 {} 章", i + 1));
+                .unwrap_or_else(|| format!("{}", i + 1));
             NovelChapterMeta {
                 index: i as u32,
                 title: ch_title,
@@ -1083,7 +1083,7 @@ pub fn get_chapter(abs_path: &str, format: &str, chapter_index: u32) -> Result<N
         .toc_titles
         .get(href)
         .cloned()
-        .unwrap_or_else(|| format!("第 {} 章", chapter_index + 1));
+        .unwrap_or_else(|| format!("{}", chapter_index + 1));
     let ch_dir = href.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     let mut blocks = html_to_blocks(&html, ch_dir);
     dedup_leading_heading(&mut blocks, &title);
@@ -1272,7 +1272,7 @@ fn search_epub_archive<R: Read + Seek>(
             .toc_titles
             .get(href)
             .cloned()
-            .unwrap_or_else(|| format!("第 {} 章", idx + 1));
+            .unwrap_or_else(|| format!("{}", idx + 1));
         let ch_dir = href.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         let mut blocks = html_to_blocks(&html, ch_dir);
         dedup_leading_heading(&mut blocks, &title);
