@@ -20,6 +20,9 @@ class DesktopDropHost extends StatefulWidget {
   final SyncController? sync;
   final VoidCallback? onOpenSettings;
   final VoidCallback? onOpenDropCenter;
+  final bool Function(List<String> paths)? onInterceptDrop;
+  final String? customDropTitle;
+  final String? customDropSubtitle;
   final Widget child;
 
   const DesktopDropHost({
@@ -28,6 +31,9 @@ class DesktopDropHost extends StatefulWidget {
     this.sync,
     this.onOpenSettings,
     this.onOpenDropCenter,
+    this.onInterceptDrop,
+    this.customDropTitle,
+    this.customDropSubtitle,
     required this.child,
   });
 
@@ -75,6 +81,18 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
 
   Future<void> _processDrop(List<String> paths) async {
     if (_importing) return;
+    final interceptor = widget.onInterceptDrop;
+    if (interceptor != null) {
+      final handled = interceptor(paths);
+      if (!handled && mounted) {
+        AioToast.show(
+          context,
+          '请拖入 .txt / .md 小说原稿，或漫画文件夹 / .zip / .7z / .cbz 压缩包',
+          tone: AioToastTone.warning,
+        );
+      }
+      return;
+    }
     final currentRoot = widget.appState.resolvedLibraryRootPath;
 
     // 1. If no library root configured yet and a single folder is dropped -> set it as root!
@@ -540,11 +558,12 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
                                 ? (inVault
                                     ? '正在加密写入本机隐私空间…'
                                     : '正在整理归位到本地目录…')
-                                : (inVault
-                                    ? '松手加密导入本机隐私空间'
-                                    : (hasRoot
-                                        ? '松手导入书库或跨设备互传'
-                                        : '松手将此文件夹设为 AiO 本地目录')),
+                                : (widget.customDropTitle ??
+                                    (inVault
+                                        ? '松手加密导入本机隐私空间'
+                                        : (hasRoot
+                                            ? '松手导入书库或跨设备互传'
+                                            : '松手将此文件夹设为 AiO 本地目录'))),
                             style: const TextStyle(
                               fontSize: 18,
                               fontWeight: FontWeight.w600,
@@ -556,9 +575,10 @@ class _DesktopDropHostState extends State<DesktopDropHost> {
                                 ? (inVault
                                     ? '不经过公开书库，绝不触发跨端同步'
                                     : '原文件结构保持开放透明')
-                                : (inVault
-                                    ? '自动加密保存图书 / 漫画 / 音乐 · 仅本机可见，不参与同步'
-                                    : '自动识别音乐 / 图书 / 漫画入库 · 其他文件自动唤起 AiO 互传'),
+                                : (widget.customDropSubtitle ??
+                                    (inVault
+                                        ? '自动加密保存图书 / 漫画 / 音乐 · 仅本机可见，不参与同步'
+                                        : '自动识别音乐 / 图书 / 漫画入库 · 其他文件自动唤起 AiO 互传')),
                             style: TextStyle(
                               fontSize: 13.5,
                               color: scheme.onSurfaceVariant,

@@ -264,3 +264,34 @@ Future<DropImportSummary> importDroppedPaths({
   paths: paths,
   moveFiles: moveFiles,
 );
+
+Future<EpubOrganizePreview> previewEpubOrganize({
+  required String sourcePath,
+  required String rulePreset,
+  String? customRegex,
+  required int maxHeadingLen,
+  required bool stripIndent,
+}) => RustLib.instance.api.crateApiMediaPreviewEpubOrganize(
+  sourcePath: sourcePath,
+  rulePreset: rulePreset,
+  customRegex: customRegex,
+  maxHeadingLen: maxHeadingLen,
+  stripIndent: stripIndent,
+);
+
+Future<EpubBuildResult> buildEpubFromSource({
+  required EpubBuildRequest request,
+}) => RustLib.instance.api.crateApiMediaBuildEpubFromSource(request: request);
+
+Future<ComicOrganizePreview> inspectComicOrganize({
+  required List<String> sourcePaths,
+}) => RustLib.instance.api.crateApiMediaInspectComicOrganize(
+  sourcePaths: sourcePaths,
+);
+
+Future<ComicBuildResult> buildComicCbzSeries({
+  required ComicBuildRequest request,
+}) => RustLib.instance.api.crateApiMediaBuildComicCbzSeries(request: request);
+
+Future<Uint8List> decodePreviewImageFile({required String absPath}) =>
+    RustLib.instance.api.crateApiMediaDecodePreviewImageFile(absPath: absPath);

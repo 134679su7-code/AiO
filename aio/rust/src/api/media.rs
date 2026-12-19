@@ -1,8 +1,10 @@
 use crate::api::models::{
-    AudioSpectrumData, ComicPageInfo, DropImportSummary, DropInspectResult, LibraryScanResult,
-    LrcLine, NovelChapterContent, NovelSearchMatch, NovelTocResult, TrashItemInfo,
+    AudioSpectrumData, ComicBuildRequest, ComicBuildResult, ComicOrganizePreview, ComicPageInfo,
+    DropImportSummary, DropInspectResult, EpubBuildRequest, EpubBuildResult, EpubOrganizePreview,
+    LibraryScanResult, LrcLine, NovelChapterContent, NovelSearchMatch, NovelTocResult,
+    TrashItemInfo,
 };
-use crate::core::{comic, demo, importer, music, novel, spectrum, util};
+use crate::core::{comic, demo, importer, music, novel, organizer, spectrum, util};
 use anyhow::{anyhow, Result};
 use std::fs::{self, File};
 use std::io::Read;
@@ -459,6 +461,38 @@ pub fn import_dropped_paths(
     move_files: bool,
 ) -> Result<DropImportSummary> {
     importer::import_dropped(&root_path, &paths, move_files)
+}
+
+pub fn preview_epub_organize(
+    source_path: String,
+    rule_preset: String,
+    custom_regex: Option<String>,
+    max_heading_len: u32,
+    strip_indent: bool,
+) -> Result<EpubOrganizePreview> {
+    organizer::preview_epub_organize(
+        &source_path,
+        &rule_preset,
+        custom_regex,
+        max_heading_len,
+        strip_indent,
+    )
+}
+
+pub fn build_epub_from_source(request: EpubBuildRequest) -> Result<EpubBuildResult> {
+    organizer::build_epub_from_source(request)
+}
+
+pub fn inspect_comic_organize(source_paths: Vec<String>) -> Result<ComicOrganizePreview> {
+    organizer::inspect_comic_organize(source_paths)
+}
+
+pub fn build_comic_cbz_series(request: ComicBuildRequest) -> Result<ComicBuildResult> {
+    organizer::build_comic_cbz_series(request)
+}
+
+pub fn decode_preview_image_file(abs_path: String) -> Result<Vec<u8>> {
+    organizer::decode_preview_image_file(&abs_path)
 }
 
 #[cfg(test)]

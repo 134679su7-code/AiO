@@ -28,6 +28,7 @@ class NovelTab extends StatefulWidget {
   final SyncController sync;
   final VoidCallback onOpenSettings;
   final Widget? mobileStatusBadge;
+  final void Function(NovelItem novel)? onConvertTxtToEpub;
 
   const NovelTab({
     super.key,
@@ -36,6 +37,7 @@ class NovelTab extends StatefulWidget {
     required this.sync,
     required this.onOpenSettings,
     this.mobileStatusBadge,
+    this.onConvertTxtToEpub,
   });
 
   @override
@@ -222,6 +224,8 @@ class _NovelTabState extends State<NovelTab> {
       );
     } else if (choice == 'edit') {
       await MediaMetadataEditor.editEpub(context, widget.appState, novel);
+    } else if (choice == 'to_epub') {
+      widget.onConvertTxtToEpub?.call(novel);
     } else if (choice == 'detail') {
       _openNovelDetail(novel);
     } else if (choice == 'open') {
@@ -286,6 +290,8 @@ class _NovelTabState extends State<NovelTab> {
         const PopupMenuItem(value: 'category', child: Text('加入分类')),
         if (novel.format == 'epub')
           const PopupMenuItem(value: 'edit', child: Text('编辑信息与封面')),
+        if (novel.format == 'txt' && widget.onConvertTxtToEpub != null)
+          const PopupMenuItem(value: 'to_epub', child: Text('整理为标准 EPUB 3…')),
         const PopupMenuItem(value: 'detail', child: Text('查看详情')),
         const PopupMenuItem(value: 'open', child: Text('直接阅读')),
         if (isVault)
@@ -309,6 +315,8 @@ class _NovelTabState extends State<NovelTab> {
       );
     } else if (choice == 'edit') {
       await MediaMetadataEditor.editEpub(context, widget.appState, novel);
+    } else if (choice == 'to_epub') {
+      widget.onConvertTxtToEpub?.call(novel);
     } else if (choice == 'detail') {
       _openNovelDetail(novel);
     } else if (choice == 'open') {

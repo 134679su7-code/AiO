@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 class AudioSpectrumData {
   final int bands;
@@ -35,6 +35,291 @@ class AudioSpectrumData {
           frameMs == other.frameMs &&
           frameCount == other.frameCount &&
           frames == other.frames;
+}
+
+class ChapterTitleOverride {
+  final int index;
+  final String title;
+
+  const ChapterTitleOverride({required this.index, required this.title});
+
+  @override
+  int get hashCode => index.hashCode ^ title.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ChapterTitleOverride &&
+          runtimeType == other.runtimeType &&
+          index == other.index &&
+          title == other.title;
+}
+
+class ComicBuildRequest {
+  final String seriesTitle;
+  final String author;
+  final String description;
+  final List<String> tags;
+  final bool mangaRtl;
+  final bool webtoon;
+  final bool autoPrefixNumber;
+  final String? coverPath;
+  final Uint8List? coverBytes;
+  final String? coverExt;
+  final bool useFirstPageAsCover;
+  final List<ComicChapterBuildSpec> chapters;
+
+  /// "library" | "vault" | "export" | "library_and_export" | "vault_and_export"
+  final String outputMode;
+  final String libraryRoot;
+  final String? exportDir;
+
+  const ComicBuildRequest({
+    required this.seriesTitle,
+    required this.author,
+    required this.description,
+    required this.tags,
+    required this.mangaRtl,
+    required this.webtoon,
+    required this.autoPrefixNumber,
+    this.coverPath,
+    this.coverBytes,
+    this.coverExt,
+    required this.useFirstPageAsCover,
+    required this.chapters,
+    required this.outputMode,
+    required this.libraryRoot,
+    this.exportDir,
+  });
+
+  @override
+  int get hashCode =>
+      seriesTitle.hashCode ^
+      author.hashCode ^
+      description.hashCode ^
+      tags.hashCode ^
+      mangaRtl.hashCode ^
+      webtoon.hashCode ^
+      autoPrefixNumber.hashCode ^
+      coverPath.hashCode ^
+      coverBytes.hashCode ^
+      coverExt.hashCode ^
+      useFirstPageAsCover.hashCode ^
+      chapters.hashCode ^
+      outputMode.hashCode ^
+      libraryRoot.hashCode ^
+      exportDir.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ComicBuildRequest &&
+          runtimeType == other.runtimeType &&
+          seriesTitle == other.seriesTitle &&
+          author == other.author &&
+          description == other.description &&
+          tags == other.tags &&
+          mangaRtl == other.mangaRtl &&
+          webtoon == other.webtoon &&
+          autoPrefixNumber == other.autoPrefixNumber &&
+          coverPath == other.coverPath &&
+          coverBytes == other.coverBytes &&
+          coverExt == other.coverExt &&
+          useFirstPageAsCover == other.useFirstPageAsCover &&
+          chapters == other.chapters &&
+          outputMode == other.outputMode &&
+          libraryRoot == other.libraryRoot &&
+          exportDir == other.exportDir;
+}
+
+class ComicBuildResult {
+  final List<String> outputPaths;
+  final int chapterCount;
+  final int totalPages;
+  final BigInt totalSizeBytes;
+  final bool importedToVault;
+
+  const ComicBuildResult({
+    required this.outputPaths,
+    required this.chapterCount,
+    required this.totalPages,
+    required this.totalSizeBytes,
+    required this.importedToVault,
+  });
+
+  @override
+  int get hashCode =>
+      outputPaths.hashCode ^
+      chapterCount.hashCode ^
+      totalPages.hashCode ^
+      totalSizeBytes.hashCode ^
+      importedToVault.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ComicBuildResult &&
+          runtimeType == other.runtimeType &&
+          outputPaths == other.outputPaths &&
+          chapterCount == other.chapterCount &&
+          totalPages == other.totalPages &&
+          totalSizeBytes == other.totalSizeBytes &&
+          importedToVault == other.importedToVault;
+}
+
+class ComicChapterBuildSpec {
+  final String sourceKind;
+  final String sourcePath;
+  final String innerPath;
+  final String title;
+  final String numberLabel;
+
+  const ComicChapterBuildSpec({
+    required this.sourceKind,
+    required this.sourcePath,
+    required this.innerPath,
+    required this.title,
+    required this.numberLabel,
+  });
+
+  @override
+  int get hashCode =>
+      sourceKind.hashCode ^
+      sourcePath.hashCode ^
+      innerPath.hashCode ^
+      title.hashCode ^
+      numberLabel.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ComicChapterBuildSpec &&
+          runtimeType == other.runtimeType &&
+          sourceKind == other.sourceKind &&
+          sourcePath == other.sourcePath &&
+          innerPath == other.innerPath &&
+          title == other.title &&
+          numberLabel == other.numberLabel;
+}
+
+class ComicOrganizeChapter {
+  final String id;
+
+  /// "dir" | "cbz_file" | "7z_file" | "zip_entry_dir" | "zip_nested_archive" | "7z_entry_dir" | "7z_nested_archive"
+  final String sourceKind;
+  final String sourcePath;
+  final String innerPath;
+  final String title;
+  final String numberLabel;
+  final int pageCount;
+  final String formatsSummary;
+  final BigInt sizeBytes;
+
+  const ComicOrganizeChapter({
+    required this.id,
+    required this.sourceKind,
+    required this.sourcePath,
+    required this.innerPath,
+    required this.title,
+    required this.numberLabel,
+    required this.pageCount,
+    required this.formatsSummary,
+    required this.sizeBytes,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      sourceKind.hashCode ^
+      sourcePath.hashCode ^
+      innerPath.hashCode ^
+      title.hashCode ^
+      numberLabel.hashCode ^
+      pageCount.hashCode ^
+      formatsSummary.hashCode ^
+      sizeBytes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ComicOrganizeChapter &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          sourceKind == other.sourceKind &&
+          sourcePath == other.sourcePath &&
+          innerPath == other.innerPath &&
+          title == other.title &&
+          numberLabel == other.numberLabel &&
+          pageCount == other.pageCount &&
+          formatsSummary == other.formatsSummary &&
+          sizeBytes == other.sizeBytes;
+}
+
+class ComicOrganizePreview {
+  final List<String> sourcePaths;
+  final String inferredTitle;
+  final String inferredAuthor;
+  final String inferredDescription;
+  final List<String> inferredTags;
+  final bool inferredMangaRtl;
+  final bool inferredWebtoon;
+  final String? detectedCoverPath;
+  final String detectedCoverLabel;
+  final Uint8List? coverPreviewBytes;
+  final int totalPages;
+  final BigInt totalSizeBytes;
+  final List<ComicOrganizeChapter> chapters;
+
+  const ComicOrganizePreview({
+    required this.sourcePaths,
+    required this.inferredTitle,
+    required this.inferredAuthor,
+    required this.inferredDescription,
+    required this.inferredTags,
+    required this.inferredMangaRtl,
+    required this.inferredWebtoon,
+    this.detectedCoverPath,
+    required this.detectedCoverLabel,
+    this.coverPreviewBytes,
+    required this.totalPages,
+    required this.totalSizeBytes,
+    required this.chapters,
+  });
+
+  @override
+  int get hashCode =>
+      sourcePaths.hashCode ^
+      inferredTitle.hashCode ^
+      inferredAuthor.hashCode ^
+      inferredDescription.hashCode ^
+      inferredTags.hashCode ^
+      inferredMangaRtl.hashCode ^
+      inferredWebtoon.hashCode ^
+      detectedCoverPath.hashCode ^
+      detectedCoverLabel.hashCode ^
+      coverPreviewBytes.hashCode ^
+      totalPages.hashCode ^
+      totalSizeBytes.hashCode ^
+      chapters.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ComicOrganizePreview &&
+          runtimeType == other.runtimeType &&
+          sourcePaths == other.sourcePaths &&
+          inferredTitle == other.inferredTitle &&
+          inferredAuthor == other.inferredAuthor &&
+          inferredDescription == other.inferredDescription &&
+          inferredTags == other.inferredTags &&
+          inferredMangaRtl == other.inferredMangaRtl &&
+          inferredWebtoon == other.inferredWebtoon &&
+          detectedCoverPath == other.detectedCoverPath &&
+          detectedCoverLabel == other.detectedCoverLabel &&
+          coverPreviewBytes == other.coverPreviewBytes &&
+          totalPages == other.totalPages &&
+          totalSizeBytes == other.totalSizeBytes &&
+          chapters == other.chapters;
 }
 
 class ComicPageInfo {
@@ -276,6 +561,228 @@ class DropPreviewItem {
           displayName == other.displayName &&
           category == other.category &&
           isDir == other.isDir;
+}
+
+class EpubBuildRequest {
+  final String sourcePath;
+  final String rulePreset;
+  final String? customRegex;
+  final int maxHeadingLen;
+  final bool stripIndent;
+  final String title;
+  final String author;
+  final String description;
+  final List<String> tags;
+  final String language;
+  final String? coverPath;
+  final Uint8List? coverBytes;
+  final String? coverExt;
+  final Uint32List excludedChapterIndices;
+  final List<ChapterTitleOverride> chapterTitleOverrides;
+
+  /// "library" | "vault" | "export" | "library_and_export" | "vault_and_export"
+  final String outputMode;
+  final String libraryRoot;
+  final String? exportDir;
+
+  const EpubBuildRequest({
+    required this.sourcePath,
+    required this.rulePreset,
+    this.customRegex,
+    required this.maxHeadingLen,
+    required this.stripIndent,
+    required this.title,
+    required this.author,
+    required this.description,
+    required this.tags,
+    required this.language,
+    this.coverPath,
+    this.coverBytes,
+    this.coverExt,
+    required this.excludedChapterIndices,
+    required this.chapterTitleOverrides,
+    required this.outputMode,
+    required this.libraryRoot,
+    this.exportDir,
+  });
+
+  @override
+  int get hashCode =>
+      sourcePath.hashCode ^
+      rulePreset.hashCode ^
+      customRegex.hashCode ^
+      maxHeadingLen.hashCode ^
+      stripIndent.hashCode ^
+      title.hashCode ^
+      author.hashCode ^
+      description.hashCode ^
+      tags.hashCode ^
+      language.hashCode ^
+      coverPath.hashCode ^
+      coverBytes.hashCode ^
+      coverExt.hashCode ^
+      excludedChapterIndices.hashCode ^
+      chapterTitleOverrides.hashCode ^
+      outputMode.hashCode ^
+      libraryRoot.hashCode ^
+      exportDir.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is EpubBuildRequest &&
+          runtimeType == other.runtimeType &&
+          sourcePath == other.sourcePath &&
+          rulePreset == other.rulePreset &&
+          customRegex == other.customRegex &&
+          maxHeadingLen == other.maxHeadingLen &&
+          stripIndent == other.stripIndent &&
+          title == other.title &&
+          author == other.author &&
+          description == other.description &&
+          tags == other.tags &&
+          language == other.language &&
+          coverPath == other.coverPath &&
+          coverBytes == other.coverBytes &&
+          coverExt == other.coverExt &&
+          excludedChapterIndices == other.excludedChapterIndices &&
+          chapterTitleOverrides == other.chapterTitleOverrides &&
+          outputMode == other.outputMode &&
+          libraryRoot == other.libraryRoot &&
+          exportDir == other.exportDir;
+}
+
+class EpubBuildResult {
+  final List<String> outputPaths;
+  final int chapterCount;
+  final BigInt totalChars;
+  final BigInt sizeBytes;
+  final bool importedToVault;
+
+  const EpubBuildResult({
+    required this.outputPaths,
+    required this.chapterCount,
+    required this.totalChars,
+    required this.sizeBytes,
+    required this.importedToVault,
+  });
+
+  @override
+  int get hashCode =>
+      outputPaths.hashCode ^
+      chapterCount.hashCode ^
+      totalChars.hashCode ^
+      sizeBytes.hashCode ^
+      importedToVault.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is EpubBuildResult &&
+          runtimeType == other.runtimeType &&
+          outputPaths == other.outputPaths &&
+          chapterCount == other.chapterCount &&
+          totalChars == other.totalChars &&
+          sizeBytes == other.sizeBytes &&
+          importedToVault == other.importedToVault;
+}
+
+class EpubOrganizePreview {
+  final String sourcePath;
+  final String detectedEncoding;
+  final bool isMarkdown;
+  final BigInt totalChars;
+  final String inferredTitle;
+  final String inferredAuthor;
+  final String inferredDescription;
+  final List<String> inferredTags;
+  final String? inferredCoverPath;
+  final Uint8List? coverPreviewBytes;
+  final String? regexError;
+  final List<EpubPreviewChapter> chapters;
+
+  const EpubOrganizePreview({
+    required this.sourcePath,
+    required this.detectedEncoding,
+    required this.isMarkdown,
+    required this.totalChars,
+    required this.inferredTitle,
+    required this.inferredAuthor,
+    required this.inferredDescription,
+    required this.inferredTags,
+    this.inferredCoverPath,
+    this.coverPreviewBytes,
+    this.regexError,
+    required this.chapters,
+  });
+
+  @override
+  int get hashCode =>
+      sourcePath.hashCode ^
+      detectedEncoding.hashCode ^
+      isMarkdown.hashCode ^
+      totalChars.hashCode ^
+      inferredTitle.hashCode ^
+      inferredAuthor.hashCode ^
+      inferredDescription.hashCode ^
+      inferredTags.hashCode ^
+      inferredCoverPath.hashCode ^
+      coverPreviewBytes.hashCode ^
+      regexError.hashCode ^
+      chapters.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is EpubOrganizePreview &&
+          runtimeType == other.runtimeType &&
+          sourcePath == other.sourcePath &&
+          detectedEncoding == other.detectedEncoding &&
+          isMarkdown == other.isMarkdown &&
+          totalChars == other.totalChars &&
+          inferredTitle == other.inferredTitle &&
+          inferredAuthor == other.inferredAuthor &&
+          inferredDescription == other.inferredDescription &&
+          inferredTags == other.inferredTags &&
+          inferredCoverPath == other.inferredCoverPath &&
+          coverPreviewBytes == other.coverPreviewBytes &&
+          regexError == other.regexError &&
+          chapters == other.chapters;
+}
+
+class EpubPreviewChapter {
+  final int index;
+  final String title;
+  final int charCount;
+  final int paragraphCount;
+  final String excerpt;
+
+  const EpubPreviewChapter({
+    required this.index,
+    required this.title,
+    required this.charCount,
+    required this.paragraphCount,
+    required this.excerpt,
+  });
+
+  @override
+  int get hashCode =>
+      index.hashCode ^
+      title.hashCode ^
+      charCount.hashCode ^
+      paragraphCount.hashCode ^
+      excerpt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is EpubPreviewChapter &&
+          runtimeType == other.runtimeType &&
+          index == other.index &&
+          title == other.title &&
+          charCount == other.charCount &&
+          paragraphCount == other.paragraphCount &&
+          excerpt == other.excerpt;
 }
 
 class LibraryScanResult {

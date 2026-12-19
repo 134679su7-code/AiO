@@ -178,4 +178,136 @@ pub struct AudioSpectrumData {
     pub frames: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpubPreviewChapter {
+    pub index: u32,
+    pub title: String,
+    pub char_count: u32,
+    pub paragraph_count: u32,
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpubOrganizePreview {
+    pub source_path: String,
+    pub detected_encoding: String,
+    pub is_markdown: bool,
+    pub total_chars: u64,
+    pub inferred_title: String,
+    pub inferred_author: String,
+    pub inferred_description: String,
+    pub inferred_tags: Vec<String>,
+    pub inferred_cover_path: Option<String>,
+    pub cover_preview_bytes: Option<Vec<u8>>,
+    pub regex_error: Option<String>,
+    pub chapters: Vec<EpubPreviewChapter>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChapterTitleOverride {
+    pub index: u32,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpubBuildRequest {
+    pub source_path: String,
+    pub rule_preset: String,
+    pub custom_regex: Option<String>,
+    pub max_heading_len: u32,
+    pub strip_indent: bool,
+    pub title: String,
+    pub author: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub language: String,
+    pub cover_path: Option<String>,
+    pub cover_bytes: Option<Vec<u8>>,
+    pub cover_ext: Option<String>,
+    pub excluded_chapter_indices: Vec<u32>,
+    pub chapter_title_overrides: Vec<ChapterTitleOverride>,
+    /// "library" | "vault" | "export" | "library_and_export" | "vault_and_export"
+    pub output_mode: String,
+    pub library_root: String,
+    pub export_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpubBuildResult {
+    pub output_paths: Vec<String>,
+    pub chapter_count: u32,
+    pub total_chars: u64,
+    pub size_bytes: u64,
+    pub imported_to_vault: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComicOrganizeChapter {
+    pub id: String,
+    /// "dir" | "cbz_file" | "7z_file" | "zip_entry_dir" | "zip_nested_archive" | "7z_entry_dir" | "7z_nested_archive"
+    pub source_kind: String,
+    pub source_path: String,
+    pub inner_path: String,
+    pub title: String,
+    pub number_label: String,
+    pub page_count: u32,
+    pub formats_summary: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComicOrganizePreview {
+    pub source_paths: Vec<String>,
+    pub inferred_title: String,
+    pub inferred_author: String,
+    pub inferred_description: String,
+    pub inferred_tags: Vec<String>,
+    pub inferred_manga_rtl: bool,
+    pub inferred_webtoon: bool,
+    pub detected_cover_path: Option<String>,
+    pub detected_cover_label: String,
+    pub cover_preview_bytes: Option<Vec<u8>>,
+    pub total_pages: u32,
+    pub total_size_bytes: u64,
+    pub chapters: Vec<ComicOrganizeChapter>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComicChapterBuildSpec {
+    pub source_kind: String,
+    pub source_path: String,
+    pub inner_path: String,
+    pub title: String,
+    pub number_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComicBuildRequest {
+    pub series_title: String,
+    pub author: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub manga_rtl: bool,
+    pub webtoon: bool,
+    pub auto_prefix_number: bool,
+    pub cover_path: Option<String>,
+    pub cover_bytes: Option<Vec<u8>>,
+    pub cover_ext: Option<String>,
+    pub use_first_page_as_cover: bool,
+    pub chapters: Vec<ComicChapterBuildSpec>,
+    /// "library" | "vault" | "export" | "library_and_export" | "vault_and_export"
+    pub output_mode: String,
+    pub library_root: String,
+    pub export_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComicBuildResult {
+    pub output_paths: Vec<String>,
+    pub chapter_count: u32,
+    pub total_pages: u32,
+    pub total_size_bytes: u64,
+    pub imported_to_vault: bool,
+}
+
 

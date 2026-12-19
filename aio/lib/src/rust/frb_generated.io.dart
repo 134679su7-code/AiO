@@ -37,6 +37,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool dco_decode_bool(dynamic raw);
 
   @protected
+  ComicBuildRequest dco_decode_box_autoadd_comic_build_request(dynamic raw);
+
+  @protected
+  EpubBuildRequest dco_decode_box_autoadd_epub_build_request(dynamic raw);
+
+  @protected
   double dco_decode_box_autoadd_f_64(dynamic raw);
 
   @protected
@@ -47,6 +53,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   int dco_decode_box_autoadd_u_8(dynamic raw);
+
+  @protected
+  ChapterTitleOverride dco_decode_chapter_title_override(dynamic raw);
+
+  @protected
+  ComicBuildRequest dco_decode_comic_build_request(dynamic raw);
+
+  @protected
+  ComicBuildResult dco_decode_comic_build_result(dynamic raw);
+
+  @protected
+  ComicChapterBuildSpec dco_decode_comic_chapter_build_spec(dynamic raw);
+
+  @protected
+  ComicOrganizeChapter dco_decode_comic_organize_chapter(dynamic raw);
+
+  @protected
+  ComicOrganizePreview dco_decode_comic_organize_preview(dynamic raw);
 
   @protected
   ComicPageInfo dco_decode_comic_page_info(dynamic raw);
@@ -70,6 +94,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DropTransferItem dco_decode_drop_transfer_item(dynamic raw);
 
   @protected
+  EpubBuildRequest dco_decode_epub_build_request(dynamic raw);
+
+  @protected
+  EpubBuildResult dco_decode_epub_build_result(dynamic raw);
+
+  @protected
+  EpubOrganizePreview dco_decode_epub_organize_preview(dynamic raw);
+
+  @protected
+  EpubPreviewChapter dco_decode_epub_preview_chapter(dynamic raw);
+
+  @protected
   double dco_decode_f_64(dynamic raw);
 
   @protected
@@ -80,6 +116,21 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<String> dco_decode_list_String(dynamic raw);
+
+  @protected
+  List<ChapterTitleOverride> dco_decode_list_chapter_title_override(
+    dynamic raw,
+  );
+
+  @protected
+  List<ComicChapterBuildSpec> dco_decode_list_comic_chapter_build_spec(
+    dynamic raw,
+  );
+
+  @protected
+  List<ComicOrganizeChapter> dco_decode_list_comic_organize_chapter(
+    dynamic raw,
+  );
 
   @protected
   List<ComicPageInfo> dco_decode_list_comic_page_info(dynamic raw);
@@ -95,6 +146,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<DropTransferItem> dco_decode_list_drop_transfer_item(dynamic raw);
+
+  @protected
+  List<EpubPreviewChapter> dco_decode_list_epub_preview_chapter(dynamic raw);
 
   @protected
   List<LrcLine> dco_decode_list_lrc_line(dynamic raw);
@@ -116,6 +170,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<PendingOfflineItem> dco_decode_list_pending_offline_item(dynamic raw);
+
+  @protected
+  Uint32List dco_decode_list_prim_u_32_strict(dynamic raw);
 
   @protected
   List<int> dco_decode_list_prim_u_8_loose(dynamic raw);
@@ -222,6 +279,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool sse_decode_bool(SseDeserializer deserializer);
 
   @protected
+  ComicBuildRequest sse_decode_box_autoadd_comic_build_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  EpubBuildRequest sse_decode_box_autoadd_epub_build_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   double sse_decode_box_autoadd_f_64(SseDeserializer deserializer);
 
   @protected
@@ -234,6 +301,34 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   int sse_decode_box_autoadd_u_8(SseDeserializer deserializer);
+
+  @protected
+  ChapterTitleOverride sse_decode_chapter_title_override(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ComicBuildRequest sse_decode_comic_build_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ComicBuildResult sse_decode_comic_build_result(SseDeserializer deserializer);
+
+  @protected
+  ComicChapterBuildSpec sse_decode_comic_chapter_build_spec(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ComicOrganizeChapter sse_decode_comic_organize_chapter(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ComicOrganizePreview sse_decode_comic_organize_preview(
+    SseDeserializer deserializer,
+  );
 
   @protected
   ComicPageInfo sse_decode_comic_page_info(SseDeserializer deserializer);
@@ -261,6 +356,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DropTransferItem sse_decode_drop_transfer_item(SseDeserializer deserializer);
 
   @protected
+  EpubBuildRequest sse_decode_epub_build_request(SseDeserializer deserializer);
+
+  @protected
+  EpubBuildResult sse_decode_epub_build_result(SseDeserializer deserializer);
+
+  @protected
+  EpubOrganizePreview sse_decode_epub_organize_preview(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  EpubPreviewChapter sse_decode_epub_preview_chapter(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   double sse_decode_f_64(SseDeserializer deserializer);
 
   @protected
@@ -273,6 +384,21 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer);
+
+  @protected
+  List<ChapterTitleOverride> sse_decode_list_chapter_title_override(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<ComicChapterBuildSpec> sse_decode_list_comic_chapter_build_spec(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<ComicOrganizeChapter> sse_decode_list_comic_organize_chapter(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<ComicPageInfo> sse_decode_list_comic_page_info(
@@ -292,6 +418,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<DropTransferItem> sse_decode_list_drop_transfer_item(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<EpubPreviewChapter> sse_decode_list_epub_preview_chapter(
     SseDeserializer deserializer,
   );
 
@@ -323,6 +454,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<PendingOfflineItem> sse_decode_list_pending_offline_item(
     SseDeserializer deserializer,
   );
+
+  @protected
+  Uint32List sse_decode_list_prim_u_32_strict(SseDeserializer deserializer);
 
   @protected
   List<int> sse_decode_list_prim_u_8_loose(SseDeserializer deserializer);
@@ -450,6 +584,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_bool(bool self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_comic_build_request(
+    ComicBuildRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_epub_build_request(
+    EpubBuildRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_f_64(double self, SseSerializer serializer);
 
   @protected
@@ -463,6 +609,42 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_box_autoadd_u_8(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_chapter_title_override(
+    ChapterTitleOverride self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_comic_build_request(
+    ComicBuildRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_comic_build_result(
+    ComicBuildResult self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_comic_chapter_build_spec(
+    ComicChapterBuildSpec self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_comic_organize_chapter(
+    ComicOrganizeChapter self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_comic_organize_preview(
+    ComicOrganizePreview self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_comic_page_info(ComicPageInfo self, SseSerializer serializer);
@@ -498,6 +680,30 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_epub_build_request(
+    EpubBuildRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_epub_build_result(
+    EpubBuildResult self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_epub_organize_preview(
+    EpubOrganizePreview self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_epub_preview_chapter(
+    EpubPreviewChapter self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_f_64(double self, SseSerializer serializer);
 
   @protected
@@ -511,6 +717,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_chapter_title_override(
+    List<ChapterTitleOverride> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_comic_chapter_build_spec(
+    List<ComicChapterBuildSpec> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_comic_organize_chapter(
+    List<ComicOrganizeChapter> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_comic_page_info(
@@ -539,6 +763,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_drop_transfer_item(
     List<DropTransferItem> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_epub_preview_chapter(
+    List<EpubPreviewChapter> self,
     SseSerializer serializer,
   );
 
@@ -578,6 +808,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_pending_offline_item(
     List<PendingOfflineItem> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_prim_u_32_strict(
+    Uint32List self,
     SseSerializer serializer,
   );
 

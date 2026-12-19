@@ -21,8 +21,10 @@ import 'package:aio/features/sync/quick_drop_platform.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/sync/sync_queue_sheet.dart';
 import 'package:aio/features/sync/sync_ring_button.dart';
+import 'package:aio/features/tools/tools_tab.dart';
 import 'package:aio/features/update/update_controller.dart';
 import 'package:aio/features/vault/vault_ui.dart';
+import 'package:aio/src/rust/api/models.dart';
 import 'package:aio/src/rust/api/sync.dart';
 
 class AioShell extends StatefulWidget {
@@ -49,11 +51,17 @@ class _AioShellState extends State<AioShell>
       MethodChannel('com.aio.media.aio/device_network');
   int _tabIndex = 0;
   final Set<int> _mountedTabs = {};
+  final ToolsTabController _toolsController = ToolsTabController();
   late final AnimationController _tabFadeCtrl;
   late final CurvedAnimation _tabFadeAnim;
   DateTime? _lastForegroundScanAt;
   DateTime? _lastBackPressedAt;
   bool _sharePickerOpen = false;
+
+  bool get _hasDesktopToolsTab => Platform.isWindows;
+  int get _toolsTabIndex => 3;
+  int get _settingsTabIndex => _hasDesktopToolsTab ? 4 : 3;
+  int get _tabCount => _hasDesktopToolsTab ? 5 : 4;
 
   @override
   void initState() {
@@ -118,6 +126,7 @@ class _AioShellState extends State<AioShell>
 
   @override
   void dispose() {
+    _toolsController.dispose();
     _tabFadeAnim.dispose();
     _tabFadeCtrl.dispose();
     WidgetsBinding.instance.removeObserver(this);
@@ -263,7 +272,16 @@ class _AioShellState extends State<AioShell>
     }
   }
 
-  void _openSettings() => _selectTab(3);
+  void _openSettings() => _selectTab(_settingsTabIndex);
+
+  void _openConvertNovelToEpub(NovelItem novel) {
+    if (!_hasDesktopToolsTab) return;
+    _toolsController.openEpubTool(
+      sourcePath: novel.absPath,
+      fromLibraryNovel: novel,
+    );
+    _selectTab(_toolsTabIndex);
+  }
 
   void _openSyncQueue({int initialTab = 0}) {
     SyncQueueSheet.show(
@@ -391,40 +409,49 @@ class _AioShellState extends State<AioShell>
   }
 
   Widget _buildTabPage(int idx, Widget? mobileBadge) {
-    switch (idx) {
-      case 0:
-        return NovelTab(
-          appState: widget.appState,
-          music: widget.music,
-          sync: widget.sync,
-          onOpenSettings: _openSettings,
-          mobileStatusBadge: mobileBadge,
-        );
-      case 1:
-        return ComicTab(
-          appState: widget.appState,
-          music: widget.music,
-          sync: widget.sync,
-          onOpenSettings: _openSettings,
-          mobileStatusBadge: mobileBadge,
-        );
-      case 2:
-        return MusicTab(
-          appState: widget.appState,
-          music: widget.music,
-          sync: widget.sync,
-          onOpenSettings: _openSettings,
-          mobileStatusBadge: mobileBadge,
-        );
-      default:
-        return SettingsTab(
-          appState: widget.appState,
-          music: widget.music,
-          sync: widget.sync,
-          updater: widget.updater,
-          mobileStatusBadge: mobileBadge,
-        );
+    if (idx == 0) {
+      return NovelTab(
+        appState: widget.appState,
+        music: widget.music,
+        sync: widget.sync,
+        onOpenSettings: _openSettings,
+        mobileStatusBadge: mobileBadge,
+        onConvertTxtToEpub: _hasDesktopToolsTab ? _openConvertNovelToEpub : null,
+      );
     }
+    if (idx == 1) {
+      return ComicTab(
+        appState: widget.appState,
+        music: widget.music,
+        sync: widget.sync,
+        onOpenSettings: _openSettings,
+        mobileStatusBadge: mobileBadge,
+      );
+    }
+    if (idx == 2) {
+      return MusicTab(
+        appState: widget.appState,
+        music: widget.music,
+        sync: widget.sync,
+        onOpenSettings: _openSettings,
+        mobileStatusBadge: mobileBadge,
+      );
+    }
+    if (_hasDesktopToolsTab && idx == _toolsTabIndex) {
+      return ToolsTab(
+        appState: widget.appState,
+        controller: _toolsController,
+        onOpenNovelTab: () => _selectTab(0),
+        onOpenComicTab: () => _selectTab(1),
+      );
+    }
+    return SettingsTab(
+      appState: widget.appState,
+      music: widget.music,
+      sync: widget.sync,
+      updater: widget.updater,
+      mobileStatusBadge: mobileBadge,
+    );
   }
 
   @override
@@ -454,7 +481,7 @@ class _AioShellState extends State<AioShell>
             // Lazy-mounted keep-alive tabs with crisp zero-overlap fade-in:
             // preserves scroll positions, eliminates remount jank on tab switch,
             // and never double-exposes outgoing & incoming tabs.
-            for (var i = 0; i < 4; i++)
+            for (var i = 0; i < _tabCount; i++)
               if (_mountedTabs.contains(i))
                 Offstage(
                   key: ValueKey('aio_tab_$i'),
@@ -508,6 +535,14 @@ class _AioShellState extends State<AioShell>
           ],
         );
 
+        final onToolsTab = _hasDesktopToolsTab && _tabIndex == _toolsTabIndex;
+        final dropInterceptor =
+            onToolsTab ? _toolsController.routeDroppedPaths : null;
+        final dropTitle = onToolsTab ? '松手载入桌面整理工具' : null;
+        final dropSubtitle = onToolsTab
+            ? '自动识别 .txt / .md（转 EPUB 3）或漫画文件夹 / .zip / .7z（无损打包 CBZ）'
+            : null;
+
         if (isWide) {
           final wideScaffold = StableSystemInsetsScope(
             child: DesktopDropHost(
@@ -515,6 +550,9 @@ class _AioShellState extends State<AioShell>
               sync: widget.sync,
               onOpenSettings: _openSettings,
               onOpenDropCenter: () => _openSyncQueue(initialTab: 0),
+              onInterceptDrop: dropInterceptor,
+              customDropTitle: dropTitle,
+              customDropSubtitle: dropSubtitle,
               child: Scaffold(
               body: Row(
                 children: [
@@ -566,6 +604,12 @@ class _AioShellState extends State<AioShell>
                                 selectedIcon: Icon(Icons.music_note_rounded),
                                 label: Text('音乐'),
                               ),
+                              if (_hasDesktopToolsTab)
+                                const NavigationRailDestination(
+                                  icon: Icon(Icons.handyman_outlined),
+                                  selectedIcon: Icon(Icons.handyman_rounded),
+                                  label: Text('工具'),
+                                ),
                               NavigationRailDestination(
                                 icon: _buildSettingsNavIcon(selected: false),
                                 selectedIcon:
@@ -612,6 +656,9 @@ class _AioShellState extends State<AioShell>
             sync: widget.sync,
             onOpenSettings: _openSettings,
             onOpenDropCenter: () => _openSyncQueue(initialTab: 0),
+            onInterceptDrop: dropInterceptor,
+            customDropTitle: dropTitle,
+            customDropSubtitle: dropSubtitle,
             child: Scaffold(
             body: SafeArea(child: mainContent),
             bottomNavigationBar: NavigationBar(
@@ -636,6 +683,12 @@ class _AioShellState extends State<AioShell>
                   selectedIcon: Icon(Icons.music_note_rounded),
                   label: '音乐',
                 ),
+                if (_hasDesktopToolsTab)
+                  const NavigationDestination(
+                    icon: Icon(Icons.handyman_outlined),
+                    selectedIcon: Icon(Icons.handyman_rounded),
+                    label: '工具',
+                  ),
                 NavigationDestination(
                   icon: _buildSettingsNavIcon(selected: false),
                   selectedIcon: _buildSettingsNavIcon(selected: true),
