@@ -347,3 +347,22 @@ Future<ComicBuildResult> buildComicCbzSeries({
 
 Future<Uint8List> decodePreviewImageFile({required String absPath}) =>
     RustLib.instance.api.crateApiMediaDecodePreviewImageFile(absPath: absPath);
+
+/// Streams a novel, music track (single original file), or comic (lossless `.zip` bundle
+/// containing `<title>/...`) to `dest_path`, supporting both Public Library and Encrypted Vault.
+/// Never touches Public Library or triggers cross-device sync when exporting from Vault.
+Future<BigInt> exportMediaItem({
+  required String category,
+  required String itemId,
+  required String sourcePath,
+  required String title,
+  required String destPath,
+  required bool isVault,
+}) => RustLib.instance.api.crateApiMediaExportMediaItem(
+  category: category,
+  itemId: itemId,
+  sourcePath: sourcePath,
+  title: title,
+  destPath: destPath,
+  isVault: isVault,
+);

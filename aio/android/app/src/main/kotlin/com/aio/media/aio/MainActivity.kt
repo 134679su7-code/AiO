@@ -643,6 +643,50 @@ class MainActivity : AudioServiceActivity() {
                         result.error("SHARE_ERR", e.message ?: "无法分享文件", null)
                     }
                 }
+                "exportFileToDownloads" -> {
+                    val args = call.arguments as? Map<*, *>
+                    val srcPath = (args?.get("sourcePath") as? String)?.trim() ?: ""
+                    val fileName = (args?.get("fileName") as? String)?.trim() ?: ""
+                    val deleteSource = (args?.get("deleteSource") as? Boolean) == true
+                    if (srcPath.isEmpty() || fileName.isEmpty()) {
+                        result.error("BAD_ARG", "导出源路径或文件名为空", null)
+                        return@setMethodCallHandler
+                    }
+                    shareExecutor.execute {
+                        try {
+                            val res = exportFileToPublicDownloads(File(srcPath), fileName, deleteSource)
+                            mainHandler.post { result.success(res) }
+                        } catch (e: Exception) {
+                            mainHandler.post {
+                                result.error("EXPORT_ERR", e.message ?: "导出到下载目录失败", null)
+                            }
+                        }
+                    }
+                }
+                "shareContentUri" -> {
+                    val args = call.arguments as? Map<*, *>
+                    val uriStr = (args?.get("uri") as? String)?.trim() ?: ""
+                    val mimeType = (args?.get("mimeType") as? String)?.trim().orEmpty().ifEmpty { "*/*" }
+                    if (uriStr.isEmpty()) {
+                        result.error("BAD_ARG", "分享 URI 为空", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        val parsed = Uri.parse(uriStr)
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = mimeType
+                            putExtra(Intent.EXTRA_STREAM, parsed)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        val chooser = Intent.createChooser(sendIntent, "分享导出文件").apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(chooser)
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.error("SHARE_ERR", e.message ?: "无法分享文件", null)
+                    }
+                }
                 else -> result.notImplemented()
             }
         }
@@ -651,7 +695,7 @@ class MainActivity : AudioServiceActivity() {
     private fun cleanupOldIncomingShares() {
         shareExecutor.execute {
             val cutoff = System.currentTimeMillis() - 24L * 3600L * 1000L
-            for (sub in listOf("incoming_share", "share_open")) {
+            for (sub in listOf("incoming_share", "share_open", "aio_export")) {
                 val dir = File(cacheDir, sub)
                 if (!dir.isDirectory) continue
                 dir.listFiles()?.forEach { f ->
@@ -776,9 +820,16 @@ class MainActivity : AudioServiceActivity() {
             "gif" -> "image/gif"
             "bmp" -> "image/bmp"
             "pdf" -> "application/pdf"
+            "epub" -> "application/epub+zip"
             "txt" -> "text/plain"
+            "zip", "cbz" -> "application/zip"
+            "mp3" -> "audio/mpeg"
+            "flac" -> "audio/flac"
+            "wav" -> "audio/wav"
+            "m4a", "aac" -> "audio/mp4"
+            "ogg", "opus" -> "audio/ogg"
             "apk" -> "application/vnd.android.package-archive"
-            else -> "*/*"
+            else -> "application/octet-stream"
         }
     }
 
@@ -821,6 +872,95 @@ class MainActivity : AudioServiceActivity() {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         startActivity(chooser)
+    }
+
+    private fun exportFileToPublicDownloads(
+        srcFile: File,
+        fileName: String,
+        deleteSource: Boolean
+    ): Map<String, String> {
+        if (!srcFile.isFile) throw IllegalStateException("待导出的文件不存在")
+        val safeName = fileName
+            .replace(Regex("""[\\/:*?"<>|\r\n]+"""), "_")
+            .trim()
+            .ifEmpty { srcFile.name.ifEmpty { "AiO_export.bin" } }
+        val mime = detectMimeType(File(safeName))
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                    put(MediaStore.Downloads.MIME_TYPE, mime)
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/AiO")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IllegalStateException("无法在系统下载目录创建文件")
+                try {
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        srcFile.inputStream().use { inp -> inp.copyTo(out, 64 * 1024) }
+                    } ?: throw IllegalStateException("无法打开系统下载目录输出流")
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    contentResolver.update(uri, values, null, null)
+                } catch (e: Exception) {
+                    contentResolver.delete(uri, null, null)
+                    throw e
+                }
+                var resolvedName = safeName
+                try {
+                    contentResolver.query(
+                        uri,
+                        arrayOf(MediaStore.Downloads.DISPLAY_NAME),
+                        null,
+                        null,
+                        null
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val idx = cursor.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+                            if (idx >= 0) {
+                                val actual = cursor.getString(idx)
+                                if (!actual.isNullOrBlank()) resolvedName = actual
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+                return mapOf(
+                    "displayPath" to "Download/AiO/$resolvedName",
+                    "contentUri" to uri.toString(),
+                    "mimeType" to mime
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                val dlDir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "AiO"
+                ).apply { mkdirs() }
+                var dest = File(dlDir, safeName)
+                if (dest.exists()) {
+                    val dot = safeName.lastIndexOf('.')
+                    val stem = if (dot > 0) safeName.substring(0, dot) else safeName
+                    val ext = if (dot > 0) safeName.substring(dot) else ""
+                    var idx = 2
+                    while (dest.exists() && idx < 10000) {
+                        dest = File(dlDir, "$stem ($idx)$ext")
+                        idx++
+                    }
+                }
+                srcFile.inputStream().use { inp ->
+                    dest.outputStream().use { out -> inp.copyTo(out, 64 * 1024) }
+                }
+                return mapOf(
+                    "displayPath" to "Download/AiO/${dest.name}",
+                    "filePath" to dest.absolutePath,
+                    "mimeType" to mime
+                )
+            }
+        } finally {
+            if (deleteSource) {
+                try { srcFile.delete() } catch (_: Exception) {}
+            }
+        }
     }
 
     private fun saveImageBytesToGallery(bytes: ByteArray, fileName: String) {

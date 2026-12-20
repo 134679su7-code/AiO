@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
+import 'package:aio/core/services/media_export_service.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
 import 'package:aio/core/widgets/async_cover.dart';
@@ -211,6 +212,10 @@ class _MusicTabState extends State<MusicTab> {
         const PopupMenuItem(value: 'info', child: Text('音频详情')),
         if (isVault)
           const PopupMenuItem(value: 'vault_send', child: Text('隐私互传给其他设备…')),
+        PopupMenuItem(
+          value: 'export_file',
+          child: Text(isVault ? '解密导出音频…' : '导出音频…'),
+        ),
         if (isVault)
           const PopupMenuItem(value: 'export_public', child: Text('移出到公开书库')),
         if (Platform.isWindows && !isVault)
@@ -292,6 +297,11 @@ class _MusicTabState extends State<MusicTab> {
                 title: const Text('隐私互传给其他设备…'),
                 onTap: () => Navigator.pop(ctx, 'vault_send'),
               ),
+            ListTile(
+              leading: const Icon(Icons.download_outlined),
+              title: Text(isVault ? '解密导出音频…' : '导出音频…'),
+              onTap: () => Navigator.pop(ctx, 'export_file'),
+            ),
             if (isVault)
               ListTile(
                 leading: const Icon(Icons.drive_file_move_rtl_outlined),
@@ -367,6 +377,8 @@ class _MusicTabState extends State<MusicTab> {
         itemId: track.id,
         displayTitle: track.title,
       );
+    } else if (action == 'export_file') {
+      await MediaExportService.exportMusic(context, track);
     } else if (action == 'export_public') {
       try {
         await widget.appState.exportVaultItemToPublic(

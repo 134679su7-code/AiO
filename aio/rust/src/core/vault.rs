@@ -15,7 +15,7 @@ use chacha20poly1305::{
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -2051,6 +2051,182 @@ pub fn export_vault_item_to_public(
     }
 
     Ok(out_path_str)
+}
+
+/// Streams a single encrypted Vault novel or music track directly to an arbitrary external
+/// `dest` path (NEVER touching Public Library, NEVER triggering sync, keeping the Vault original).
+pub fn export_vault_single_file_to_path(
+    category: &str,
+    item_id: &str,
+    dest: &Path,
+) -> Result<u64> {
+    let sess = active_session()?;
+    let idx = load_index(&sess)?;
+    let blob_id = match category {
+        "novel" => idx
+            .novels
+            .iter()
+            .find(|n| n.id == item_id)
+            .map(|n| n.blob_id.clone())
+            .ok_or_else(|| anyhow!("未找到该隐私图书"))?,
+        "music" => idx
+            .tracks
+            .iter()
+            .find(|t| t.id == item_id)
+            .map(|t| t.blob_id.clone())
+            .ok_or_else(|| anyhow!("未找到该隐私曲目"))?,
+        _ => return Err(anyhow!("仅支持单文件导出小说或音乐")),
+    };
+
+    decrypt_blob_to_file(
+        &vault_blob_path(&sess.library_root, &blob_id),
+        dest,
+        &sess.data_key,
+    )?;
+    let size = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+    Ok(size)
+}
+
+/// Streams an encrypted Vault comic series directly into a lossless `ZIP_STORED` `.zip` archive
+/// wrapped in `<safe_title>/` (containing `ComicInfo.xml`, `cover.*`, and all chapter `.cbz` files).
+/// Zero temp plaintext files on disk, zero touch on Public Library, zero sync triggered.
+pub fn export_vault_comic_to_zip(series_id: &str, dest_zip: &Path) -> Result<u64> {
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    let sess = active_session()?;
+    let idx = load_index(&sess)?;
+    let rec = idx
+        .comics
+        .iter()
+        .find(|c| c.id == series_id)
+        .ok_or_else(|| anyhow!("未找到该隐私漫画"))?;
+
+    let safe_root: String = rec
+        .title
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim_matches(|c| c == '.' || c == ' ')
+        .to_string();
+    let folder = if safe_root.is_empty() || safe_root == "." || safe_root == ".." {
+        "未命名漫画".to_string()
+    } else {
+        safe_root
+    };
+
+    if let Some(parent) = dest_zip.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = dest_zip.with_extension(format!("aio_zip_{}.tmp", now_ms()));
+
+    let write_res = (|| -> Result<()> {
+        let out_file = File::create(&tmp)?;
+        let mut writer = ZipWriter::new(out_file);
+        let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        // 1. Embed ComicInfo.xml series metadata so re-importing preserves author/tags/reading direction
+        let xml = crate::core::organizer::build_comic_info_xml_string(
+            &rec.title,
+            None,
+            None,
+            &rec.author,
+            &rec.description,
+            &rec.tags,
+            rec.volumes.iter().map(|v| v.page_count).sum(),
+            rec.manga_rtl_hint,
+            rec.webtoon_hint,
+        );
+        writer.start_file(format!("{}/ComicInfo.xml", folder), deflated)?;
+        writer.write_all(xml.as_bytes())?;
+
+        // 2. Stream custom cover (if present)
+        if let Some(ref cb) = rec.cover_blob_id {
+            let cover_blob = vault_blob_path(&sess.library_root, cb);
+            if cover_blob.is_file() {
+                let ext = rec.cover_ext.as_deref().unwrap_or("jpg");
+                let stored =
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+                writer.start_file(format!("{}/cover.{}", folder, ext), stored)?;
+                decrypt_blob_to_writer(&cover_blob, &mut writer, &sess.data_key)?;
+            }
+        }
+
+        // 3. Stream every chapter blob directly into ZIP_STORED entry
+        let mut used_names: HashSet<String> = HashSet::new();
+        for (i, vol) in rec.volumes.iter().enumerate() {
+            let blob_path = vault_blob_path(&sess.library_root, &vol.blob_id);
+            if !blob_path.is_file() {
+                continue;
+            }
+            let raw_name = if vol.orig_filename.trim().is_empty() {
+                format!("{:03}.cbz", i + 1)
+            } else {
+                vol.orig_filename.trim().to_string()
+            };
+            let clean_name: String = raw_name
+                .chars()
+                .map(|c| {
+                    if c.is_control()
+                        || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                    {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let mut final_name = if clean_name.is_empty() {
+                format!("{:03}.cbz", i + 1)
+            } else {
+                clean_name
+            };
+            if !used_names.insert(final_name.to_ascii_lowercase()) {
+                let p = Path::new(&final_name);
+                let stem = p
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| format!("{:03}", i + 1));
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("cbz");
+                for dup in 2..10000 {
+                    let cand = format!("{} ({}).{}", stem, dup, ext);
+                    if used_names.insert(cand.to_ascii_lowercase()) {
+                        final_name = cand;
+                        break;
+                    }
+                }
+            }
+
+            let blob_len = fs::metadata(&blob_path).map(|m| m.len()).unwrap_or(0);
+            let opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .large_file(blob_len > 3_500_000_000);
+            writer.start_file(format!("{}/{}", folder, final_name), opts)?;
+            decrypt_blob_to_writer(&blob_path, &mut writer, &sess.data_key)?;
+        }
+
+        writer.finish()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    if dest_zip.exists() {
+        let _ = fs::remove_file(dest_zip);
+    }
+    fs::rename(&tmp, dest_zip)?;
+    let size = fs::metadata(dest_zip).map(|m| m.len()).unwrap_or(0);
+    Ok(size)
 }
 
 #[allow(clippy::too_many_arguments)]

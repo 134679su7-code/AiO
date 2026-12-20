@@ -64,6 +64,9 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
   bool _reconcilingAutoName = false;
   DateTime? _lastNetEventAt;
   DateTime? _pausedAt;
+  DateTime? _lastSyncShelfScanAt;
+  bool _hasPendingGlobalStatePush = false;
+  bool _wasWsConnected = false;
   String? revokedNotice;
   final Set<String> _deletedDropIds = <String>{};
   bool _disposed = false;
@@ -886,17 +889,38 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       }
     }
 
-    // 1. If files were pulled or deleted by sync, silently refresh the local shelf
+    // 1. If files were pulled or deleted by sync, silently refresh the local shelf.
+    //    During large bulk downloads (e.g. a 900-chapter comic), throttle shelf rescans to at
+    //    most once every 3s so we never thrash disk or wipe cover caches 900 times, then flush
+    //    immediately the instant the download batch completes.
     if (next.libraryChangedSeq > _lastLibrarySeq) {
-      _lastLibrarySeq = next.libraryChangedSeq;
-      _suppressScanTrigger = true;
-      try {
-        appState.clearCoverMemoryCache();
-        await appState.scanLibrary();
-      } catch (_) {
-      } finally {
-        _suppressScanTrigger = false;
+      final now = DateTime.now();
+      final bulkDownloading = next.activeDownloadCount > 0;
+      final due = !bulkDownloading ||
+          _lastSyncShelfScanAt == null ||
+          now.difference(_lastSyncShelfScanAt!) >= const Duration(seconds: 3);
+      if (due) {
+        _lastLibrarySeq = next.libraryChangedSeq;
+        _lastSyncShelfScanAt = now;
+        _suppressScanTrigger = true;
+        try {
+          if (!bulkDownloading) {
+            appState.clearCoverMemoryCache();
+          }
+          await appState.scanLibrary(silent: true);
+        } catch (_) {
+        } finally {
+          _suppressScanTrigger = false;
+        }
       }
+    }
+
+    // 1b. If a previous global-state push failed while offline/reconnecting, retry immediately
+    //     once the WebSocket coordinator connection comes back online.
+    final reconnected = next.wsConnected && !_wasWsConnected;
+    _wasWsConnected = next.wsConnected;
+    if (reconnected && _hasPendingGlobalStatePush) {
+      _schedulePushGlobalState();
     }
 
     // 2. If newer global settings / progress / playlists arrived from another device, merge cleanly
@@ -1004,6 +1028,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void _schedulePushGlobalState() {
+    _hasPendingGlobalStatePush = true;
     if (!status.running) return;
     _pushDebounce?.cancel();
     _pushDebounce = Timer(const Duration(milliseconds: 1200), () async {
@@ -1014,6 +1039,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
           jsonPayload: bundle,
           knownRevision: BigInt.from(appState.device.lastAppliedStateRevision),
         );
+        _hasPendingGlobalStatePush = false;
         final revInt = newRev.toInt();
         if (revInt > _lastAppliedRemoteRev) {
           _lastAppliedRemoteRev = revInt;
@@ -1024,7 +1050,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
           );
         }
       } catch (_) {
-        // Silent retry on next mutation or sync cycle
+        // `_hasPendingGlobalStatePush` stays true -> automatically retried upon reconnect
       }
     });
   }

@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
+import 'package:aio/core/services/media_export_service.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/utils/chapter_title_formatter.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
@@ -1203,6 +1204,12 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                                     itemId: s.id,
                                     displayTitle: s.title,
                                   );
+                                } else if (v == 'export_zip') {
+                                  await MediaExportService.exportComic(
+                                    context,
+                                    widget.appState,
+                                    s,
+                                  );
                                 } else if (v == 'export_public') {
                                   await widget.appState.exportVaultItemToPublic(
                                     'comic',
@@ -1238,6 +1245,10 @@ class _ComicDetailPageState extends State<ComicDetailPage> {
                                       value: 'vault_send',
                                       child: Text('隐私互传给其他设备…'),
                                     ),
+                                  PopupMenuItem(
+                                    value: 'export_zip',
+                                    child: Text(isVault ? '解密导出为 ZIP…' : '导出为 ZIP…'),
+                                  ),
                                   if (isVault)
                                     const PopupMenuItem(
                                       value: 'export_public',

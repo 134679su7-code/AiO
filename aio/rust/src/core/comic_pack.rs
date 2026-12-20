@@ -592,6 +592,142 @@ pub fn count_cbz_chapters(dir: &Path) -> BTreeMap<String, u64> {
     out
 }
 
+/// Copies a Public Library single-file novel or music track directly to `dest_path`,
+/// using a temporary sibling file + rename for crash safety.
+pub fn export_public_single_file_to_path(source_path: &Path, dest_path: &Path) -> Result<u64> {
+    if !source_path.is_file() {
+        return Err(anyhow!("未找到源文件: {}", source_path.display()));
+    }
+    if let Some(parent) = dest_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if let (Ok(src_canon), Ok(dst_canon)) =
+        (fs::canonicalize(source_path), fs::canonicalize(dest_path))
+    {
+        if src_canon == dst_canon {
+            return Ok(fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0));
+        }
+    }
+    let tmp = dest_path.with_extension(format!("aio_exp_{}.tmp", now_ms()));
+    if let Err(e) = fs::copy(source_path, &tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if dest_path.exists() {
+        let _ = fs::remove_file(dest_path);
+    }
+    if let Err(e) = fs::rename(&tmp, dest_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0))
+}
+
+/// Packages a Public Library comic (multi-chapter directory, image folder, or standalone `.cbz`)
+/// into a lossless `ZIP_STORED` `.zip` archive wrapped cleanly inside `<safe_title>/`.
+pub fn export_public_comic_to_zip(
+    source_path: &Path,
+    series_title: &str,
+    dest_zip: &Path,
+) -> Result<u64> {
+    if !source_path.exists() {
+        return Err(anyhow!("未找到漫画源路径: {}", source_path.display()));
+    }
+    if let Some(parent) = dest_zip.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let folder = sanitize_fs_name(series_title, "未命名漫画");
+    let tmp = dest_zip.with_extension(format!("aio_zip_{}.tmp", now_ms()));
+
+    let write_res = (|| -> Result<()> {
+        let out_file = File::create(&tmp)?;
+        let mut writer = ZipWriter::new(out_file);
+
+        let write_disk_entry =
+            |writer: &mut ZipWriter<File>, entry_name: &str, file_path: &Path| -> Result<()> {
+                let len = fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
+                let is_xml = file_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("xml"))
+                    .unwrap_or(false);
+                let opts = SimpleFileOptions::default()
+                    .compression_method(if is_xml {
+                        CompressionMethod::Deflated
+                    } else {
+                        CompressionMethod::Stored
+                    })
+                    .large_file(len > 3_500_000_000);
+                writer.start_file(entry_name, opts)?;
+                let mut src = File::open(file_path)?;
+                io::copy(&mut src, writer)?;
+                Ok(())
+            };
+
+        if source_path.is_file() {
+            // Standalone single-chapter `.cbz` / `.zip`
+            let file_name = source_path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("{}.cbz", folder));
+            write_disk_entry(&mut writer, &format!("{}/{}", folder, file_name), source_path)?;
+        } else if source_path.is_dir() {
+            // Collect all non-junk files in deterministic natural order
+            let mut rel_files: Vec<(String, PathBuf)> = Vec::new();
+            for entry in WalkDir::new(source_path)
+                .into_iter()
+                .filter_entry(|e| {
+                    e.depth() == 0 || !is_hidden_or_junk(&e.file_name().to_string_lossy())
+                })
+                .flatten()
+            {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let p = entry.path();
+                if let (Ok(p_c), Ok(t_c)) = (fs::canonicalize(p), fs::canonicalize(&tmp)) {
+                    if p_c == t_c {
+                        continue;
+                    }
+                }
+                let rel = p
+                    .strip_prefix(source_path)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if rel.is_empty() {
+                    continue;
+                }
+                rel_files.push((rel, p.to_path_buf()));
+            }
+            if rel_files.is_empty() {
+                return Err(anyhow!("该漫画目录下没有可导出的文件"));
+            }
+            rel_files.sort_by(|a, b| natural_cmp(&a.0, &b.0));
+            for (rel, abs) in rel_files {
+                write_disk_entry(&mut writer, &format!("{}/{}", folder, rel), &abs)?;
+            }
+        } else {
+            return Err(anyhow!("不支持的漫画源类型"));
+        }
+
+        writer.finish()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    if dest_zip.exists() {
+        let _ = fs::remove_file(dest_zip);
+    }
+    fs::rename(&tmp, dest_zip)?;
+    Ok(fs::metadata(dest_zip).map(|m| m.len()).unwrap_or(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -731,6 +867,48 @@ mod tests {
         let v_multi = v_scan.comics.iter().find(|c| c.title == "星海漫游").unwrap();
         assert_eq!(v_multi.volumes.len(), 2);
         assert_eq!(v_multi.cover_volume_kind, "file");
+
+        // Verify Vault comic exports directly to a lossless `.zip` that re-imports cleanly into Public Library!
+        let exported_vault_zip = base.join("exported_vault_星海漫游.zip");
+        let zsize = vault::export_vault_comic_to_zip(&v_multi.id, &exported_vault_zip).unwrap();
+        assert!(zsize > 0 && exported_vault_zip.is_file());
+        // Verify public export of multi-chapter comic `.zip` also roundtrips cleanly!
+        let exported_pub_zip = base.join("exported_pub_星海漫游.zip");
+        let psize = export_public_comic_to_zip(
+            &lib.join("Comics").join("星海漫游"),
+            "星海漫游",
+            &exported_pub_zip,
+        )
+        .unwrap();
+        assert!(psize > 0 && exported_pub_zip.is_file());
+
+        // Verify single-file novel/music export directly from Vault (zero touch on Public Library)
+        let txt_src = base.join("密档笔记.txt");
+        fs::write(&txt_src, "第一章 起点\n秘密内容正文。").unwrap();
+        let _ = vault::import_paths_to_vault(&[txt_src.to_string_lossy().to_string()], false).unwrap();
+        let v_scan2 = vault::scan_vault_library().unwrap();
+        let v_novel = &v_scan2.novels[0];
+        let exported_novel = base.join("exported_密档笔记.txt");
+        let nsize = vault::export_vault_single_file_to_path("novel", &v_novel.id, &exported_novel).unwrap();
+        assert!(nsize > 0);
+        assert_eq!(fs::read_to_string(&exported_novel).unwrap(), "第一章 起点\n秘密内容正文。");
+
+        // Re-import the Vault-exported comic zip into a fresh clean library to verify 100% lossless roundtrip!
+        let lib2 = base.join("Library2");
+        fs::create_dir_all(lib2.join("Comics")).unwrap();
+        let re_sum = importer::import_dropped(
+            &lib2.to_string_lossy(),
+            &[exported_vault_zip.to_string_lossy().to_string()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(re_sum.imported_comics, 1);
+        let re_scan = comic::scan_comics_dir(&lib2, &lib2.join("Comics"));
+        assert_eq!(re_scan.len(), 1);
+        assert_eq!(re_scan[0].title, "星海漫游");
+        assert_eq!(re_scan[0].volumes.len(), 2);
+        assert_eq!(re_scan[0].cover_volume_kind, "file");
+
         vault::lock_vault();
 
         let _ = fs::remove_dir_all(&base);

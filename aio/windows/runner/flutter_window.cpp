@@ -15,6 +15,7 @@
 #include <flutter/standard_method_codec.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <windowsx.h>
 
 #include <atomic>
@@ -104,6 +105,66 @@ std::optional<std::vector<uint8_t>> UnsealWithDpapi(
   ::SecureZeroMemory(out_blob.pbData, out_blob.cbData);
   ::LocalFree(out_blob.pbData);
   return plain;
+}
+
+// Native Win32 Save File dialog returning ONLY the chosen destination path (zero RAM copy).
+std::optional<std::string> PickSaveFilePathWin32(
+    HWND owner,
+    const std::wstring& dialog_title,
+    const std::wstring& suggested_name,
+    const std::wstring& filter_label,
+    const std::wstring& extension) {
+  IFileSaveDialog* dialog = nullptr;
+  HRESULT hr = ::CoCreateInstance(CLSID_FileSaveDialog, nullptr,
+                                  CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
+  if (FAILED(hr) || !dialog) {
+    return std::nullopt;
+  }
+
+  DWORD options = 0;
+  if (SUCCEEDED(dialog->GetOptions(&options))) {
+    dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT |
+                       FOS_PATHMUSTEXIST);
+  }
+  if (!dialog_title.empty()) {
+    dialog->SetTitle(dialog_title.c_str());
+  }
+  if (!suggested_name.empty()) {
+    dialog->SetFileName(suggested_name.c_str());
+  }
+
+  std::wstring clean_ext = extension;
+  while (!clean_ext.empty() && clean_ext.front() == L'.') {
+    clean_ext.erase(clean_ext.begin());
+  }
+  std::wstring spec_pattern = clean_ext.empty() ? L"*.*" : (L"*." + clean_ext);
+  std::wstring spec_label = filter_label.empty() ? L"文件" : filter_label;
+  COMDLG_FILTERSPEC filters[2] = {
+      {spec_label.c_str(), spec_pattern.c_str()},
+      {L"所有文件 (*.*)", L"*.*"},
+  };
+  dialog->SetFileTypes(clean_ext.empty() ? 1 : 2, filters);
+  dialog->SetFileTypeIndex(1);
+  if (!clean_ext.empty()) {
+    dialog->SetDefaultExtension(clean_ext.c_str());
+  }
+
+  std::optional<std::string> chosen;
+  hr = dialog->Show(owner);
+  if (SUCCEEDED(hr)) {
+    IShellItem* item = nullptr;
+    if (SUCCEEDED(dialog->GetResult(&item)) && item) {
+      PWSTR file_path = nullptr;
+      if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &file_path)) &&
+          file_path) {
+        chosen = WideToUtf8(std::wstring(file_path));
+        ::CoTaskMemFree(file_path);
+      }
+      item->Release();
+    }
+  }
+  dialog->Release();
+  return chosen;
 }
 
 bool IsAutoStartEnabled() {
@@ -892,6 +953,33 @@ bool FlutterWindow::OnCreate() {
             }
           }
           result->Success(flutter::EncodableValue(ok));
+        } else if (call.method_name() == "pickSaveFilePath") {
+          std::wstring title;
+          std::wstring suggested;
+          std::wstring filter_label;
+          std::wstring ext;
+          if (const auto* args =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto get_wstr = [&](const char* k) -> std::wstring {
+              auto it = args->find(flutter::EncodableValue(k));
+              if (it == args->end()) return {};
+              if (const auto* s = std::get_if<std::string>(&it->second)) {
+                return Utf8ToWide(*s);
+              }
+              return {};
+            };
+            title = get_wstr("dialogTitle");
+            suggested = get_wstr("suggestedName");
+            filter_label = get_wstr("filterLabel");
+            ext = get_wstr("extension");
+          }
+          auto chosen = PickSaveFilePathWin32(GetHandle(), title, suggested,
+                                              filter_label, ext);
+          if (chosen.has_value() && !chosen->empty()) {
+            result->Success(flutter::EncodableValue(*chosen));
+          } else {
+            result->Success();
+          }
         } else if (call.method_name() == "startFileDrag") {
           bool scheduled = false;
           if (!outgoing_drag_active_.load(std::memory_order_acquire)) {

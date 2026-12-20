@@ -66,46 +66,11 @@ final RegExp _reNumSpaceTitle = RegExp(
 
 final RegExp _reLeadingPunct = RegExp(r'^[\s:：·\-—_、\.]+');
 
-// Chinese measure/unit prefixes that should NOT be split after a whitespace-only leading number
-// (e.g. `2077 年的雨`, `3 天的约定`, `100 万的承诺`).
-const List<String> _kUnsafeMeasurePrefixes = [
-  '小时',
-  '分钟',
-  '公里',
-  '千米',
-  '厘米',
-  '毫米',
-  '公斤',
-  '年',
-  '月',
-  '日',
-  '天',
-  '时',
-  '分',
-  '秒',
-  '岁',
-  '个',
-  '位',
-  '名',
-  '人',
-  '次',
-  '倍',
-  '米',
-  '斤',
-  '克',
-  '吨',
-  '元',
-  '块',
-  '毛',
-  '万',
-  '亿',
-  '千',
-  '百',
-  '%',
-  '％',
-  '度',
-  '号',
-];
+// Guard ONLY true Chinese quantity expressions (e.g. `2077 年的雨`, `3 天的约定`, `3 天前`),
+// NEVER blocking normal titles that merely begin with `人` (`人间`), `天` (`天庭`), or `百` (`百鸟朝凤`).
+final RegExp _reUnsafeMeasure = RegExp(
+  r'^(?:小时|分钟|公里|千米|厘米|毫米|公斤|年|月|日|天|秒|岁|米|斤|克|吨|元|块|万|亿|%|％)(?:$|的|前|后|内|里|中|来|多|余|左右|以上|以下)',
+);
 
 /// Normalizes an Arabic integer or decimal string by removing redundant leading zeros
 /// while preserving decimal precision (`001` -> `1`, `012.5` -> `12.5`, `00` -> `0`).
@@ -269,10 +234,35 @@ bool _isFourDigitYear(String numStr) {
 }
 
 bool _startsWithUnsafeMeasure(String rest) {
-  for (final p in _kUnsafeMeasurePrefixes) {
-    if (rest.startsWith(p)) return true;
+  return _reUnsafeMeasure.hasMatch(rest);
+}
+
+ParsedChapterTitle? _parseInnerNumericPrefix(String rest) {
+  final explicit = _parseExplicitMarkerOnly(rest);
+  if (explicit != null) return explicit;
+
+  final mPunct = _reNumPunctTitle.firstMatch(rest);
+  if (mPunct != null) {
+    final rawN = mPunct.group(1)!;
+    final tail = mPunct.group(2)!.trim();
+    final n = _normalizeArabicNumber(rawN);
+    if (n != null && tail.isNotEmpty && !(_isFourDigitYear(n) && tail.startsWith('年'))) {
+      return ParsedChapterTitle(number: n, title: tail);
+    }
   }
-  return false;
+  final mSpace = _reNumSpaceTitle.firstMatch(rest);
+  if (mSpace != null) {
+    final rawN = mSpace.group(1)!;
+    final tail = mSpace.group(2)!.trim();
+    final n = _normalizeArabicNumber(rawN);
+    if (n != null &&
+        tail.isNotEmpty &&
+        !(_isFourDigitYear(n) && tail.startsWith('年')) &&
+        (rawN.startsWith('0') || !_startsWithUnsafeMeasure(tail))) {
+      return ParsedChapterTitle(number: n, title: tail);
+    }
+  }
+  return null;
 }
 
 /// Strictly parses a chapter/volume title into optional volume prefix, chapter number,
@@ -294,37 +284,40 @@ ParsedChapterTitle parseUnifiedChapterTitle(String raw) {
     }
   }
 
-  // 3. Leading number + explicit punctuation separator (e.g. `001 - 迷宫干`, `66. 逃亡`, `013 - 第12.5话 特典`)
+  // 3. Leading number + explicit punctuation separator (e.g. `001 - 迷宫干`, `66. 逃亡`, `051 - 411 百鸟朝凤新年会`)
   final mPunct = _reNumPunctTitle.firstMatch(s);
   if (mPunct != null) {
     final rawNum = mPunct.group(1)!;
     final numStr = _normalizeArabicNumber(rawNum);
     final rest = mPunct.group(2)!.trim();
     if (numStr != null && rest.isNotEmpty) {
-      if (_isFourDigitYear(numStr) && rest.startsWith('年')) {
+      if (!rawNum.startsWith('0') && _isFourDigitYear(numStr) && rest.startsWith('年')) {
         return ParsedChapterTitle(title: s);
       }
       // Unwrap redundant sorting prefix when inner title already has an explicit chapter marker
-      // e.g. `001 - 第1话 初遇` -> `1 初遇`, `013 - 第12.5话 特典` -> `12.5 特典`
       final nested = _parseExplicitMarkerOnly(rest);
       if (nested != null && (nested.number == numStr || rawNum.startsWith('0'))) {
         return nested;
+      }
+      // Unwrap outer zero-padded disk sorting prefix when inner title already starts with its real number
+      if (rawNum.startsWith('0')) {
+        final inner = _parseInnerNumericPrefix(rest);
+        if (inner != null) return inner;
       }
       return ParsedChapterTitle(number: numStr, title: rest);
     }
   }
 
-  // 4. Leading number + whitespace separator (with strict measure-word & year guards)
+  // 4. Leading number + whitespace separator (zero-padded prefixes like `001 人间有神兽` always normalize!)
   final mSpace = _reNumSpaceTitle.firstMatch(s);
   if (mSpace != null) {
     final rawNum = mSpace.group(1)!;
     final numStr = _normalizeArabicNumber(rawNum);
     final rest = mSpace.group(2)!.trim();
     if (numStr != null && rest.isNotEmpty) {
-      if (_isFourDigitYear(numStr) && rest.startsWith('年')) {
-        return ParsedChapterTitle(title: s);
-      }
-      if (_startsWithUnsafeMeasure(rest)) {
+      if (!rawNum.startsWith('0') &&
+          ((_isFourDigitYear(numStr) && rest.startsWith('年')) ||
+              _startsWithUnsafeMeasure(rest))) {
         return ParsedChapterTitle(title: s);
       }
       final nested = _parseExplicitMarkerOnly(rest);

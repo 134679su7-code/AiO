@@ -5,7 +5,7 @@ use crate::api::models::{
     LrcLine, NovelChapterContent, NovelSearchMatch, NovelTocResult, PastedNovelParseResult,
     TrashItemInfo,
 };
-use crate::core::{comic, demo, importer, music, novel, organizer, spectrum, util};
+use crate::core::{comic, demo, importer, music, novel, organizer, spectrum, util, vault};
 use anyhow::{anyhow, Result};
 use std::fs::{self, File};
 use std::io::Read;
@@ -542,6 +542,44 @@ pub fn build_comic_cbz_series(request: ComicBuildRequest) -> Result<ComicBuildRe
 
 pub fn decode_preview_image_file(abs_path: String) -> Result<Vec<u8>> {
     organizer::decode_preview_image_file(&abs_path)
+}
+
+/// Streams a novel, music track (single original file), or comic (lossless `.zip` bundle
+/// containing `<title>/...`) to `dest_path`, supporting both Public Library and Encrypted Vault.
+/// Never touches Public Library or triggers cross-device sync when exporting from Vault.
+pub fn export_media_item(
+    category: String,
+    item_id: String,
+    source_path: String,
+    title: String,
+    dest_path: String,
+    is_vault: bool,
+) -> Result<u64> {
+    let dest = std::path::Path::new(&dest_path);
+    match category.as_str() {
+        "novel" | "music" => {
+            if is_vault {
+                vault::export_vault_single_file_to_path(&category, &item_id, dest)
+            } else {
+                crate::core::comic_pack::export_public_single_file_to_path(
+                    std::path::Path::new(&source_path),
+                    dest,
+                )
+            }
+        }
+        "comic" => {
+            if is_vault {
+                vault::export_vault_comic_to_zip(&item_id, dest)
+            } else {
+                crate::core::comic_pack::export_public_comic_to_zip(
+                    std::path::Path::new(&source_path),
+                    &title,
+                    dest,
+                )
+            }
+        }
+        _ => Err(anyhow::anyhow!("不支持的导出分类: {}", category)),
+    }
 }
 
 #[cfg(test)]

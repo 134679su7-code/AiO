@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
+import 'package:aio/core/services/media_export_service.dart';
 import 'package:aio/core/services/native_pdf_service.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/utils/chapter_title_formatter.dart';
@@ -1408,6 +1409,11 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                                   itemId: novel.id,
                                   displayTitle: novel.title,
                                 );
+                              } else if (v == 'export_file') {
+                                await MediaExportService.exportNovel(
+                                  context,
+                                  novel,
+                                );
                               } else if (v == 'export_public') {
                                 await widget.appState.exportVaultItemToPublic(
                                   'novel',
@@ -1434,6 +1440,10 @@ class _NovelDetailPageState extends State<NovelDetailPage> {
                                     value: 'vault_send',
                                     child: Text('隐私互传给其他设备…'),
                                   ),
+                                PopupMenuItem(
+                                  value: 'export_file',
+                                  child: Text(isVault ? '解密导出到本地…' : '导出到本地…'),
+                                ),
                                 if (isVault)
                                   const PopupMenuItem(
                                     value: 'export_public',

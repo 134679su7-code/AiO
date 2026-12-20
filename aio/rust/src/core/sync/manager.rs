@@ -230,6 +230,33 @@ const IMPLICIT_DELETE_GRACE_MS: i64 = 120_000;
 const IMPLICIT_DELETE_CONFIRM_MS: i64 = 15_000;
 static MANIFEST_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static MANIFEST_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
+static LOCAL_LIBRARY_WRITES_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// RAII guard held while local organizers or importers write/replace files under `Library/`.
+/// Background sync cycles wait for active local writes to finish before scanning disk so they
+/// never hash half-written files or record transient missing-file strikes.
+pub struct LocalLibraryWriteGuard {
+    _private: (),
+}
+
+pub fn begin_local_library_write() -> LocalLibraryWriteGuard {
+    LOCAL_LIBRARY_WRITES_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+    LocalLibraryWriteGuard { _private: () }
+}
+
+impl Drop for LocalLibraryWriteGuard {
+    fn drop(&mut self) {
+        let prev = LOCAL_LIBRARY_WRITES_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            if let Ok(slot) = session_slot().lock() {
+                if let Some(ref s) = *slot {
+                    s.trigger_notify.notify_one();
+                }
+            }
+        }
+    }
+}
 
 fn manifest_io_lock() -> &'static Mutex<()> {
     MANIFEST_IO_LOCK.get_or_init(|| Mutex::new(()))
@@ -2395,6 +2422,15 @@ async fn perform_drop_cycle(
     if !is_current_session(session) {
         return Ok(());
     }
+    // Wait briefly if a local organizer overwrite or drag-drop import is actively mutating Library/
+    let mut write_wait_iters = 0u32;
+    while LOCAL_LIBRARY_WRITES_IN_FLIGHT.load(Ordering::Acquire) > 0 && write_wait_iters < 240 {
+        if !is_current_session(session) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        write_wait_iters += 1;
+    }
     let cfg = &session.config;
     let lib_root = PathBuf::from(&cfg.library_root);
 
@@ -3110,6 +3146,15 @@ async fn perform_sync_cycle(
     if !is_current_session(session) {
         return Ok(());
     }
+    // Wait briefly if a local organizer overwrite or drag-drop import is actively mutating Library/
+    let mut write_wait_iters = 0u32;
+    while LOCAL_LIBRARY_WRITES_IN_FLIGHT.load(Ordering::Acquire) > 0 && write_wait_iters < 240 {
+        if !is_current_session(session) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        write_wait_iters += 1;
+    }
     let cfg = &session.config;
     let lib_root = PathBuf::from(&cfg.library_root);
     let subscribed: HashSet<String> = cfg.subscribed_categories.iter().cloned().collect();
@@ -3695,9 +3740,15 @@ async fn perform_sync_cycle(
     // 5d. Execute pull jobs one by one with live per-item byte progress & instant dead-peer circuit breaker
     let total_jobs = pull_jobs.len();
     let mut dead_peers: HashSet<String> = HashSet::new();
+    let mut unsaved_manifest_pulls: u32 = 0;
 
     for (job_idx, job) in pull_jobs.into_iter().enumerate() {
         if !is_current_session(session) {
+            if unsaved_manifest_pulls > 0 {
+                if let Ok(mf) = session.manifest_lock.lock() {
+                    save_local_manifest(&cfg.config_dir, &mf);
+                }
+            }
             return Ok(());
         }
         let item = job.item;
@@ -3932,7 +3983,11 @@ async fn perform_sync_cycle(
                     },
                 );
                 mf.high_water_revs.remove(&item.item_id);
-                save_local_manifest(&cfg.config_dir, &mf);
+                unsaved_manifest_pulls += 1;
+                if unsaved_manifest_pulls >= 10 || remaining_downloads == 0 {
+                    save_local_manifest(&cfg.config_dir, &mf);
+                    unsaved_manifest_pulls = 0;
+                }
             }
 
             // Immediately mark completed & bump library_changed_seq so UI displays this item right away
@@ -3999,6 +4054,12 @@ async fn perform_sync_cycle(
                 size_bytes: item.size_bytes,
                 holder_names: job.holder_names,
             });
+        }
+    }
+
+    if unsaved_manifest_pulls > 0 {
+        if let Ok(mf) = session.manifest_lock.lock() {
+            save_local_manifest(&cfg.config_dir, &mf);
         }
     }
 

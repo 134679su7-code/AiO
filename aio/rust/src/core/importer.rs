@@ -296,6 +296,7 @@ pub fn import_dropped(
     paths: &[String],
     move_files: bool,
 ) -> Result<DropImportSummary> {
+    let _sync_write_guard = crate::core::sync::manager::begin_local_library_write();
     let root = Path::new(root_path);
     if !root.is_dir() {
         return Err(anyhow!("目标媒体库目录不存在: {}", root_path));

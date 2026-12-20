@@ -343,12 +343,56 @@ fn is_four_digit_year(num_str: &str) -> bool {
 }
 
 fn starts_with_unsafe_measure(rest: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "小时", "分钟", "公里", "千米", "厘米", "毫米", "公斤", "年", "月", "日", "天", "时",
-        "分", "秒", "岁", "个", "位", "名", "人", "次", "倍", "米", "斤", "克", "吨", "元", "块",
-        "毛", "万", "亿", "千", "百", "%", "％", "度", "号",
-    ];
-    PREFIXES.iter().any(|p| rest.starts_with(p))
+    static RE_MEASURE: OnceLock<Regex> = OnceLock::new();
+    let re = RE_MEASURE.get_or_init(|| {
+        Regex::new(
+            r"^(?:小时|分钟|公里|千米|厘米|毫米|公斤|年|月|日|天|秒|岁|米|斤|克|吨|元|块|万|亿|%|％)(?:$|的|前|后|内|里|中|来|多|余|左右|以上|以下)",
+        )
+        .unwrap()
+    });
+    re.is_match(rest)
+}
+
+fn parse_inner_numeric_prefix(rest: &str) -> Option<ParsedUnifiedTitle> {
+    if let Some(explicit) = parse_explicit_marker_only(rest) {
+        return Some(explicit);
+    }
+    static RE_INNER_SPACE: OnceLock<Regex> = OnceLock::new();
+    static RE_INNER_PUNCT: OnceLock<Regex> = OnceLock::new();
+    if let Some(c) = RE_INNER_PUNCT
+        .get_or_init(|| Regex::new(r"^([0-9]{1,5}(?:\.[0-9]+)?)\s*[\.、:：\-—_]+\s*(.+)$").unwrap())
+        .captures(rest)
+    {
+        let raw_n = c.get(1)?.as_str();
+        let tail = c.get(2)?.as_str().trim();
+        let n = normalize_arabic_number_exact(raw_n)?;
+        if !tail.is_empty() && !(is_four_digit_year(&n) && tail.starts_with('年')) {
+            return Some(ParsedUnifiedTitle {
+                volume_prefix: None,
+                number: Some(n),
+                title: tail.to_string(),
+            });
+        }
+    }
+    if let Some(c) = RE_INNER_SPACE
+        .get_or_init(|| Regex::new(r"^([0-9]{1,5}(?:\.[0-9]+)?)\s+(.+)$").unwrap())
+        .captures(rest)
+    {
+        let raw_n = c.get(1)?.as_str();
+        let tail = c.get(2)?.as_str().trim();
+        let n = normalize_arabic_number_exact(raw_n)?;
+        if !tail.is_empty()
+            && !(is_four_digit_year(&n) && tail.starts_with('年'))
+            && (raw_n.starts_with('0') || !starts_with_unsafe_measure(tail))
+        {
+            return Some(ParsedUnifiedTitle {
+                volume_prefix: None,
+                number: Some(n),
+                title: tail.to_string(),
+            });
+        }
+    }
+    None
 }
 
 fn parse_unified_chapter_title(raw: &str) -> ParsedUnifiedTitle {
@@ -387,7 +431,7 @@ fn parse_unified_chapter_title(raw: &str) -> ParsedUnifiedTitle {
         let rest = c.get(2).unwrap().as_str().trim();
         if let Some(n) = normalize_arabic_number_exact(raw_num) {
             if !rest.is_empty() {
-                if is_four_digit_year(&n) && rest.starts_with('年') {
+                if !raw_num.starts_with('0') && is_four_digit_year(&n) && rest.starts_with('年') {
                     return ParsedUnifiedTitle {
                         volume_prefix: None,
                         number: None,
@@ -397,6 +441,13 @@ fn parse_unified_chapter_title(raw: &str) -> ParsedUnifiedTitle {
                 if let Some(nested) = parse_explicit_marker_only(rest) {
                     if nested.number.as_deref() == Some(n.as_str()) || raw_num.starts_with('0') {
                         return nested;
+                    }
+                }
+                // Unwrap outer zero-padded disk sorting prefix when inner title already starts with its real chapter number
+                // e.g. `051 - 411 百鸟朝凤新年会` -> `411 百鸟朝凤新年会`
+                if raw_num.starts_with('0') {
+                    if let Some(inner) = parse_inner_numeric_prefix(rest) {
+                        return inner;
                     }
                 }
                 return ParsedUnifiedTitle {
@@ -415,8 +466,9 @@ fn parse_unified_chapter_title(raw: &str) -> ParsedUnifiedTitle {
         let rest = c.get(2).unwrap().as_str().trim();
         if let Some(n) = normalize_arabic_number_exact(raw_num) {
             if !rest.is_empty() {
-                if (is_four_digit_year(&n) && rest.starts_with('年'))
-                    || starts_with_unsafe_measure(rest)
+                if !raw_num.starts_with('0')
+                    && ((is_four_digit_year(&n) && rest.starts_with('年'))
+                        || starts_with_unsafe_measure(rest))
                 {
                     return ParsedUnifiedTitle {
                         volume_prefix: None,
@@ -2515,7 +2567,7 @@ fn parse_comic_info_xml(xml: &str) -> ParsedComicInfo {
     info
 }
 
-fn build_comic_info_xml_string(
+pub(crate) fn build_comic_info_xml_string(
     series: &str,
     chapter_title: Option<&str>,
     chapter_number: Option<&str>,
@@ -2684,12 +2736,55 @@ fn scan_dir_images(dir: &Path) -> (Vec<PathBuf>, BTreeSet<String>, u64) {
     (paths, exts, total_bytes)
 }
 
+fn parse_comic_info_chapter_fields(xml: &str) -> (Option<String>, Option<String>) {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut cur_tag = String::new();
+    let mut title: Option<String> = None;
+    let mut number: Option<String> = None;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                cur_tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+            }
+            Ok(Event::Text(e)) => {
+                if let Ok(t) = e.unescape() {
+                    let v = t.trim().to_string();
+                    if !v.is_empty() {
+                        match cur_tag.as_str() {
+                            "title" if title.is_none() => title = Some(v),
+                            "number" if number.is_none() => number = Some(v),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(_)) => cur_tag.clear(),
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    (title, number)
+}
+
+#[allow(clippy::type_complexity)]
 fn inspect_single_zip_chapter(
     zip_path: &Path,
-) -> Result<(u32, BTreeSet<String>, u64, Option<Vec<u8>>)> {
+) -> Result<(
+    u32,
+    BTreeSet<String>,
+    u64,
+    Option<Vec<u8>>,
+    Option<String>,
+    Option<String>,
+)> {
     let f = File::open(zip_path)?;
     let mut archive = ZipArchive::new(f)?;
     let mut img_names: Vec<(String, usize, String, u64)> = Vec::new();
+    let mut comic_info_idx: Option<usize> = None;
     for i in 0..archive.len() {
         let entry = archive.by_index(i)?;
         if entry.is_dir() {
@@ -2700,6 +2795,10 @@ fn inspect_single_zip_chapter(
             continue;
         };
         let leaf = segs.last().map(|s| s.as_str()).unwrap_or("");
+        if leaf.eq_ignore_ascii_case("ComicInfo.xml") && comic_info_idx.is_none() {
+            comic_info_idx = Some(i);
+            continue;
+        }
         if is_image_ext(Path::new(leaf)) {
             let ext = Path::new(leaf)
                 .extension()
@@ -2725,7 +2824,28 @@ fn inspect_single_zip_chapter(
     } else {
         None
     };
-    Ok((img_names.len() as u32, exts, total_sz, first_bytes))
+    let (xml_title, xml_number) = if let Some(ci_idx) = comic_info_idx {
+        archive
+            .by_index(ci_idx)
+            .ok()
+            .and_then(|mut ent| {
+                let mut raw = Vec::new();
+                ent.read_to_end(&mut raw).ok()?;
+                let s = decode_text_bytes(&raw);
+                Some(parse_comic_info_chapter_fields(&s))
+            })
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+    Ok((
+        img_names.len() as u32,
+        exts,
+        total_sz,
+        first_bytes,
+        xml_title,
+        xml_number,
+    ))
 }
 
 fn inspect_single_7z_chapter(path: &Path) -> Result<(u32, BTreeSet<String>, u64)> {
@@ -3062,18 +3182,34 @@ fn append_single_archive_chapter(
     let norm_stem = normalize_unified_chapter_title(&stem);
 
     if is_comic_archive_ext(arc) {
-        if let Ok((pages, exts, sz, first_img)) = inspect_single_zip_chapter(arc) {
+        if let Ok((pages, exts, sz, first_img, xml_title, xml_number)) =
+            inspect_single_zip_chapter(arc)
+        {
             if pages > 0 {
                 if cover_preview_raw.is_none() {
                     *cover_preview_raw = first_img;
                 }
+                // Prefer authoritative `<Title>` and `<Number>` inside `ComicInfo.xml` over disk
+                // sort-prefixed filename (e.g. `051 - 411 百鸟朝凤新年会.cbz` -> `411 百鸟朝凤新年会` + `411`).
+                let final_title = xml_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(normalize_unified_chapter_title)
+                    .unwrap_or(norm_stem);
+                let final_num = xml_number
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(normalize_number_str)
+                    .unwrap_or_else(|| extract_chapter_number_hint(&final_title, seq));
                 chapters.push(ComicOrganizeChapter {
                     id: format!("ch_{}", seq),
                     source_kind: "cbz_file".to_string(),
                     source_path: arc.to_string_lossy().to_string(),
                     inner_path: String::new(),
-                    title: norm_stem,
-                    number_label: num,
+                    title: final_title,
+                    number_label: final_num,
                     page_count: pages,
                     formats_summary: format_exts_summary(&exts),
                     size_bytes: sz,
@@ -3856,22 +3992,77 @@ pub fn build_comic_cbz_series(req: ComicBuildRequest) -> Result<ComicBuildResult
                 need_first_page,
             )?,
             "cbz_file" => {
-                let f = File::open(&ch.source_path)?;
-                let mut arch = ZipArchive::new(f)?;
-                pack_zip_subset_to_standard_cbz(
-                    &mut arch,
-                    None,
-                    &dest_cbz,
-                    &series_title,
-                    &ch_title,
-                    &ch_num,
-                    &author,
-                    &description,
-                    &tags,
-                    req.manga_rtl,
-                    req.webtoon,
-                    need_first_page,
-                )?
+                // Fast-path: if the existing CBZ already has byte-identical `ComicInfo.xml`
+                // and we don't need to extract its cover page, copy the archive byte-for-byte
+                // so overwriting 1 chapter in a 900-chapter series keeps the other 899 hashes
+                // and mtimes untouched (zero wasted cloud sync!).
+                let mut reused_pages: Option<u32> = None;
+                if !need_first_page {
+                    if let Ok(f_check) = File::open(&ch.source_path) {
+                        if let Ok(mut arch_check) = ZipArchive::new(f_check) {
+                            let mut img_count = 0u32;
+                            let mut existing_xml: Option<Vec<u8>> = None;
+                            let mut all_stored_imgs = true;
+                            for ei in 0..arch_check.len() {
+                                if let Ok(mut ent) = arch_check.by_index(ei) {
+                                    if ent.is_dir() {
+                                        continue;
+                                    }
+                                    let name = decode_zip_entry_name(ent.name_raw());
+                                    if name.eq_ignore_ascii_case("ComicInfo.xml") {
+                                        let mut buf = Vec::new();
+                                        if ent.read_to_end(&mut buf).is_ok() {
+                                            existing_xml = Some(buf);
+                                        }
+                                    } else if is_image_ext(Path::new(&name)) {
+                                        img_count += 1;
+                                        if ent.compression() != CompressionMethod::Stored {
+                                            all_stored_imgs = false;
+                                        }
+                                    }
+                                }
+                            }
+                            if img_count > 0 && all_stored_imgs {
+                                let expected_xml = build_comic_info_xml_string(
+                                    &series_title,
+                                    Some(&ch_title),
+                                    Some(&ch_num),
+                                    &author,
+                                    &description,
+                                    &tags,
+                                    img_count,
+                                    req.manga_rtl,
+                                    req.webtoon,
+                                );
+                                if existing_xml.as_deref() == Some(expected_xml.as_bytes())
+                                    && fs::copy(&ch.source_path, &dest_cbz).is_ok()
+                                {
+                                    reused_pages = Some(img_count);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(p) = reused_pages {
+                    (p, None)
+                } else {
+                    let f = File::open(&ch.source_path)?;
+                    let mut arch = ZipArchive::new(f)?;
+                    pack_zip_subset_to_standard_cbz(
+                        &mut arch,
+                        None,
+                        &dest_cbz,
+                        &series_title,
+                        &ch_title,
+                        &ch_num,
+                        &author,
+                        &description,
+                        &tags,
+                        req.manga_rtl,
+                        req.webtoon,
+                        need_first_page,
+                    )?
+                }
             }
             "zip_entry_dir" => {
                 let f = File::open(&ch.source_path)?;
@@ -4174,16 +4365,34 @@ pub fn build_comic_cbz_series(req: ComicBuildRequest) -> Result<ComicBuildResult
                     atomic_replace_file(&tmp, target_path)?;
                     output_paths.push(target_raw.to_string());
                 } else {
+                    let _sync_write_guard = crate::core::sync::manager::begin_local_library_write();
                     let parent = target_path
                         .parent()
                         .ok_or_else(|| anyhow!("无法确定漫画目录父路径"))?;
                     let upgraded_dir = parent.join(&safe_series_dir_name);
-                    replace_comic_series_dir_contents(&staged_series_dir, &upgraded_dir)?;
+                    replace_comic_series_dir_contents(
+                        &staged_series_dir,
+                        &upgraded_dir,
+                        req.library_root.trim(),
+                    )?;
                     let _ = fs::remove_file(target_path);
+                    let lib_root = req.library_root.trim();
+                    if !lib_root.is_empty() {
+                        let old_rel =
+                            crate::core::util::normalize_rel_path(Path::new(lib_root), target_path);
+                        if !old_rel.is_empty() && !old_rel.starts_with("..") {
+                            let _ = crate::core::sync::manager::emit_delete(vec![old_rel]);
+                        }
+                    }
                     output_paths.push(upgraded_dir.to_string_lossy().to_string());
                 }
             } else {
-                replace_comic_series_dir_contents(&staged_series_dir, target_path)?;
+                let _sync_write_guard = crate::core::sync::manager::begin_local_library_write();
+                replace_comic_series_dir_contents(
+                    &staged_series_dir,
+                    target_path,
+                    req.library_root.trim(),
+                )?;
                 output_paths.push(target_path.to_string_lossy().to_string());
             }
         } else {
@@ -4192,6 +4401,7 @@ pub fn build_comic_cbz_series(req: ComicBuildRequest) -> Result<ComicBuildResult
     }
 
     if wants_library {
+        let _sync_write_guard = crate::core::sync::manager::begin_local_library_write();
         let lib_root = req.library_root.trim();
         if lib_root.is_empty() {
             return Err(anyhow!("尚未设置本地媒体库目录"));
@@ -4226,22 +4436,100 @@ pub fn build_comic_cbz_series(req: ComicBuildRequest) -> Result<ComicBuildResult
     })
 }
 
-fn replace_comic_series_dir_contents(staged_dir: &Path, dest_dir: &Path) -> Result<()> {
+fn files_byte_identical(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) else {
+        return false;
+    };
+    if ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (File::open(a), File::open(b)) else {
+        return false;
+    };
+    let mut ba = [0u8; 64 * 1024];
+    let mut bb = [0u8; 64 * 1024];
+    loop {
+        let Ok(na) = fa.read(&mut ba) else {
+            return false;
+        };
+        let Ok(nb) = fb.read(&mut bb) else {
+            return false;
+        };
+        if na != nb {
+            return false;
+        }
+        if na == 0 {
+            return true;
+        }
+        if ba[..na] != bb[..nb] {
+            return false;
+        }
+    }
+}
+
+fn replace_comic_series_dir_contents(
+    staged_dir: &Path,
+    dest_dir: &Path,
+    library_root: &str,
+) -> Result<()> {
     fs::create_dir_all(dest_dir)?;
+
+    let mut staged_files: HashMap<String, PathBuf> = HashMap::new();
+    if let Ok(rd) = fs::read_dir(staged_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                staged_files.insert(name.to_ascii_lowercase(), p);
+            }
+        }
+    }
+
+    let lib_root_path = (!library_root.is_empty()).then(|| Path::new(library_root));
+    let mut obsolete_sync_rels: Vec<String> = Vec::new();
+    let mut skipped_identical: HashSet<String> = HashSet::new();
+
     if let Ok(rd) = fs::read_dir(dest_dir) {
         for ent in rd.flatten() {
             let p = ent.path();
             let name = ent.file_name().to_string_lossy().to_string();
+            let lower = name.to_ascii_lowercase();
             if p.is_file()
                 && (is_comic_archive_ext(&p)
                     || name.eq_ignore_ascii_case("ComicInfo.xml")
                     || is_series_cover_filename(&name))
             {
-                let _ = fs::remove_file(&p);
+                if let Some(staged_match) = staged_files.get(&lower) {
+                    if files_byte_identical(&p, staged_match) {
+                        skipped_identical.insert(lower);
+                        continue;
+                    }
+                    let _ = fs::remove_file(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                    if let Some(root) = lib_root_path {
+                        let rel = crate::core::util::normalize_rel_path(root, &p);
+                        if !rel.is_empty() && !rel.starts_with("..") {
+                            obsolete_sync_rels.push(rel);
+                        }
+                    }
+                }
             }
         }
     }
-    copy_dir_recursive(staged_dir, dest_dir)?;
+
+    for (lower, src) in staged_files {
+        if skipped_identical.contains(&lower) {
+            continue;
+        }
+        if let Some(fname) = src.file_name() {
+            fs::copy(&src, dest_dir.join(fname))?;
+        }
+    }
+
+    if !obsolete_sync_rels.is_empty() {
+        let _ = crate::core::sync::manager::emit_delete(obsolete_sync_rels);
+    }
     Ok(())
 }
 
@@ -4816,6 +5104,9 @@ mod tests {
         assert_eq!(normalize_unified_chapter_title("001_迷宫干"), "1 迷宫干");
         assert_eq!(normalize_unified_chapter_title("001 - 第1话 初遇"), "1 初遇");
         assert_eq!(normalize_unified_chapter_title("013 - 第12.5话 特典"), "12.5 特典");
+        assert_eq!(normalize_unified_chapter_title("001 人间有神兽，来自九重天。"), "1 人间有神兽，来自九重天。");
+        assert_eq!(normalize_unified_chapter_title("051 - 411 百鸟朝凤新年会"), "411 百鸟朝凤新年会");
+        assert_eq!(normalize_unified_chapter_title("064 - 424 天庭的召唤"), "424 天庭的召唤");
         assert_eq!(normalize_unified_chapter_title("第二卷 第1章 重逢"), "卷2 · 1 重逢");
 
         // Strict preservation: never misparse unnumbered or prose titles

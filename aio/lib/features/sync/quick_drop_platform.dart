@@ -157,4 +157,85 @@ class QuickDropPlatform {
     if (!Platform.isAndroid) return;
     await _channel.invokeMethod<bool>('shareFileWithSystem', absPath);
   }
+
+  /// Opens the native Windows `IFileSaveDialog` and returns ONLY the selected file path
+  /// (never loads the file into Dart RAM, safe for multi-GB comics and lossless audio).
+  static Future<String?> pickSaveFilePath({
+    required String suggestedName,
+    String dialogTitle = '导出到…',
+    String filterLabel = '文件',
+    String extension = '',
+  }) async {
+    if (!Platform.isWindows) return null;
+    try {
+      final path = await _chromeChannel.invokeMethod<String>(
+        'pickSaveFilePath',
+        {
+          'dialogTitle': dialogTitle,
+          'suggestedName': suggestedName,
+          'filterLabel': filterLabel,
+          'extension': extension,
+        },
+      );
+      final trimmed = path?.trim();
+      return (trimmed != null && trimmed.isNotEmpty) ? trimmed : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Streams a staged local file into Android's public `Download/AiO/` folder via
+  /// MediaStore Downloads (scoped-storage compliant, zero permissions needed) and
+  /// optionally deletes the temporary staging file immediately afterward.
+  static Future<AndroidDownloadExportResult> exportFileToDownloads({
+    required String sourcePath,
+    required String fileName,
+    bool deleteSource = false,
+  }) async {
+    if (!Platform.isAndroid) {
+      throw UnsupportedError('exportFileToDownloads is Android-only');
+    }
+    final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+      'exportFileToDownloads',
+      {
+        'sourcePath': sourcePath,
+        'fileName': fileName,
+        'deleteSource': deleteSource,
+      },
+    );
+    return AndroidDownloadExportResult(
+      displayPath: raw?['displayPath']?.toString() ?? 'Download/AiO/$fileName',
+      contentUri: raw?['contentUri']?.toString(),
+      filePath: raw?['filePath']?.toString(),
+      mimeType: raw?['mimeType']?.toString() ?? 'application/octet-stream',
+    );
+  }
+
+  static Future<void> shareExportedResult(
+    AndroidDownloadExportResult exported,
+  ) async {
+    if (!Platform.isAndroid) return;
+    if (exported.contentUri != null && exported.contentUri!.isNotEmpty) {
+      await _channel.invokeMethod<bool>('shareContentUri', {
+        'uri': exported.contentUri,
+        'mimeType': exported.mimeType,
+      });
+    } else if (exported.filePath != null && exported.filePath!.isNotEmpty) {
+      await shareFile(exported.filePath!);
+    }
+  }
+}
+
+class AndroidDownloadExportResult {
+  final String displayPath;
+  final String? contentUri;
+  final String? filePath;
+  final String mimeType;
+
+  const AndroidDownloadExportResult({
+    required this.displayPath,
+    this.contentUri,
+    this.filePath,
+    required this.mimeType,
+  });
 }

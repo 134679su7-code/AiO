@@ -805,6 +805,7 @@ class AioAppState extends ChangeNotifier {
   // Public (synced) library state
   final Map<String, NovelProgress> _pubNovelProgress = {};
   final Map<String, List<NovelBookmark>> _pubNovelBookmarks = {};
+  final Map<String, int> _pubNovelBookmarksUpdatedAtMs = {};
   final List<NovelCollection> _pubNovelCollections = [];
   final Map<String, List<NovelExtraGroup>> _pubNovelExtraGroups = {};
   final Map<String, Map<String, NovelProgress>> _pubNovelExtraProgress = {};
@@ -1664,6 +1665,13 @@ class AioAppState extends ChangeNotifier {
               .toList();
         }
       }
+      final nbTs = map['novelBookmarksUpdatedAtMs'] as Map<String, dynamic>?;
+      if (nbTs != null) {
+        for (final entry in nbTs.entries) {
+          _pubNovelBookmarksUpdatedAtMs[entry.key] =
+              (entry.value as num?)?.toInt() ?? 0;
+        }
+      }
       final nc = map['novelCollections'] as List<dynamic>?;
       if (nc != null) {
         _pubNovelCollections.addAll(
@@ -2015,6 +2023,7 @@ class AioAppState extends ChangeNotifier {
       'novelBookmarks': _pubNovelBookmarks.map(
         (k, v) => MapEntry(k, v.map((b) => b.toJson()).toList()),
       ),
+      'novelBookmarksUpdatedAtMs': _pubNovelBookmarksUpdatedAtMs,
       'novelCollections': _pubNovelCollections.map((c) => c.toJson()).toList(),
       'novelExtraGroups': _pubNovelExtraGroups.map(
         (k, v) => MapEntry(k, v.map((g) => g.toJson()).toList()),
@@ -2075,6 +2084,7 @@ class AioAppState extends ChangeNotifier {
       'novelBookmarks': _pubNovelBookmarks.map(
         (k, v) => MapEntry(k, v.map((b) => b.toJson()).toList()),
       ),
+      'novelBookmarksUpdatedAtMs': _pubNovelBookmarksUpdatedAtMs,
       'novelCollections': _pubNovelCollections.map((c) => c.toJson()).toList(),
       'novelExtraGroups': _pubNovelExtraGroups.map(
         (k, v) => MapEntry(k, v.map((g) => g.toJson()).toList()),
@@ -2136,6 +2146,7 @@ class AioAppState extends ChangeNotifier {
       }
 
       final nb = map['novelBookmarks'] as Map<String, dynamic>?;
+      final nbTs = map['novelBookmarksUpdatedAtMs'] as Map<String, dynamic>?;
       if (nb != null) {
         for (final entry in nb.entries) {
           if (entry.value is! List<dynamic>) continue;
@@ -2143,14 +2154,25 @@ class AioAppState extends ChangeNotifier {
               .whereType<Map<String, dynamic>>()
               .map(NovelBookmark.fromJson)
               .toList();
-          final existing = _pubNovelBookmarks.putIfAbsent(entry.key, () => []);
-          final byId = {for (final b in existing) b.id: b};
-          for (final b in incoming) {
-            byId.putIfAbsent(b.id, () => b);
+          final incomingTs = (nbTs?[entry.key] as num?)?.toInt() ?? 0;
+          final localTs = _pubNovelBookmarksUpdatedAtMs[entry.key] ?? 0;
+          if (incomingTs > 0) {
+            if (incomingTs >= localTs) {
+              _pubNovelBookmarks[entry.key] = incoming
+                ..sort((a, b) => b.createdAtMs.compareTo(a.createdAtMs));
+              _pubNovelBookmarksUpdatedAtMs[entry.key] = incomingTs;
+            }
+          } else if (localTs == 0) {
+            // Backward-compatible union merge when syncing with an older client without timestamps
+            final existing = _pubNovelBookmarks.putIfAbsent(entry.key, () => []);
+            final byId = {for (final b in existing) b.id: b};
+            for (final b in incoming) {
+              byId.putIfAbsent(b.id, () => b);
+            }
+            final merged = byId.values.toList()
+              ..sort((a, b) => b.createdAtMs.compareTo(a.createdAtMs));
+            _pubNovelBookmarks[entry.key] = merged;
           }
-          final merged = byId.values.toList()
-            ..sort((a, b) => b.createdAtMs.compareTo(a.createdAtMs));
-          _pubNovelBookmarks[entry.key] = merged;
         }
       }
 
@@ -3051,12 +3073,24 @@ class AioAppState extends ChangeNotifier {
   Future<void> addNovelBookmark(String novelId, NovelBookmark bm) async {
     final list = novelBookmarks.putIfAbsent(novelId, () => []);
     list.insert(0, bm);
+    if (!isVaultUnlocked) {
+      _pubNovelBookmarksUpdatedAtMs[novelId] =
+          DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
     await _persistActiveState();
   }
 
   Future<void> removeNovelBookmark(String novelId, String bookmarkId) async {
-    novelBookmarks[novelId]?.removeWhere((b) => b.id == bookmarkId);
+    final list = novelBookmarks[novelId];
+    if (list == null) return;
+    final before = list.length;
+    list.removeWhere((b) => b.id == bookmarkId);
+    if (list.length == before) return;
+    if (!isVaultUnlocked) {
+      _pubNovelBookmarksUpdatedAtMs[novelId] =
+          DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
     await _persistActiveState();
   }
@@ -3071,6 +3105,10 @@ class AioAppState extends ChangeNotifier {
     final idx = list.indexWhere((b) => b.id == bookmarkId);
     if (idx < 0) return;
     list[idx] = list[idx].copyWith(name: newName.trim());
+    if (!isVaultUnlocked) {
+      _pubNovelBookmarksUpdatedAtMs[novelId] =
+          DateTime.now().millisecondsSinceEpoch;
+    }
     notifyListeners();
     await _persistActiveState();
   }

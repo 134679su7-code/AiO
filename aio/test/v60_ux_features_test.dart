@@ -26,6 +26,9 @@ void main() {
       expect(formatUnifiedChapterTitle('001_迷宫干'), '1 迷宫干');
       expect(formatUnifiedChapterTitle('001 - 第1话 初遇'), '1 初遇');
       expect(formatUnifiedChapterTitle('013 - 第12.5话 特典'), '12.5 特典');
+      expect(formatUnifiedChapterTitle('001 人间有神兽，来自九重天。'), '1 人间有神兽，来自九重天。');
+      expect(formatUnifiedChapterTitle('051 - 411 百鸟朝凤新年会'), '411 百鸟朝凤新年会');
+      expect(formatUnifiedChapterTitle('064 - 424 天庭的召唤'), '424 天庭的召唤');
       expect(formatUnifiedChapterTitle('第二卷 第1章 重逢'), '卷2 · 1 重逢');
     });
 
@@ -121,6 +124,42 @@ void main() {
       await dispatchNative('drop', ['C:\\Temp\\novel.txt']);
       expect(backgroundInterceptCount, 1);
       expect(modalDrops.length, 1);
+    });
+  });
+
+  group('Global Sync bookmark deletion and rename propagation', () {
+    test('propagates bookmark rename and deletion across devices without resurrection', () async {
+      final devA = AioAppState();
+      final devB = AioAppState();
+
+      final bm = NovelBookmark(
+        id: 'bm_1',
+        name: '初遇',
+        chapterIndex: 0,
+        chapterTitle: '1 起点',
+        snippet: '风铃响了一下',
+        scrollRatio: 0.25,
+        createdAtMs: 1700000001000,
+      );
+      await devA.addNovelBookmark('nvl_1', bm);
+      await devB.mergeRemoteGlobalSyncBundleJson(devA.exportGlobalSyncBundleJson(), 1);
+      expect(devB.novelBookmarks['nvl_1']?.length, 1);
+      expect(devB.novelBookmarks['nvl_1']!.first.name, '初遇');
+
+      // Rename on Device A -> propagates to Device B
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await devA.renameNovelBookmark('nvl_1', 'bm_1', '重逢');
+      await devB.mergeRemoteGlobalSyncBundleJson(devA.exportGlobalSyncBundleJson(), 2);
+      expect(devB.novelBookmarks['nvl_1']!.first.name, '重逢');
+
+      // Delete on Device A -> propagates to Device B and never resurrects when B syncs back
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await devA.removeNovelBookmark('nvl_1', 'bm_1');
+      await devB.mergeRemoteGlobalSyncBundleJson(devA.exportGlobalSyncBundleJson(), 3);
+      expect(devB.novelBookmarks['nvl_1'] ?? const [], isEmpty);
+
+      await devA.mergeRemoteGlobalSyncBundleJson(devB.exportGlobalSyncBundleJson(), 3);
+      expect(devA.novelBookmarks['nvl_1'] ?? const [], isEmpty);
     });
   });
 }
