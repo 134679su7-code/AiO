@@ -16,15 +16,19 @@ enum _ComicReadingStyle { webtoon, mangaRtl, standardLtr }
 
 class _EditableChapter {
   final String id;
-  final String sourceKind;
-  final String sourcePath;
-  final String innerPath;
-  final int pageCount;
-  final String formatsSummary;
-  final int sizeBytes;
+  String sourceKind;
+  String sourcePath;
+  String innerPath;
+  int pageCount;
+  String formatsSummary;
+  int sizeBytes;
   String title;
   String numberLabel;
   bool included = true;
+  final String? originalExistingFileName;
+  final String originalTitle;
+  final String originalNumber;
+  bool contentReplaced = false;
 
   _EditableChapter({
     required this.id,
@@ -36,7 +40,15 @@ class _EditableChapter {
     required this.sizeBytes,
     required this.title,
     required this.numberLabel,
-  });
+    this.originalExistingFileName,
+  })  : originalTitle = title,
+        originalNumber = numberLabel;
+
+  bool get isUntouchedExisting =>
+      originalExistingFileName != null &&
+      !contentReplaced &&
+      title.trim() == originalTitle.trim() &&
+      numberLabel.trim() == originalNumber.trim();
 }
 
 /// Cross-platform responsive workspace for:
@@ -208,6 +220,21 @@ class ComicOrganizerViewState extends State<ComicOrganizerView> {
     }
   }
 
+  static String? _directChildFileName(String filePath, String? dirPath) {
+    if (dirPath == null || dirPath.trim().isEmpty) return null;
+    final normFile = filePath.replaceAll('\\', '/');
+    final normDir = dirPath.trim().replaceAll('\\', '/').replaceAll(RegExp(r'/+$'), '');
+    final slash = normFile.lastIndexOf('/');
+    if (slash <= 0) return null;
+    final parent = normFile.substring(0, slash);
+    final sameParent = Platform.isWindows
+        ? parent.toLowerCase() == normDir.toLowerCase()
+        : parent == normDir;
+    if (!sameParent) return null;
+    final leaf = normFile.substring(slash + 1);
+    return leaf.isEmpty ? null : leaf;
+  }
+
   void _applyInspectResult(ComicOrganizePreview res) {
     final list = res.chapters
         .map(
@@ -221,6 +248,9 @@ class ComicOrganizerViewState extends State<ComicOrganizerView> {
             sizeBytes: c.sizeBytes.toInt(),
             title: c.title,
             numberLabel: c.numberLabel,
+            originalExistingFileName: c.sourceKind == 'cbz_file'
+                ? _directChildFileName(c.sourcePath, _overwriteSeriesDir)
+                : null,
           ),
         )
         .toList();
@@ -441,20 +471,115 @@ class ComicOrganizerViewState extends State<ComicOrganizerView> {
     return out;
   }
 
+  Future<void> _replaceChapterContent(_EditableChapter ch) async {
+    if (_building || _appending) return;
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('替换本话内容'),
+        content: Text(
+          '将为「${ch.title}」替换新的图片内容，其余未改动章节将原样保留、不会重复同步。请选择新内容的来源：',
+          style: const TextStyle(fontSize: 13.5, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          OutlinedButton.icon(
+            onPressed: () => Navigator.pop(ctx, 'folder'),
+            icon: const Icon(Icons.folder_outlined, size: 17),
+            label: const Text('选单话文件夹'),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.pop(ctx, 'archive'),
+            icon: const Icon(Icons.archive_outlined, size: 17),
+            label: const Text('选单话压缩包'),
+          ),
+        ],
+      ),
+    );
+    if (choice == null || !mounted) return;
+
+    String? pickedPath;
+    if (choice == 'folder') {
+      // ignore: deprecated_member_use
+      pickedPath = await FilePicker.getDirectoryPath(
+        dialogTitle: '选择替换「${ch.title}」的图片文件夹',
+      );
+    } else {
+      final picked = await FilePicker.pickFiles(
+        dialogTitle: '选择替换「${ch.title}」的单话压缩包（.cbz / .zip / .7z）',
+        type: FileType.custom,
+        allowedExtensions: const ['zip', 'cbz', '7z', 'cb7'],
+      );
+      if (picked.isNotEmpty) {
+        pickedPath = picked.first.path;
+      }
+    }
+    if (pickedPath == null || pickedPath.trim().isEmpty || !mounted) return;
+
+    setState(() => _appending = true);
+    try {
+      final res =
+          await rust.inspectComicOrganize(sourcePaths: [pickedPath.trim()]);
+      if (!mounted) return;
+      if (res.chapters.isEmpty) {
+        setState(() => _appending = false);
+        AioToast.show(context, '未在所选内容中检测到有效图片', tone: AioToastTone.warning);
+        return;
+      }
+      if (res.chapters.length > 1) {
+        setState(() => _appending = false);
+        AioToast.show(
+          context,
+          '所选内容包含 ${res.chapters.length} 话，替换单话请只选择 1 话的文件或文件夹',
+          tone: AioToastTone.warning,
+        );
+        return;
+      }
+      final next = res.chapters.first;
+      setState(() {
+        ch.sourceKind = next.sourceKind;
+        ch.sourcePath = next.sourcePath;
+        ch.innerPath = next.innerPath;
+        ch.pageCount = next.pageCount;
+        ch.formatsSummary = next.formatsSummary;
+        ch.sizeBytes = next.sizeBytes.toInt();
+        ch.contentReplaced = true;
+        ch.included = true;
+        _appending = false;
+      });
+      AioToast.show(
+        context,
+        '已替换「${ch.title}」（${next.pageCount} 页），点击覆盖更新将仅同步改动章节',
+        tone: AioToastTone.success,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _appending = false);
+      AioToast.show(context, '读取替换章节失败：$e', tone: AioToastTone.error);
+    }
+  }
+
   Future<void> _editChapterDialog(_EditableChapter ch) async {
-    final res = await showDialog<({String title, String number})>(
+    final res =
+        await showDialog<({String title, String number, bool replace})>(
       context: context,
       builder: (ctx) => _EditComicChapterDialog(
         initialTitle: ch.title,
         initialNumber: ch.numberLabel,
       ),
     );
-    if (res != null && mounted) {
-      setState(() {
-        if (res.title.isNotEmpty) ch.title = res.title;
-        if (res.number.isNotEmpty) ch.numberLabel = res.number;
-      });
+    if (res == null || !mounted) return;
+    if (res.replace) {
+      await _replaceChapterContent(ch);
+      return;
     }
+    setState(() {
+      if (res.title.isNotEmpty) ch.title = res.title;
+      if (res.number.isNotEmpty) ch.numberLabel = res.number;
+    });
   }
 
   void _reverseChapters() {
@@ -1432,13 +1557,28 @@ class ComicOrganizerViewState extends State<ComicOrganizerView> {
             itemBuilder: (ctx, i) {
               final ch = _chapters[i];
               final activeSeq = activeSeqById[ch.id];
+              final preserveUntouched = _outputMode == _ComicOutputMode.overwrite &&
+                  _overwriteSeriesDir != null &&
+                  ch.included &&
+                  ch.isUntouchedExisting;
               final outName = activeSeq != null
-                  ? _previewOutputFilename(
-                      activeSeq,
-                      activeChapters.length,
-                      ch.title,
-                    )
+                  ? (preserveUntouched
+                      ? ch.originalExistingFileName!
+                      : _previewOutputFilename(
+                          activeSeq,
+                          activeChapters.length,
+                          ch.title,
+                        ))
                   : '（已跳过）';
+              final subtitleText = activeSeq == null
+                  ? '（已跳过）'
+                  : (preserveUntouched
+                      ? (isWide
+                          ? '保持原文件：$outName（未改动，不重传）'
+                          : '${ch.pageCount > 0 ? '${ch.pageCount} 页 · ' : ''}保持原文件（不重传）')
+                      : (isWide
+                          ? '${ch.contentReplaced ? '替换输出：' : '输出：'}$outName'
+                          : '${ch.pageCount > 0 ? '${ch.pageCount} 页 · ' : ''}$outName'));
 
               return Column(
                 key: ValueKey(ch.id),
@@ -1465,7 +1605,9 @@ class ComicOrganizerViewState extends State<ComicOrganizerView> {
                             vertical: 1.5,
                           ),
                           decoration: BoxDecoration(
-                            color: scheme.surfaceContainerHighest,
+                            color: ch.contentReplaced
+                                ? scheme.primaryContainer
+                                : scheme.surfaceContainerHighest,
                             borderRadius: BorderRadius.circular(6),
                           ),
                           child: Text(
@@ -1473,10 +1615,33 @@ class ComicOrganizerViewState extends State<ComicOrganizerView> {
                             style: TextStyle(
                               fontSize: 11,
                               fontFamily: 'RobotoMono',
-                              color: scheme.onSurfaceVariant,
+                              color: ch.contentReplaced
+                                  ? scheme.onPrimaryContainer
+                                  : scheme.onSurfaceVariant,
                             ),
                           ),
                         ),
+                        if (ch.contentReplaced) ...[
+                          const SizedBox(width: 5),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 5,
+                              vertical: 1,
+                            ),
+                            decoration: BoxDecoration(
+                              color: scheme.primary.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(5),
+                            ),
+                            child: Text(
+                              '已替换',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w600,
+                                color: scheme.primary,
+                              ),
+                            ),
+                          ),
+                        ],
                         const SizedBox(width: 6),
                         Expanded(
                           child: Text(
@@ -1508,26 +1673,34 @@ class ComicOrganizerViewState extends State<ComicOrganizerView> {
                       ],
                     ),
                     subtitle: Text(
-                      isWide
-                          ? '输出：$outName'
-                          : '${ch.pageCount > 0 ? '${ch.pageCount} 页 · ' : ''}$outName',
+                      subtitleText,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 11.5,
-                        color: scheme.onSurfaceVariant,
+                        color: ch.contentReplaced
+                            ? scheme.primary
+                            : scheme.onSurfaceVariant,
                       ),
                     ),
                     trailing: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        if (isWide)
+                        if (isWide) ...[
+                          IconButton(
+                            tooltip: '替换本话内容（仅更新这一话）',
+                            icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+                            onPressed: _building
+                                ? null
+                                : () => _replaceChapterContent(ch),
+                          ),
                           IconButton(
                             tooltip: '编辑话名与话号',
                             icon: const Icon(Icons.edit_outlined, size: 17),
                             onPressed:
                                 _building ? null : () => _editChapterDialog(ch),
                           ),
+                        ],
                         ReorderableDragStartListener(
                           index: i,
                           enabled: !_building,
@@ -1678,6 +1851,18 @@ class _EditComicChapterDialogState extends State<_EditComicChapterDialog> {
         ],
       ),
       actions: [
+        TextButton.icon(
+          onPressed: () => Navigator.pop(
+            context,
+            (
+              title: _titleCtrl.text.trim(),
+              number: _numCtrl.text.trim(),
+              replace: true,
+            ),
+          ),
+          icon: const Icon(Icons.swap_horiz_rounded, size: 17),
+          label: const Text('替换本话内容'),
+        ),
         TextButton(
           onPressed: () => Navigator.pop(context),
           child: const Text('取消'),
@@ -1685,7 +1870,11 @@ class _EditComicChapterDialogState extends State<_EditComicChapterDialog> {
         FilledButton(
           onPressed: () => Navigator.pop(
             context,
-            (title: _titleCtrl.text.trim(), number: _numCtrl.text.trim()),
+            (
+              title: _titleCtrl.text.trim(),
+              number: _numCtrl.text.trim(),
+              replace: false,
+            ),
           ),
           child: const Text('保存'),
         ),

@@ -3692,6 +3692,14 @@ fn format_chapter_cbz_filename(
     }
 }
 
+fn deterministic_zip_options(method: CompressionMethod) -> SimpleFileOptions {
+    SimpleFileOptions::default()
+        .compression_method(method)
+        .last_modified_time(
+            zip::DateTime::from_date_and_time(2020, 1, 1, 0, 0, 0).unwrap_or_default(),
+        )
+}
+
 /// Writes a single lossless `ZIP_STORED` `.cbz` chapter from a directory of images,
 /// embedding a clean Anansi-standard `ComicInfo.xml` and returning `(page_count, first_page_bytes_and_ext)`.
 #[allow(clippy::too_many_arguments)]
@@ -3728,8 +3736,8 @@ fn pack_dir_to_standard_cbz(
 
     let out_file = File::create(dest_cbz)?;
     let mut writer = ZipWriter::new(out_file);
-    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let stored = deterministic_zip_options(CompressionMethod::Stored);
+    let deflated = deterministic_zip_options(CompressionMethod::Deflated);
 
     writer.start_file("ComicInfo.xml", deflated)?;
     writer.write_all(xml.as_bytes())?;
@@ -3837,8 +3845,8 @@ fn pack_zip_subset_to_standard_cbz<R: Read + io::Seek>(
 
     let out_file = File::create(dest_cbz)?;
     let mut writer = ZipWriter::new(out_file);
-    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let stored = deterministic_zip_options(CompressionMethod::Stored);
+    let deflated = deterministic_zip_options(CompressionMethod::Deflated);
 
     writer.start_file("ComicInfo.xml", deflated)?;
     writer.write_all(xml.as_bytes())?;
@@ -3905,6 +3913,95 @@ fn read_zip_entry_by_normalized_path(zip_path: &Path, target_norm: &str) -> Resu
     Err(anyhow!("压缩包中未找到目标条目: {}", target_norm))
 }
 
+fn path_is_direct_child_of_dir(file: &Path, dir: &Path) -> bool {
+    let Some(parent) = file.parent() else {
+        return false;
+    };
+    if let (Ok(cp), Ok(cd)) = (fs::canonicalize(parent), fs::canonicalize(dir)) {
+        return cp == cd;
+    }
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy().replace('\\', "/");
+        let t = s.trim_end_matches('/');
+        if cfg!(windows) {
+            t.to_ascii_lowercase()
+        } else {
+            t.to_string()
+        }
+    };
+    norm(parent) == norm(dir)
+}
+
+/// Fast central-directory + `ComicInfo.xml` inspection for existing CBZ chapters
+/// (never reads image payloads), returning `(page_count, xml_title, xml_number)`.
+fn inspect_existing_cbz_metadata_fast(
+    zip_path: &Path,
+) -> Option<(u32, Option<String>, Option<String>)> {
+    let f = File::open(zip_path).ok()?;
+    let mut archive = ZipArchive::new(f).ok()?;
+    let mut pages = 0u32;
+    let mut xml_idx: Option<usize> = None;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).ok()?;
+        if entry.is_dir() {
+            continue;
+        }
+        let decoded = decode_zip_entry_name(entry.name_raw());
+        let Some(segs) = normalize_archive_segments(&decoded) else {
+            continue;
+        };
+        let leaf = segs.last().map(|s| s.as_str()).unwrap_or("");
+        if leaf.eq_ignore_ascii_case("ComicInfo.xml") && xml_idx.is_none() {
+            xml_idx = Some(i);
+            continue;
+        }
+        if is_image_ext(Path::new(leaf)) {
+            pages += 1;
+        }
+    }
+    let (xml_title, xml_number) = xml_idx
+        .and_then(|idx| {
+            let mut ent = archive.by_index(idx).ok()?;
+            let mut buf = Vec::new();
+            ent.read_to_end(&mut buf).ok()?;
+            let xml_str = decode_text_bytes(&buf);
+            Some(parse_comic_info_chapter_fields(&xml_str))
+        })
+        .unwrap_or((None, None));
+    Some((pages, xml_title, xml_number))
+}
+
+fn extract_first_image_from_cbz(zip_path: &Path) -> Option<(Vec<u8>, String)> {
+    let f = File::open(zip_path).ok()?;
+    let mut archive = ZipArchive::new(f).ok()?;
+    let mut imgs: Vec<(String, usize, String)> = Vec::new();
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).ok()?;
+        if entry.is_dir() {
+            continue;
+        }
+        let decoded = decode_zip_entry_name(entry.name_raw());
+        let Some(segs) = normalize_archive_segments(&decoded) else {
+            continue;
+        };
+        let leaf = segs.last().map(|s| s.as_str()).unwrap_or("");
+        if is_image_ext(Path::new(leaf)) {
+            let ext = Path::new(leaf)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("jpg")
+                .to_ascii_lowercase();
+            imgs.push((segs.join("/"), i, ext));
+        }
+    }
+    imgs.sort_by(|a, b| natural_cmp(&a.0, &b.0));
+    let (_, idx, ext) = imgs.into_iter().next()?;
+    let mut ent = archive.by_index(idx).ok()?;
+    let mut bytes = Vec::with_capacity(ent.size() as usize);
+    ent.read_to_end(&mut bytes).ok()?;
+    Some((bytes, ext))
+}
+
 pub fn build_comic_cbz_series(req: ComicBuildRequest) -> Result<ComicBuildResult> {
     if req.chapters.is_empty() {
         return Err(anyhow!("至少需要保留一个章节才能打包"));
@@ -3924,6 +4021,38 @@ pub fn build_comic_cbz_series(req: ComicBuildRequest) -> Result<ComicBuildResult
         .filter(|t| !t.is_empty())
         .take(8)
         .collect();
+
+    let mode = req.output_mode.trim();
+    let wants_library = mode == "library" || mode == "library_and_export";
+    let wants_vault = mode == "vault" || mode == "vault_and_export";
+    let wants_overwrite = mode == "overwrite" || mode == "overwrite_and_export";
+    let wants_export = mode == "export"
+        || mode == "library_and_export"
+        || mode == "vault_and_export"
+        || mode == "overwrite_and_export";
+
+    if !wants_library && !wants_vault && !wants_overwrite && !wants_export {
+        return Err(anyhow!("无效的输出模式: {}", mode));
+    }
+
+    let overwrite_target_dir: Option<PathBuf> = if wants_overwrite {
+        req.overwrite_series_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+    } else {
+        None
+    };
+    let pure_dir_overwrite =
+        overwrite_target_dir.is_some() && !wants_export && !wants_library && !wants_vault;
+    let has_explicit_cover = !req.use_first_page_as_cover
+        && (req.cover_bytes.as_ref().is_some_and(|b| !b.is_empty())
+            || req
+                .cover_path
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()));
 
     let work = make_work_temp_dir("aio_comic_build")?;
     let staged_series_dir = work.0.join(&safe_series_dir_name);
@@ -3949,6 +4078,73 @@ pub fn build_comic_cbz_series(req: ComicBuildRequest) -> Result<ComicBuildResult
     let mut total_size_bytes = 0u64;
     let mut first_chapter_first_page: Option<(Vec<u8>, String)> = None;
     let mut used_filenames: HashSet<String> = HashSet::new();
+    let mut preserved_in_place: HashSet<String> = HashSet::new();
+
+    // Pass 0: Identify existing untouched `.cbz` chapters already inside `overwrite_target_dir`
+    // and reserve their exact on-disk filenames BEFORE newly-packed chapters allocate names.
+    // This prevents editing/replacing 1 chapter in a 1000-chapter comic from renaming or
+    // re-zipping the other 999 chapters (zero wasted disk writes & zero wasted cloud sync!).
+    let mut untouched_in_place: Vec<Option<(String, u32)>> = vec![None; req.chapters.len()];
+    if let Some(ref target_dir) = overwrite_target_dir {
+        for (idx, ch) in req.chapters.iter().enumerate() {
+            if ch.source_kind != "cbz_file" {
+                continue;
+            }
+            let src_path = Path::new(&ch.source_path);
+            if !src_path.is_file() || !path_is_direct_child_of_dir(src_path, target_dir) {
+                continue;
+            }
+            let Some(orig_fname) = src_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+            else {
+                continue;
+            };
+            let Some((pages, xml_title, xml_number)) = inspect_existing_cbz_metadata_fast(src_path)
+            else {
+                continue;
+            };
+            if pages == 0 {
+                continue;
+            }
+            let seq = idx + 1;
+            let ch_title = if ch.title.trim().is_empty() {
+                format!("{}", seq)
+            } else {
+                ch.title.trim().to_string()
+            };
+            let ch_num = if ch.number_label.trim().is_empty() {
+                seq.to_string()
+            } else {
+                ch.number_label.trim().to_string()
+            };
+            let orig_stem = src_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| format!("{}", seq));
+            let orig_title = xml_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(normalize_unified_chapter_title)
+                .unwrap_or_else(|| normalize_unified_chapter_title(&orig_stem));
+            let orig_num = xml_number
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(normalize_number_str)
+                .unwrap_or_else(|| extract_chapter_number_hint(&orig_title, seq));
+
+            let title_unchanged = normalize_unified_chapter_title(&ch_title) == orig_title;
+            let num_unchanged = normalize_number_str(&ch_num) == orig_num;
+            if title_unchanged
+                && num_unchanged
+                && used_filenames.insert(orig_fname.to_ascii_lowercase())
+            {
+                untouched_in_place[idx] = Some((orig_fname, pages));
+            }
+        }
+    }
 
     for (idx, ch) in req.chapters.iter().enumerate() {
         let seq = idx + 1;
@@ -3963,6 +4159,26 @@ pub fn build_comic_cbz_series(req: ComicBuildRequest) -> Result<ComicBuildResult
             ch.number_label.trim().to_string()
         };
 
+        let need_first_page =
+            idx == 0 && !has_explicit_cover && first_chapter_first_page.is_none();
+
+        if let Some((ref orig_fname, pages)) = untouched_in_place[idx] {
+            let src_path = Path::new(&ch.source_path);
+            if need_first_page {
+                first_chapter_first_page = extract_first_image_from_cbz(src_path);
+            }
+            if pure_dir_overwrite {
+                preserved_in_place.insert(orig_fname.to_ascii_lowercase());
+            } else {
+                fs::copy(src_path, staged_series_dir.join(orig_fname))?;
+            }
+            total_pages += pages;
+            if let Ok(m) = fs::metadata(src_path) {
+                total_size_bytes += m.len();
+            }
+            continue;
+        }
+
         let mut fname = format_chapter_cbz_filename(seq, ch_pad, &ch_title, req.auto_prefix_number);
         if !used_filenames.insert(fname.to_ascii_lowercase()) {
             let stem = fname.trim_end_matches(".cbz").to_string();
@@ -3975,7 +4191,6 @@ pub fn build_comic_cbz_series(req: ComicBuildRequest) -> Result<ComicBuildResult
             }
         }
         let dest_cbz = staged_series_dir.join(&fname);
-        let need_first_page = idx == 0 && first_chapter_first_page.is_none();
 
         let (pages, captured_first) = match ch.source_kind.as_str() {
             "dir" => pack_dir_to_standard_cbz(
@@ -4306,19 +4521,6 @@ pub fn build_comic_cbz_series(req: ComicBuildRequest) -> Result<ComicBuildResult
         }
     }
 
-    let mode = req.output_mode.trim();
-    let wants_library = mode == "library" || mode == "library_and_export";
-    let wants_vault = mode == "vault" || mode == "vault_and_export";
-    let wants_overwrite = mode == "overwrite" || mode == "overwrite_and_export";
-    let wants_export = mode == "export"
-        || mode == "library_and_export"
-        || mode == "vault_and_export"
-        || mode == "overwrite_and_export";
-
-    if !wants_library && !wants_vault && !wants_overwrite && !wants_export {
-        return Err(anyhow!("无效的输出模式: {}", mode));
-    }
-
     let mut output_paths: Vec<String> = Vec::new();
     let mut imported_to_vault = false;
 
@@ -4360,9 +4562,13 @@ pub fn build_comic_cbz_series(req: ComicBuildRequest) -> Result<ComicBuildResult
                         .map(|e| e.path())
                         .find(|p| p.is_file() && is_comic_archive_ext(p))
                         .ok_or_else(|| anyhow!("未找到打包后的 CBZ 文件"))?;
-                    let tmp = target_path.with_file_name(format!(".aio_cbz_tmp_{}", now_ms()));
-                    fs::copy(&built_cbz, &tmp)?;
-                    atomic_replace_file(&tmp, target_path)?;
+                    if !files_byte_identical(target_path, &built_cbz)
+                        && !cbz_contents_semantically_identical(target_path, &built_cbz)
+                    {
+                        let tmp = target_path.with_file_name(format!(".aio_cbz_tmp_{}", now_ms()));
+                        fs::copy(&built_cbz, &tmp)?;
+                        atomic_replace_file(&tmp, target_path)?;
+                    }
                     output_paths.push(target_raw.to_string());
                 } else {
                     let _sync_write_guard = crate::core::sync::manager::begin_local_library_write();
@@ -4374,6 +4580,7 @@ pub fn build_comic_cbz_series(req: ComicBuildRequest) -> Result<ComicBuildResult
                         &staged_series_dir,
                         &upgraded_dir,
                         req.library_root.trim(),
+                        &preserved_in_place,
                     )?;
                     let _ = fs::remove_file(target_path);
                     let lib_root = req.library_root.trim();
@@ -4392,6 +4599,7 @@ pub fn build_comic_cbz_series(req: ComicBuildRequest) -> Result<ComicBuildResult
                     &staged_series_dir,
                     target_path,
                     req.library_root.trim(),
+                    &preserved_in_place,
                 )?;
                 output_paths.push(target_path.to_string_lossy().to_string());
             }
@@ -4409,7 +4617,7 @@ pub fn build_comic_cbz_series(req: ComicBuildRequest) -> Result<ComicBuildResult
         let comics_dir = Path::new(lib_root).join("Comics");
         fs::create_dir_all(&comics_dir)?;
         let dest_dir = comics_dir.join(&safe_series_dir_name);
-        copy_dir_recursive(&staged_series_dir, &dest_dir)?;
+        merge_comic_series_dir_preserving_identical(&staged_series_dir, &dest_dir)?;
         output_paths.push(dest_dir.to_string_lossy().to_string());
     }
 
@@ -4467,10 +4675,91 @@ fn files_byte_identical(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Compares two `.cbz` archives by their logical entry names and decompressed payloads
+/// (ignoring ZIP DOS timestamps and compression header differences) so legacy CBZs
+/// with unchanged images & `ComicInfo.xml` are never unnecessarily rewritten or re-synced.
+fn cbz_contents_semantically_identical(a: &Path, b: &Path) -> bool {
+    let (Ok(fa), Ok(fb)) = (File::open(a), File::open(b)) else {
+        return false;
+    };
+    let (Ok(mut za), Ok(mut zb)) = (ZipArchive::new(fa), ZipArchive::new(fb)) else {
+        return false;
+    };
+
+    let collect_entries = |z: &mut ZipArchive<File>| -> Option<Vec<(String, usize, u64)>> {
+        let mut list = Vec::new();
+        for i in 0..z.len() {
+            let ent = z.by_index(i).ok()?;
+            if ent.is_dir() {
+                continue;
+            }
+            let name = decode_zip_entry_name(ent.name_raw()).replace('\\', "/");
+            list.push((name, i, ent.size()));
+        }
+        list.sort_by(|x, y| x.0.cmp(&y.0));
+        Some(list)
+    };
+
+    let (Some(ea), Some(eb)) = (collect_entries(&mut za), collect_entries(&mut zb)) else {
+        return false;
+    };
+    if ea.len() != eb.len() {
+        return false;
+    }
+    for ((na, _, sa), (nb, _, sb)) in ea.iter().zip(eb.iter()) {
+        if na != nb || sa != sb {
+            return false;
+        }
+    }
+
+    let mut ba = [0u8; 64 * 1024];
+    let mut bb = [0u8; 64 * 1024];
+    for ((_, ia, _), (_, ib, _)) in ea.iter().zip(eb.iter()) {
+        let (Ok(mut ra), Ok(mut rb)) = (za.by_index(*ia), zb.by_index(*ib)) else {
+            return false;
+        };
+        loop {
+            let (Ok(na), Ok(nb)) = (ra.read(&mut ba), rb.read(&mut bb)) else {
+                return false;
+            };
+            if na != nb {
+                return false;
+            }
+            if na == 0 {
+                break;
+            }
+            if ba[..na] != bb[..nb] {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn merge_comic_series_dir_preserving_identical(staged_dir: &Path, dest_dir: &Path) -> Result<()> {
+    fs::create_dir_all(dest_dir)?;
+    for entry in fs::read_dir(staged_dir)?.flatten() {
+        let src = entry.path();
+        if !src.is_file() {
+            continue;
+        }
+        let dst = dest_dir.join(entry.file_name());
+        if dst.is_file()
+            && (files_byte_identical(&dst, &src)
+                || (is_comic_archive_ext(&dst) && cbz_contents_semantically_identical(&dst, &src)))
+        {
+            continue;
+        }
+        fs::copy(&src, &dst)?;
+    }
+    Ok(())
+}
+
 fn replace_comic_series_dir_contents(
     staged_dir: &Path,
     dest_dir: &Path,
     library_root: &str,
+    preserved_in_place: &HashSet<String>,
 ) -> Result<()> {
     fs::create_dir_all(dest_dir)?;
 
@@ -4494,13 +4783,20 @@ fn replace_comic_series_dir_contents(
             let p = ent.path();
             let name = ent.file_name().to_string_lossy().to_string();
             let lower = name.to_ascii_lowercase();
+            if preserved_in_place.contains(&lower) {
+                skipped_identical.insert(lower);
+                continue;
+            }
             if p.is_file()
                 && (is_comic_archive_ext(&p)
                     || name.eq_ignore_ascii_case("ComicInfo.xml")
                     || is_series_cover_filename(&name))
             {
                 if let Some(staged_match) = staged_files.get(&lower) {
-                    if files_byte_identical(&p, staged_match) {
+                    if files_byte_identical(&p, staged_match)
+                        || (is_comic_archive_ext(&p)
+                            && cbz_contents_semantically_identical(&p, staged_match))
+                    {
                         skipped_identical.insert(lower);
                         continue;
                     }
@@ -5121,5 +5417,156 @@ mod tests {
         assert_eq!(normalize_unified_chapter_title("第一印象"), "第一印象");
         assert_eq!(normalize_unified_chapter_title("第一节课"), "第一节课");
         assert_eq!(normalize_unified_chapter_title("1984"), "1984");
+    }
+
+    #[test]
+    fn replacing_single_chapter_in_legacy_comic_preserves_untouched_chapters_without_resync() {
+        let base = std::env::temp_dir().join(format!("aio_org_no_resync_{}", now_ms()));
+        let lib = base.join("Library");
+        let series_dir = lib.join("Comics").join("蓝溪测试");
+        fs::create_dir_all(&series_dir).unwrap();
+        fs::write(lib.join(".sync-root"), "ok\n").unwrap();
+
+        // Create 3 legacy CBZ chapters with pre-v60 filenames (`001 - 第001话.cbz`) and
+        // non-deterministic old ZIP timestamps, plus series-level ComicInfo.xml & cover.png.
+        let tiny_png_a: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE,
+        ];
+        let tiny_png_b: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0xFD, 0xD4, 0x9A, 0x73,
+        ];
+        fs::write(series_dir.join("cover.png"), tiny_png_a).unwrap();
+        fs::write(
+            series_dir.join("ComicInfo.xml"),
+            "<ComicInfo><Series>蓝溪测试</Series><Writer>木头</Writer><Format>Webtoon</Format></ComicInfo>",
+        )
+        .unwrap();
+
+        let legacy_files = [
+            ("001 - 第001话 启程.cbz", "第001话 启程", "1"),
+            ("002 - 第002话 医者.cbz", "第002话 医者", "2"),
+            ("003 - 第003话 再会.cbz", "第003话 再会", "3"),
+        ];
+        for (fname, title, num) in legacy_files {
+            let f = File::create(series_dir.join(fname)).unwrap();
+            let mut z = ZipWriter::new(f);
+            let old_opt = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .last_modified_time(zip::DateTime::from_date_and_time(2023, 5, 1, 8, 0, 0).unwrap());
+            z.start_file("ComicInfo.xml", old_opt).unwrap();
+            z.write_all(
+                format!(
+                    "<ComicInfo><Series>蓝溪测试</Series><Title>{}</Title><Number>{}</Number></ComicInfo>",
+                    title, num
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            z.start_file("001.png", old_opt).unwrap();
+            z.write_all(tiny_png_a).unwrap();
+            z.finish().unwrap();
+        }
+
+        let ch1_path = series_dir.join("001 - 第001话 启程.cbz");
+        let ch3_path = series_dir.join("003 - 第003话 再会.cbz");
+        let ch1_bytes_before = fs::read(&ch1_path).unwrap();
+        let ch3_bytes_before = fs::read(&ch3_path).unwrap();
+        let ch1_mtime_before = fs::metadata(&ch1_path).unwrap().modified().unwrap();
+        let ch3_mtime_before = fs::metadata(&ch3_path).unwrap().modified().unwrap();
+
+        // Prepare replacement raw folder for ONLY Chapter 2 with fixed image (`tiny_png_b`)
+        let fixed_ch2_dir = base.join("ch2_fixed");
+        fs::create_dir_all(&fixed_ch2_dir).unwrap();
+        fs::write(fixed_ch2_dir.join("001.png"), tiny_png_b).unwrap();
+
+        let prev =
+            inspect_comic_organize(vec![series_dir.to_string_lossy().to_string()]).unwrap();
+        assert_eq!(prev.chapters.len(), 3);
+
+        // Replace ONLY Chapter 2 while keeping Chapters 1 and 3 untouched (even with updated series metadata!)
+        let specs = vec![
+            ComicChapterBuildSpec {
+                source_kind: prev.chapters[0].source_kind.clone(),
+                source_path: prev.chapters[0].source_path.clone(),
+                inner_path: prev.chapters[0].inner_path.clone(),
+                title: prev.chapters[0].title.clone(),
+                number_label: prev.chapters[0].number_label.clone(),
+            },
+            ComicChapterBuildSpec {
+                source_kind: "dir".to_string(),
+                source_path: fixed_ch2_dir.to_string_lossy().to_string(),
+                inner_path: String::new(),
+                title: prev.chapters[1].title.clone(),
+                number_label: prev.chapters[1].number_label.clone(),
+            },
+            ComicChapterBuildSpec {
+                source_kind: prev.chapters[2].source_kind.clone(),
+                source_path: prev.chapters[2].source_path.clone(),
+                inner_path: prev.chapters[2].inner_path.clone(),
+                title: prev.chapters[2].title.clone(),
+                number_label: prev.chapters[2].number_label.clone(),
+            },
+        ];
+
+        build_comic_cbz_series(ComicBuildRequest {
+            series_title: "蓝溪测试".to_string(),
+            author: "木头 / 孙呱".to_string(), // modified series metadata!
+            description: "修改后的简介".to_string(),
+            tags: vec!["国漫".to_string()],
+            manga_rtl: false,
+            webtoon: true,
+            auto_prefix_number: true,
+            cover_path: prev.detected_cover_path.clone(),
+            cover_bytes: None,
+            cover_ext: None,
+            use_first_page_as_cover: false,
+            chapters: specs,
+            output_mode: "overwrite".to_string(),
+            library_root: lib.to_string_lossy().to_string(),
+            export_dir: None,
+            overwrite_series_dir: Some(series_dir.to_string_lossy().to_string()),
+            overwrite_vault_series_id: None,
+        })
+        .unwrap();
+
+        // Untouched Chapter 1 AND Chapter 3 MUST keep their exact legacy filenames, bytes, and mtimes!
+        assert!(ch1_path.is_file(), "Chapter 1 legacy filename must be preserved untouched");
+        assert!(ch3_path.is_file(), "Chapter 3 legacy filename must be preserved untouched");
+        assert_eq!(fs::read(&ch1_path).unwrap(), ch1_bytes_before);
+        assert_eq!(fs::read(&ch3_path).unwrap(), ch3_bytes_before);
+        assert_eq!(fs::metadata(&ch1_path).unwrap().modified().unwrap(), ch1_mtime_before);
+        assert_eq!(fs::metadata(&ch3_path).unwrap().modified().unwrap(), ch3_mtime_before);
+
+        // Chapter 2 was replaced cleanly and contains the fixed image (`tiny_png_b`)
+        let scanned = comic::scan_comics_dir(&lib, &lib.join("Comics"));
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].volumes.len(), 3);
+        let ch2_bytes = comic::read_page_raw_bytes(
+            &scanned[0].volumes[1].abs_path,
+            &scanned[0].volumes[1].kind,
+            0,
+        )
+        .unwrap();
+        assert_eq!(ch2_bytes, tiny_png_b);
+
+        // Deterministic packing check: re-packing fixed_ch2_dir twice produces 100% byte-identical CBZ!
+        let det_a = base.join("det_a.cbz");
+        let det_b = base.join("det_b.cbz");
+        pack_dir_to_standard_cbz(
+            &fixed_ch2_dir, &det_a, "蓝溪测试", "2 医者", "2", "木头", "", &[], false, true, false,
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        pack_dir_to_standard_cbz(
+            &fixed_ch2_dir, &det_b, "蓝溪测试", "2 医者", "2", "木头", "", &[], false, true, false,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&det_a).unwrap(), fs::read(&det_b).unwrap());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

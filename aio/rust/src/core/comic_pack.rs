@@ -177,8 +177,13 @@ fn pack_folder_to_cbz(src_dir: &Path, dest_cbz: &Path) -> Result<u32> {
     }
     let out_file = File::create(dest_cbz)?;
     let mut writer = ZipWriter::new(out_file);
-    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let fixed_ts = zip::DateTime::from_date_and_time(2020, 1, 1, 0, 0, 0).unwrap_or_default();
+    let stored = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .last_modified_time(fixed_ts);
+    let deflated = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .last_modified_time(fixed_ts);
 
     let pad_width = if images.len() >= 1000 { 4 } else { 3 };
     for (idx, (_, img_path)) in images.iter().enumerate() {
