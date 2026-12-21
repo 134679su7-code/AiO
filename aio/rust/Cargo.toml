@@ -49,12 +49,27 @@ lto = true
 codegen-units = 1
 strip = "symbols"
 
-# Keep pure-Rust AV1 decoding blazing fast (SIMD + loop optimizations) even under size-optimized release profile
+# Keep pure-Rust AV1 decoding & YUV->RGB conversion blazing fast (SIMD + loop optimizations) even under size-optimized release profile
 [profile.release.package.rav1d-safe]
+opt-level = 3
+
+[profile.release.package.rav1d-disjoint-mut]
 opt-level = 3
 
 [profile.release.package.zenavif]
 opt-level = 3
 
+[profile.release.package.zenavif-parse]
+opt-level = 3
+
+[profile.release.package.zenpixels-convert]
+opt-level = 3
+
 [profile.release.package.yuv]
+opt-level = 3
+
+[profile.release.package.garb]
+opt-level = 3
+
+[profile.release.package.archmage]
 opt-level = 3

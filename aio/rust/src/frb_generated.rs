@@ -3413,9 +3413,13 @@ impl SseDecode for crate::api::models::ComicPageInfo {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_index = <u32>::sse_decode(deserializer);
         let mut var_name = <String>::sse_decode(deserializer);
+        let mut var_width = <u32>::sse_decode(deserializer);
+        let mut var_height = <u32>::sse_decode(deserializer);
         return crate::api::models::ComicPageInfo {
             index: var_index,
             name: var_name,
+            width: var_width,
+            height: var_height,
         };
     }
 }
@@ -5105,6 +5109,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::models::ComicPageInfo {
         [
             self.index.into_into_dart().into_dart(),
             self.name.into_into_dart().into_dart(),
+            self.width.into_into_dart().into_dart(),
+            self.height.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -6156,6 +6162,8 @@ impl SseEncode for crate::api::models::ComicPageInfo {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <u32>::sse_encode(self.index, serializer);
         <String>::sse_encode(self.name, serializer);
+        <u32>::sse_encode(self.width, serializer);
+        <u32>::sse_encode(self.height, serializer);
     }
 }
 

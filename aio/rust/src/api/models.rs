@@ -132,6 +132,8 @@ pub struct ComicVolume {
 pub struct ComicPageInfo {
     pub index: u32,
     pub name: String,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

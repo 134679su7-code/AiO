@@ -3675,11 +3675,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ComicPageInfo dco_decode_comic_page_info(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 2)
-      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
     return ComicPageInfo(
       index: dco_decode_u_32(arr[0]),
       name: dco_decode_String(arr[1]),
+      width: dco_decode_u_32(arr[2]),
+      height: dco_decode_u_32(arr[3]),
     );
   }
 
@@ -4787,7 +4789,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_index = sse_decode_u_32(deserializer);
     var var_name = sse_decode_String(deserializer);
-    return ComicPageInfo(index: var_index, name: var_name);
+    var var_width = sse_decode_u_32(deserializer);
+    var var_height = sse_decode_u_32(deserializer);
+    return ComicPageInfo(
+      index: var_index,
+      name: var_name,
+      width: var_width,
+      height: var_height,
+    );
   }
 
   @protected
@@ -6251,6 +6260,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_u_32(self.index, serializer);
     sse_encode_String(self.name, serializer);
+    sse_encode_u_32(self.width, serializer);
+    sse_encode_u_32(self.height, serializer);
   }
 
   @protected

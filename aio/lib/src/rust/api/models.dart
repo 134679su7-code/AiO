@@ -333,11 +333,19 @@ class ComicOrganizePreview {
 class ComicPageInfo {
   final int index;
   final String name;
+  final int width;
+  final int height;
 
-  const ComicPageInfo({required this.index, required this.name});
+  const ComicPageInfo({
+    required this.index,
+    required this.name,
+    required this.width,
+    required this.height,
+  });
 
   @override
-  int get hashCode => index.hashCode ^ name.hashCode;
+  int get hashCode =>
+      index.hashCode ^ name.hashCode ^ width.hashCode ^ height.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -345,7 +353,9 @@ class ComicPageInfo {
       other is ComicPageInfo &&
           runtimeType == other.runtimeType &&
           index == other.index &&
-          name == other.name;
+          name == other.name &&
+          width == other.width &&
+          height == other.height;
 }
 
 class ComicSeries {

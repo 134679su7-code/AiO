@@ -29,11 +29,17 @@ struct ComicInfoMeta {
     webtoon: bool,
 }
 
+struct CachedCbzPageEntry {
+    name: String,
+    width: u32,
+    height: u32,
+}
+
 struct CachedCbzIndex {
     path: String,
     size_bytes: u64,
     modified_ms: i64,
-    pages: Arc<Vec<String>>,
+    pages: Arc<Vec<CachedCbzPageEntry>>,
 }
 
 static CBZ_INDEX_CACHE: OnceLock<Mutex<Vec<CachedCbzIndex>>> = OnceLock::new();
@@ -592,9 +598,27 @@ fn dir_has_direct_images(dir: &Path) -> bool {
     non_cover_imgs > 0 && !any_cbz_or_subdir
 }
 
+fn count_cbz_images_fast(path: &Path) -> Result<usize> {
+    let file = File::open(path)?;
+    let archive = ZipArchive::new(file)?;
+    let mut count = 0usize;
+    for name in archive.file_names() {
+        if name.ends_with('/') {
+            continue;
+        }
+        if name.split('/').any(is_hidden_or_junk) {
+            continue;
+        }
+        if is_image_ext(Path::new(name)) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 fn make_cbz_volume(library_root: &Path, path: &Path) -> Result<(ComicVolume, Option<ComicInfoMeta>)> {
     let meta = fs::metadata(path)?;
-    let pages = list_cbz_image_names_cached(path)?;
+    let page_count = count_cbz_images_fast(path)? as u32;
     let info = read_cbz_comic_info(path);
     let rel_path = normalize_rel_path(library_root, path);
     let fallback_title = path
@@ -615,7 +639,7 @@ fn make_cbz_volume(library_root: &Path, path: &Path) -> Result<(ComicVolume, Opt
             rel_path,
             abs_path: path.to_string_lossy().to_string(),
             kind: "cbz".to_string(),
-            page_count: pages.len() as u32,
+            page_count,
             size_bytes: meta.len(),
             modified_ms: modified_ms(&meta),
             number_sort,
@@ -660,7 +684,23 @@ fn make_dir_volume(library_root: &Path, dir: &Path) -> Result<(ComicVolume, Opti
     ))
 }
 
-fn list_cbz_image_names_cached(path: &Path) -> Result<Arc<Vec<String>>> {
+fn probe_reader_dimensions<R: Read>(reader: &mut R) -> (u32, u32) {
+    let mut buf = Vec::with_capacity(8192);
+    let _ = reader.take(8192).read_to_end(&mut buf);
+    if let Some(dims) = crate::core::avif::probe_image_dimensions(&buf) {
+        return dims;
+    }
+    // JPEGs with large EXIF/ICC profiles may place SOF after the first 8 KB.
+    if buf.len() >= 8192 && buf[0] == 0xFF && buf[1] == 0xD8 {
+        let _ = reader.take(57344).read_to_end(&mut buf);
+        if let Some(dims) = crate::core::avif::probe_image_dimensions(&buf) {
+            return dims;
+        }
+    }
+    (0, 0)
+}
+
+fn list_cbz_pages_cached(path: &Path) -> Result<Arc<Vec<CachedCbzPageEntry>>> {
     let key = path.to_string_lossy().to_string();
     let is_vault = vault::is_vault_uri(&key);
 
@@ -680,12 +720,12 @@ fn list_cbz_image_names_cached(path: &Path) -> Result<Arc<Vec<String>>> {
         }
     }
 
-    let mut names = Vec::new();
+    let mut entries = Vec::new();
     if is_vault {
         let raw = load_vault_cbz_bytes_cached(&key)?;
         let mut archive = ZipArchive::new(Cursor::new(raw.as_slice()))?;
         for i in 0..archive.len() {
-            let entry = archive.by_index(i)?;
+            let mut entry = archive.by_index(i)?;
             if entry.is_dir() {
                 continue;
             }
@@ -694,14 +734,19 @@ fn list_cbz_image_names_cached(path: &Path) -> Result<Arc<Vec<String>>> {
                 continue;
             }
             if is_image_ext(Path::new(&name)) {
-                names.push(name);
+                let (width, height) = probe_reader_dimensions(&mut entry);
+                entries.push(CachedCbzPageEntry {
+                    name,
+                    width,
+                    height,
+                });
             }
         }
     } else {
         let file = File::open(path)?;
         let mut archive = ZipArchive::new(file)?;
         for i in 0..archive.len() {
-            let entry = archive.by_index(i)?;
+            let mut entry = archive.by_index(i)?;
             if entry.is_dir() {
                 continue;
             }
@@ -710,12 +755,17 @@ fn list_cbz_image_names_cached(path: &Path) -> Result<Arc<Vec<String>>> {
                 continue;
             }
             if is_image_ext(Path::new(&name)) {
-                names.push(name);
+                let (width, height) = probe_reader_dimensions(&mut entry);
+                entries.push(CachedCbzPageEntry {
+                    name,
+                    width,
+                    height,
+                });
             }
         }
     }
-    names.sort_by(|a, b| natural_cmp(a, b));
-    let arc = Arc::new(names);
+    entries.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+    let arc = Arc::new(entries);
 
     if let Ok(mut guard) = cache.lock() {
         guard.retain(|c| c.path != key);
@@ -725,7 +775,7 @@ fn list_cbz_image_names_cached(path: &Path) -> Result<Arc<Vec<String>>> {
             modified_ms: mod_ms,
             pages: arc.clone(),
         });
-        while guard.len() > 16 {
+        while guard.len() > 24 {
             guard.remove(0);
         }
     }
@@ -756,13 +806,15 @@ fn list_dir_image_paths(dir: &Path) -> Result<Vec<PathBuf>> {
 pub fn list_pages(abs_path: &str, kind: &str) -> Result<Vec<ComicPageInfo>> {
     let path = Path::new(abs_path);
     if kind == "cbz" {
-        let names = list_cbz_image_names_cached(path)?;
-        return Ok(names
+        let pages = list_cbz_pages_cached(path)?;
+        return Ok(pages
             .iter()
             .enumerate()
-            .map(|(i, name)| ComicPageInfo {
+            .map(|(i, p)| ComicPageInfo {
                 index: i as u32,
-                name: name.clone(),
+                name: p.name.clone(),
+                width: p.width,
+                height: p.height,
             })
             .collect());
     }
@@ -770,9 +822,16 @@ pub fn list_pages(abs_path: &str, kind: &str) -> Result<Vec<ComicPageInfo>> {
     Ok(paths
         .into_iter()
         .enumerate()
-        .map(|(i, p)| ComicPageInfo {
-            index: i as u32,
-            name: p.file_name().unwrap_or_default().to_string_lossy().to_string(),
+        .map(|(i, p)| {
+            let (width, height) = File::open(&p)
+                .map(|mut f| probe_reader_dimensions(&mut f))
+                .unwrap_or((0, 0));
+            ComicPageInfo {
+                index: i as u32,
+                name: p.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                width,
+                height,
+            }
         })
         .collect())
 }
@@ -780,10 +839,11 @@ pub fn list_pages(abs_path: &str, kind: &str) -> Result<Vec<ComicPageInfo>> {
 pub fn read_page_raw_bytes(abs_path: &str, kind: &str, page_index: u32) -> Result<Vec<u8>> {
     let path = Path::new(abs_path);
     if kind == "cbz" {
-        let names = list_cbz_image_names_cached(path)?;
-        let target = names
+        let pages = list_cbz_pages_cached(path)?;
+        let target = &pages
             .get(page_index as usize)
-            .ok_or_else(|| anyhow!("Page {} out of range", page_index))?;
+            .ok_or_else(|| anyhow!("Page {} out of range", page_index))?
+            .name;
         if vault::is_vault_uri(abs_path) {
             let cbz_bytes = load_vault_cbz_bytes_cached(abs_path)?;
             let mut archive = ZipArchive::new(Cursor::new(cbz_bytes.as_slice()))?;
@@ -1112,6 +1172,10 @@ mod tests {
             .unwrap()
             .expect("cover.avif should decode");
         assert_eq!(&cover_bmp[0..2], b"BM");
+
+        let pages = list_pages(&s.volumes[0].abs_path, &s.volumes[0].kind).unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!((pages[0].width, pages[0].height), (16, 16));
 
         let page_bmp = read_page_bytes(&s.volumes[0].abs_path, &s.volumes[0].kind, 0).unwrap();
         assert_eq!(&page_bmp[0..2], b"BM");
