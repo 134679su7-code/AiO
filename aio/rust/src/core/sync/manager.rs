@@ -7,13 +7,13 @@ use crate::core::{comic, util, vault};
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use futures_util::{SinkExt, StreamExt};
-use iroh::Endpoint;
+use iroh::{Endpoint, EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
@@ -333,6 +333,8 @@ fn runtime() -> &'static Runtime {
 
 fn build_http_client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
         .pool_idle_timeout(Duration::from_secs(12))
         .build()?)
@@ -347,10 +349,14 @@ struct ActiveSession {
     drop_notify: Arc<Notify>,
     reconnect_notify: Arc<Notify>,
     device_name_lock: Arc<Mutex<String>>,
+    last_registered_sig: Mutex<String>,
+    last_net_reset_ms: AtomicI64,
     manifest_lock: Arc<Mutex<LocalManifestFile>>,
     missing_strikes: Arc<Mutex<HashMap<String, (u32, i64)>>>,
     download_tracker: Arc<Mutex<DownloadTracker>>,
-    endpoint: Endpoint,
+    node_id: EndpointId,
+    endpoint_tx: watch::Sender<Option<Endpoint>>,
+    endpoint_rx: watch::Receiver<Option<Endpoint>>,
     conn_pool: p2p::PeerConnPool,
     allow_rejoin_once: AtomicBool,
 }
@@ -367,6 +373,44 @@ impl ActiveSession {
         if let Ok(fresh) = build_http_client() {
             if let Ok(mut g) = self.http.write() {
                 *g = fresh;
+            }
+        }
+    }
+
+    fn endpoint_now(&self) -> Option<Endpoint> {
+        self.endpoint_rx.borrow().clone()
+    }
+
+    fn current_published_addr(&self) -> EndpointAddr {
+        let base = match self.endpoint_now() {
+            Some(ep) => ep.addr(),
+            None => EndpointAddr::new(self.node_id),
+        };
+        p2p::ensure_relay_url(base, Some(&self.config.relay_url))
+    }
+
+    async fn wait_endpoint(&self) -> Result<Endpoint> {
+        if let Some(ep) = self.endpoint_now() {
+            return Ok(ep);
+        }
+        let mut rx = self.endpoint_rx.clone();
+        let mut shutdown = self.shutdown_tx.subscribe();
+        loop {
+            if let Some(ep) = rx.borrow().clone() {
+                return Ok(ep);
+            }
+            if *shutdown.borrow() {
+                return Err(anyhow!("同步引擎已停止"));
+            }
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    return Err(anyhow!("同步引擎已停止"));
+                }
+                res = rx.changed() => {
+                    if res.is_err() {
+                        return Err(anyhow!("P2P 端点初始化失败"));
+                    }
+                }
             }
         }
     }
@@ -976,12 +1020,25 @@ pub fn test_server(server_url: &str, relay_url: &str) -> Result<ServerHealthInfo
 
     runtime().block_on(async move {
         let client = reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .connect_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(6))
             .build()?;
 
         let started = Instant::now();
-        let coord_res = client.get(format!("{}/health", s_url)).send().await;
-        let latency_ms = started.elapsed().as_millis() as u64;
+        let coord_fut = async {
+            let res = client.get(format!("{}/health", s_url)).send().await;
+            let ms = started.elapsed().as_millis() as u64;
+            (res, ms)
+        };
+        let relay_fut = async {
+            if r_url.is_empty() {
+                None
+            } else {
+                Some(client.get(format!("{}/ping", r_url)).send().await)
+            }
+        };
+        let ((coord_res, latency_ms), relay_res_opt) = tokio::join!(coord_fut, relay_fut);
 
         let (coordinator_ok, coord_err) = match coord_res {
             Ok(resp) if resp.status().is_success() => (true, None),
@@ -989,14 +1046,11 @@ pub fn test_server(server_url: &str, relay_url: &str) -> Result<ServerHealthInfo
             Err(e) => (false, Some(e.to_string())),
         };
 
-        let (relay_ok, relay_err) = if r_url.is_empty() {
-            (false, Some("未填写中继地址".to_string()))
-        } else {
-            match client.get(format!("{}/ping", r_url)).send().await {
-                Ok(resp) if resp.status().is_success() => (true, None),
-                Ok(resp) => (false, Some(format!("HTTP {}", resp.status().as_u16()))),
-                Err(e) => (false, Some(e.to_string())),
-            }
+        let (relay_ok, relay_err) = match relay_res_opt {
+            None => (false, Some("未填写中继地址".to_string())),
+            Some(Ok(resp)) if resp.status().is_success() => (true, None),
+            Some(Ok(resp)) => (false, Some(format!("HTTP {}", resp.status().as_u16()))),
+            Some(Err(e)) => (false, Some(e.to_string())),
         };
 
         let message = match (coordinator_ok, relay_ok) {
@@ -1038,7 +1092,9 @@ pub fn stop_sync() -> Result<bool> {
         session.drop_notify.notify_waiters();
         runtime().spawn(async move {
             p2p::clear_conn_pool(&session.conn_pool).await;
-            session.endpoint.close().await;
+            if let Some(ep) = session.endpoint_now() {
+                ep.close().await;
+            }
             drop(session);
         });
     }
@@ -1085,21 +1141,37 @@ pub fn clear_completed_transfers() -> bool {
     true
 }
 
+fn trigger_async_p2p_network_reset(session: &Arc<ActiveSession>) {
+    let now = util::now_ms();
+    let prev = session.last_net_reset_ms.load(Ordering::Acquire);
+    if now.saturating_sub(prev) < 1500 {
+        return;
+    }
+    if session
+        .last_net_reset_ms
+        .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let sess_bg = session.clone();
+    runtime().spawn(async move {
+        p2p::clear_conn_pool(&sess_bg.conn_pool).await;
+        if let Some(ep) = sess_bg.endpoint_now() {
+            ep.network_change().await;
+        }
+    });
+}
+
 pub fn notify_network_changed() -> bool {
     let session = session_slot().lock().ok().and_then(|s| s.clone());
     if let Some(session) = session {
-        // Immediately rebuild HTTP client (clears stale VPN/proxy pools), notify iroh
-        // to re-bind UDP/relay sockets, and force clean WS reconnect with fresh addr.
+        // Immediately rebuild HTTP client (clears stale VPN/proxy pools) and wake WS reconnect
+        // with ZERO blocking wait. iroh's UDP/relay socket re-bind runs concurrently in the
+        // background and `watch_addr()` publishes any updated NAT/direct address once ready.
         session.reset_http_client();
-        let sess_bg = session.clone();
-        runtime().spawn(async move {
-            p2p::clear_conn_pool(&sess_bg.conn_pool).await;
-            sess_bg.endpoint.network_change().await;
-            let _ = tokio::time::timeout(Duration::from_secs(3), sess_bg.endpoint.online()).await;
-            sess_bg.reconnect_notify.notify_one();
-            sess_bg.trigger_notify.notify_one();
-            sess_bg.drop_notify.notify_one();
-        });
+        session.reconnect_notify.notify_one();
+        trigger_async_p2p_network_reset(&session);
         return true;
     }
     false
@@ -1157,6 +1229,9 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
     if config.server_url.is_empty() || config.relay_url.is_empty() || config.family_key.is_empty() {
         return Err(anyhow!("请先配置服务器地址、中继地址和家庭主密钥"));
     }
+    if config.relay_url.parse::<iroh::RelayUrl>().is_err() {
+        return Err(anyhow!("中继地址无效 ({})", config.relay_url));
+    }
 
     let auth_token = crypto::derive_auth_token(&config.family_key)?;
 
@@ -1173,12 +1248,13 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
     let config_for_rt = config.clone();
 
     runtime().block_on(async move {
-        let endpoint = p2p::bind_iroh_endpoint(secret_key, &relay_url_clone).await?;
-        let node_id = endpoint.id().to_string();
+        let node_id_key = secret_key.public();
+        let node_id = node_id_key.to_string();
 
         let http = std::sync::RwLock::new(build_http_client()?);
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (endpoint_tx, endpoint_rx) = watch::channel(None);
         let trigger_notify = Arc::new(Notify::new());
         let drop_notify = Arc::new(Notify::new());
         let reconnect_notify = Arc::new(Notify::new());
@@ -1187,16 +1263,12 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
         let peer_names = Arc::new(std::sync::RwLock::new(HashMap::<String, String>::new()));
         let upload_tracker = Arc::new(Mutex::new(UploadTracker::default()));
         let download_tracker = Arc::new(Mutex::new(DownloadTracker::default()));
-        p2p::cleanup_stale_tmp(Path::new(&config_for_rt.library_root));
         let manifest = load_local_manifest(&config_for_rt.config_dir);
         let manifest_lock = Arc::new(Mutex::new(manifest));
         let missing_strikes = Arc::new(Mutex::new(HashMap::new()));
         let drop_history = sync_global_drop_history_from_disk(&config_for_rt.config_dir);
-        quick_drop::cleanup_orphan_outbox_blobs_with_grace(
-            Path::new(&config_for_rt.library_root),
-            &drop_history,
-            Duration::from_secs(60),
-        );
+        let cleanup_lib_root = PathBuf::from(&config_for_rt.library_root);
+        let cleanup_drop_history = drop_history.clone();
 
         update_status(|s| {
             s.running = true;
@@ -1236,10 +1308,14 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
             drop_notify: drop_notify.clone(),
             reconnect_notify,
             device_name_lock,
+            last_registered_sig: Mutex::new(String::new()),
+            last_net_reset_ms: AtomicI64::new(0),
             manifest_lock,
             missing_strikes,
             download_tracker,
-            endpoint: endpoint.clone(),
+            node_id: node_id_key,
+            endpoint_tx,
+            endpoint_rx,
             conn_pool: p2p::new_conn_pool(),
             allow_rejoin_once: AtomicBool::new(config_for_rt.force_rejoin),
         });
@@ -1251,22 +1327,14 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
             *slot = Some(session.clone());
         }
 
-        // Spawn iroh incoming P2P/relay file-serving loop (inside Tokio runtime)
-        let upload_tracker_cb = upload_tracker.clone();
-        let peer_names_cb = peer_names.clone();
-        let accept_handle = p2p::spawn_accept_loop(
-            endpoint.clone(),
-            PathBuf::from(&config_for_rt.library_root),
-            trusted_peers.clone(),
-            Some(trigger_notify.clone()),
-            Arc::new(move |ev| handle_upload_event(ev, &upload_tracker_cb, &peer_names_cb)),
-        );
-
-        // Spawn WebSocket listener + reconnect loop
+        // Spawn WebSocket listener + reconnect loop FIRST (runs immediately in parallel with
+        // iroh P2P socket binding so Windows WMI / Android netmon NEVER delays coordinator login!)
         let ws_session = session.clone();
+        let ws_trusted = trusted_peers.clone();
+        let ws_peer_names = peer_names.clone();
         let mut ws_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            run_ws_loop(ws_session, &mut ws_shutdown).await;
+            run_ws_loop(ws_session, ws_trusted, ws_peer_names, &mut ws_shutdown).await;
         });
 
         // Spawn dedicated Quick Drop loop (never blocked by large library sync transfers!)
@@ -1279,37 +1347,133 @@ pub fn start_sync(mut config: SyncStartConfig) -> Result<SyncStatusSnapshot> {
 
         // Spawn main reconciliation + P2P sync loop
         let sync_session = session.clone();
+        let sync_trusted = trusted_peers.clone();
+        let sync_peer_names = peer_names.clone();
         let mut sync_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            run_sync_loop(sync_session, trusted_peers, peer_names, &mut sync_shutdown).await;
-            accept_handle.abort();
+            run_sync_loop(sync_session, sync_trusted, sync_peer_names, &mut sync_shutdown).await;
         });
 
-        // Watch iroh EndpointAddr changes (e.g. right when QAD discovers public NAT IP:port)
-        // and immediately publish updated addresses to the coordinator so peers can hole-punch!
-        let addr_session = session.clone();
-        let mut addr_shutdown = shutdown_rx.clone();
+        // Bind iroh P2P endpoint completely off the critical startup path (avoids Windows WMI /
+        // Android netlink cold-start stalls blocking coordinator registration & WebSocket).
+        let bind_session = session.clone();
+        let bind_trusted = trusted_peers;
+        let bind_peer_names = peer_names;
+        let bind_upload_tracker = upload_tracker;
+        let mut bind_shutdown = shutdown_rx;
         tokio::spawn(async move {
+            let ep = tokio::select! {
+                _ = bind_shutdown.changed() => { return; }
+                res = p2p::bind_iroh_endpoint(secret_key, &relay_url_clone) => {
+                    match res {
+                        Ok(ep) => ep,
+                        Err(e) => {
+                            update_status(|s| {
+                                if s.warning.is_none() {
+                                    s.warning = Some(format!("P2P 端点初始化失败: {}", e));
+                                }
+                            });
+                            return;
+                        }
+                    }
+                }
+            };
+            if *bind_shutdown.borrow() || !is_current_session(&bind_session) {
+                ep.close().await;
+                return;
+            }
+            let _ = bind_session.endpoint_tx.send(Some(ep.clone()));
+
+            // Spawn iroh incoming P2P/relay file-serving loop
+            let accept_handle = p2p::spawn_accept_loop(
+                ep.clone(),
+                PathBuf::from(&bind_session.config.library_root),
+                bind_trusted,
+                Some(bind_session.trigger_notify.clone()),
+                Arc::new(move |ev| handle_upload_event(ev, &bind_upload_tracker, &bind_peer_names)),
+            );
+
+            // If WS already completed initial registration using the relay-only EndpointAddr,
+            // publish our newly bound LAN/local addresses right away.
+            let already_registered = bind_session
+                .last_registered_sig
+                .lock()
+                .map(|g| !g.is_empty())
+                .unwrap_or(false);
+            if already_registered {
+                if let Ok((_, _, cur_sig)) = current_registration_signature(&bind_session) {
+                    let unchanged = bind_session
+                        .last_registered_sig
+                        .lock()
+                        .map(|g| *g == cur_sig)
+                        .unwrap_or(false);
+                    if !unchanged {
+                        let _ = register_self_on_server(&bind_session).await;
+                    }
+                }
+            }
+
+            // Watch iroh EndpointAddr changes (e.g. when QAD discovers public NAT IP:port)
+            // and publish coalesced address updates to the coordinator so peers can hole-punch!
             use iroh::Watcher as _;
-            let mut watcher = addr_session.endpoint.watch_addr();
+            let mut watcher = ep.watch_addr();
             loop {
                 tokio::select! {
-                    _ = addr_shutdown.changed() => { break; }
+                    _ = bind_shutdown.changed() => { break; }
                     res = watcher.updated() => {
-                        match res {
-                            Ok(_) => {
-                                let _ = register_self_on_server(&addr_session).await;
+                        if res.is_err() {
+                            break;
+                        }
+                        let debounce = tokio::time::sleep(Duration::from_millis(180));
+                        tokio::pin!(debounce);
+                        loop {
+                            tokio::select! {
+                                _ = bind_shutdown.changed() => {
+                                    accept_handle.abort();
+                                    return;
+                                }
+                                _ = &mut debounce => { break; }
+                                r2 = watcher.updated() => {
+                                    if r2.is_err() {
+                                        accept_handle.abort();
+                                        return;
+                                    }
+                                }
                             }
-                            Err(_) => break,
+                        }
+                        let has_registered = bind_session
+                            .last_registered_sig
+                            .lock()
+                            .map(|g| !g.is_empty())
+                            .unwrap_or(false);
+                        if !has_registered {
+                            continue;
+                        }
+                        if let Ok((_, _, cur_sig)) = current_registration_signature(&bind_session) {
+                            let unchanged = bind_session
+                                .last_registered_sig
+                                .lock()
+                                .map(|g| *g == cur_sig)
+                                .unwrap_or(false);
+                            if !unchanged {
+                                let _ = register_self_on_server(&bind_session).await;
+                            }
                         }
                     }
                 }
             }
+            accept_handle.abort();
         });
 
-        // Trigger first immediate sync & drop pass
-        trigger_notify.notify_one();
-        drop_notify.notify_one();
+        // Defer stale temp & orphan outbox housekeeping off the critical startup path
+        tokio::task::spawn_blocking(move || {
+            p2p::cleanup_stale_tmp(&cleanup_lib_root);
+            quick_drop::cleanup_orphan_outbox_blobs_with_grace(
+                &cleanup_lib_root,
+                &cleanup_drop_history,
+                Duration::from_secs(60),
+            );
+        });
 
         Ok(get_status())
     })
@@ -2100,10 +2264,11 @@ fn revoke_self_session(session: &Arc<ActiveSession>) {
             }
         }
     }
-    let ep = session.endpoint.clone();
-    tokio::spawn(async move {
-        ep.close().await;
-    });
+    if let Some(ep) = session.endpoint_now() {
+        tokio::spawn(async move {
+            ep.close().await;
+        });
+    }
     update_status(|s| {
         s.running = false;
         s.ws_connected = false;
@@ -2132,20 +2297,25 @@ enum RegisterError {
     Other(anyhow::Error),
 }
 
-async fn register_self_on_server(
-    session: &ActiveSession,
-) -> std::result::Result<SnapshotResponseWire, RegisterError> {
+fn current_registration_signature(session: &ActiveSession) -> Result<(String, String, String)> {
     let current_name = session
         .device_name_lock
         .lock()
         .map(|g| g.clone())
         .unwrap_or_else(|_| session.config.device_name.clone());
+    let published_addr = session.current_published_addr();
+    let raw_addr_json = serde_json::to_string(&published_addr)?;
+    let sig = format!("{}|{}", current_name, raw_addr_json);
+    Ok((current_name, raw_addr_json, sig))
+}
+
+async fn register_self_on_server(
+    session: &ActiveSession,
+) -> std::result::Result<SnapshotResponseWire, RegisterError> {
+    let (current_name, raw_addr_json, sig) =
+        current_registration_signature(session).map_err(RegisterError::Other)?;
     let enc_name = crypto::encrypt_str(&session.config.family_key, &current_name)
         .map_err(RegisterError::Other)?;
-    let published_addr =
-        p2p::ensure_relay_url(session.endpoint.addr(), Some(&session.config.relay_url));
-    let raw_addr_json =
-        serde_json::to_string(&published_addr).map_err(|e| RegisterError::Other(e.into()))?;
     let enc_addr_json = crypto::encrypt_str(&session.config.family_key, &raw_addr_json)
         .map_err(RegisterError::Other)?;
     let force_rejoin = session.allow_rejoin_once.swap(false, Ordering::AcqRel);
@@ -2153,7 +2323,7 @@ async fn register_self_on_server(
     let body = RegisterDeviceReq {
         device_id: session.config.device_id.clone(),
         enc_name,
-        node_id: session.endpoint.id().to_string(),
+        node_id: session.node_id.to_string(),
         iroh_addr_json: enc_addr_json,
         subscribed_categories: session.config.subscribed_categories.clone(),
         force_rejoin,
@@ -2178,9 +2348,157 @@ async fn register_self_on_server(
             resp.status().as_u16()
         )));
     }
-    resp.json()
+    let snap: SnapshotResponseWire = resp
+        .json()
         .await
-        .map_err(|e| RegisterError::Other(e.into()))
+        .map_err(|e| RegisterError::Other(e.into()))?;
+    if let Ok(mut guard) = session.last_registered_sig.lock() {
+        *guard = sig;
+    }
+    Ok(snap)
+}
+
+async fn apply_snapshot_devices_and_state(
+    session: &Arc<ActiveSession>,
+    trusted_peers: &Arc<RwLock<HashSet<String>>>,
+    peer_names: &Arc<std::sync::RwLock<HashMap<String, String>>>,
+    snapshot: &SnapshotResponseWire,
+    update_status_devices: bool,
+) -> (
+    Vec<SyncDeviceInfo>,
+    HashMap<String, String>,
+    HashMap<String, String>,
+) {
+    let cfg = &session.config;
+    let mut device_infos = Vec::with_capacity(snapshot.devices.len());
+    let mut device_name_map: HashMap<String, String> = HashMap::new();
+    let mut online_peer_addrs: HashMap<String, String> = HashMap::new();
+
+    {
+        let mut peer_set = trusted_peers.write().await;
+        for dev in &snapshot.devices {
+            if !dev.node_id.is_empty() {
+                peer_set.insert(dev.node_id.clone());
+            }
+        }
+    }
+
+    for dev in &snapshot.devices {
+        let name = crypto::decrypt_str(&cfg.family_key, &dev.enc_name)
+            .unwrap_or_else(|_| "未知设备".to_string());
+        device_name_map.insert(dev.device_id.clone(), name.clone());
+        if !dev.node_id.is_empty() {
+            if let Ok(mut pm) = peer_names.write() {
+                pm.insert(dev.node_id.clone(), name.clone());
+            }
+        }
+
+        if dev.online && dev.device_id != cfg.device_id {
+            if let Ok(plain_addr) = crypto::decrypt_str(&cfg.family_key, &dev.iroh_addr_json) {
+                online_peer_addrs.insert(dev.device_id.clone(), plain_addr);
+            } else if dev.iroh_addr_json.trim_start().starts_with('{') {
+                online_peer_addrs.insert(dev.device_id.clone(), dev.iroh_addr_json.clone());
+            }
+        }
+
+        let inferred_type = if !dev.device_type.trim().is_empty() {
+            dev.device_type.trim().to_string()
+        } else if dev.device_id.starts_with("win_") {
+            "pc".to_string()
+        } else {
+            "phone".to_string()
+        };
+
+        device_infos.push(SyncDeviceInfo {
+            device_id: dev.device_id.clone(),
+            name,
+            device_type: inferred_type,
+            online: dev.online,
+            last_seen_ms: dev.last_seen_ms,
+            registered_at_ms: if dev.registered_at_ms > 0 {
+                dev.registered_at_ms
+            } else {
+                dev.last_seen_ms
+            },
+            subscribed_categories: dev.subscribed_categories.clone(),
+            is_self: dev.device_id == cfg.device_id,
+        });
+    }
+    device_infos.sort_by(|a, b| {
+        a.registered_at_ms
+            .cmp(&b.registered_at_ms)
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
+
+    if update_status_devices && !device_infos.is_empty() {
+        let mut status_devices = device_infos.clone();
+        update_status(|s| {
+            if s.ws_connected {
+                for d in &mut status_devices {
+                    if d.is_self {
+                        d.online = true;
+                    }
+                }
+            }
+            s.devices = status_devices;
+        });
+    }
+
+    // Quietly pre-warm pooled P2P connections to online peers so UDP hole-punching
+    // finishes in the background before actual file transfers start.
+    for addr_json in online_peer_addrs.values() {
+        let sess_pw = session.clone();
+        let addr_clone = addr_json.clone();
+        let relay_clone = Some(cfg.relay_url.clone());
+        tokio::spawn(async move {
+            if let Ok(ep) = sess_pw.wait_endpoint().await {
+                p2p::prewarm_peer(ep, sess_pw.conn_pool.clone(), addr_clone, relay_clone).await;
+            }
+        });
+    }
+
+    // Decrypt remote GlobalState if newer than local, then ACK asynchronously so
+    // coordinator purges once all devices sync without adding an extra serial RTT.
+    if let Some(gs) = &snapshot.global_state {
+        let current_known_rev = get_status().remote_state_revision;
+        let mut should_ack = false;
+        if gs.revision > current_known_rev && gs.updated_by != cfg.device_id {
+            if let Ok(plain_json) = crypto::decrypt_str(&cfg.family_key, &gs.enc_payload) {
+                update_status(|s| {
+                    s.remote_state_revision = gs.revision;
+                    s.remote_state_json = Some(plain_json);
+                });
+                should_ack = true;
+            }
+        } else if gs.revision > current_known_rev {
+            update_status(|s| {
+                s.remote_state_revision = gs.revision;
+            });
+            should_ack = true;
+        } else {
+            should_ack = true;
+        }
+
+        if should_ack {
+            let http = session.http_client();
+            let ack_url = format!("{}/api/v1/state/ack", cfg.server_url);
+            let bearer = format!("Bearer {}", session.auth_token);
+            let ack_body = serde_json::json!({
+                "device_id": cfg.device_id,
+                "revision": gs.revision,
+            });
+            tokio::spawn(async move {
+                let _ = http
+                    .post(ack_url)
+                    .header("Authorization", bearer)
+                    .json(&ack_body)
+                    .send()
+                    .await;
+            });
+        }
+    }
+
+    (device_infos, device_name_map, online_peer_addrs)
 }
 
 fn build_ws_url(server_url: &str, token: &str, device_id: &str) -> String {
@@ -2199,8 +2517,13 @@ fn build_ws_url(server_url: &str, token: &str, device_id: &str) -> String {
     )
 }
 
-async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Receiver<bool>) {
-    let mut backoff_secs = 2u64;
+async fn run_ws_loop(
+    session: Arc<ActiveSession>,
+    trusted_peers: Arc<RwLock<HashSet<String>>>,
+    peer_names: Arc<std::sync::RwLock<HashMap<String, String>>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    let mut backoff_secs = 1u64;
     let mut has_connected_once = false;
 
     loop {
@@ -2209,17 +2532,28 @@ async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Recei
         }
 
         // On reconnect (e.g. after Android Doze, VPN toggle, or VPS relay restart),
-        // flush stale QUIC pool entries and kick iroh to re-establish its relay/NAT socket
-        // BEFORE publishing our EndpointAddr so peers can immediately reach us.
+        // flush stale QUIC pool entries & kick iroh network_change() asynchronously in parallel
+        // so HTTP/WS reconnection NEVER blocks waiting on UDP/relay discovery!
         if has_connected_once {
-            p2p::clear_conn_pool(&session.conn_pool).await;
-            session.endpoint.network_change().await;
-            let _ = tokio::time::timeout(Duration::from_secs(2), session.endpoint.online()).await;
+            trigger_async_p2p_network_reset(&session);
         }
 
-        // Always register before opening WS so server immediately flips `online = true`
+        // Register before opening WS so server immediately flips `online = true`, and hydrate
+        // devices, trusted peers, global state & P2P prewarm immediately from the response!
         match register_self_on_server(&session).await {
-            Ok(_) => {}
+            Ok(snapshot) => {
+                if !is_current_session(&session) {
+                    return;
+                }
+                apply_snapshot_devices_and_state(
+                    &session,
+                    &trusted_peers,
+                    &peer_names,
+                    &snapshot,
+                    true,
+                )
+                .await;
+            }
             Err(RegisterError::Revoked) => {
                 revoke_self_session(&session);
                 return;
@@ -2233,7 +2567,7 @@ async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Recei
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                     _ = session.reconnect_notify.notified() => {
-                        backoff_secs = 2;
+                        backoff_secs = 1;
                         continue;
                     }
                     _ = shutdown_rx.changed() => { break; }
@@ -2249,18 +2583,30 @@ async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Recei
             &session.config.device_id,
         );
 
-        match tokio_tungstenite::connect_async(&ws_url).await {
-            Ok((ws_stream, _)) => {
-                backoff_secs = 2;
+        let ws_connect_res = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio_tungstenite::connect_async_with_config(&ws_url, None, true),
+        )
+        .await;
+
+        match ws_connect_res {
+            Ok(Ok((ws_stream, _))) => {
+                backoff_secs = 1;
                 has_connected_once = true;
+                let mut immediate_reconnect = false;
                 update_status(|s| {
                     s.ws_connected = true;
                     s.last_error = None;
                     if s.phase == "connecting" || s.phase == "error" {
                         s.phase = "idle".to_string();
                     }
+                    for d in &mut s.devices {
+                        if d.is_self {
+                            d.online = true;
+                        }
+                    }
                 });
-                // Trigger sync & drop immediately once online
+                // Trigger sync & drop cleanly once online
                 session.trigger_notify.notify_one();
                 session.drop_notify.notify_one();
 
@@ -2288,7 +2634,7 @@ async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Recei
                         _ = session.reconnect_notify.notified() => {
                             // OS network or VPN hot-toggle detected: cleanly reset socket immediately
                             let _ = writer.close().await;
-                            backoff_secs = 1;
+                            immediate_reconnect = true;
                             break;
                         }
                         incoming = reader.next() => {
@@ -2335,23 +2681,34 @@ async fn run_ws_loop(session: Arc<ActiveSession>, shutdown_rx: &mut watch::Recei
                 update_status(|s| {
                     s.ws_connected = false;
                 });
-                if backoff_secs <= 1 {
-                    backoff_secs = 2;
+                if immediate_reconnect {
+                    backoff_secs = 1;
                     continue;
                 }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 update_status(|s| {
                     s.ws_connected = false;
                     s.last_error = Some(format!("实时通道连接失败: {}", e));
                 });
+                // HTTP registration already succeeded; still trigger sync & drop fallback
+                session.trigger_notify.notify_one();
+                session.drop_notify.notify_one();
+            }
+            Err(_) => {
+                update_status(|s| {
+                    s.ws_connected = false;
+                    s.last_error = Some("实时通道连接超时".to_string());
+                });
+                session.trigger_notify.notify_one();
+                session.drop_notify.notify_one();
             }
         }
 
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
             _ = session.reconnect_notify.notified() => {
-                backoff_secs = 2;
+                backoff_secs = 1;
                 continue;
             }
             _ = shutdown_rx.changed() => { break; }
@@ -2365,7 +2722,10 @@ async fn run_drop_loop(
     trusted_peers: Arc<RwLock<HashSet<String>>>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
-    let mut periodic = tokio::time::interval(Duration::from_secs(25));
+    let mut periodic = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(25),
+        Duration::from_secs(25),
+    );
     periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
@@ -2501,8 +2861,20 @@ async fn perform_drop_cycle(
             }
         }
     }
+    fresh_devices.sort_by(|a, b| {
+        a.registered_at_ms
+            .cmp(&b.registered_at_ms)
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
     if !fresh_devices.is_empty() {
         update_status(|s| {
+            if s.ws_connected {
+                for d in &mut fresh_devices {
+                    if d.is_self {
+                        d.online = true;
+                    }
+                }
+            }
             s.devices = fresh_devices;
         });
     }
@@ -2735,31 +3107,36 @@ async fn perform_drop_cycle(
 
             let drop_id_cb = rec.drop_id.clone();
             let dl_tracker_cb = session.download_tracker.clone();
-            let pull_res = p2p::pull_file_to_dest(
-                &session.endpoint,
-                &session.conn_pool,
-                sender_addr,
-                Some(cfg.relay_url.as_str()),
-                &lib_root,
-                &remote_rel,
-                &tmp_dest,
-                &meta.content_hash,
-                |done_bytes, total_bytes, _speed_bps, route_kind| {
-                    if let Ok(mut tr) = dl_tracker_cb.lock() {
-                        if let Some(slot) = tr.vault_active.get_mut(&drop_id_cb) {
-                            slot.done_bytes = done_bytes;
-                            if total_bytes > 0 {
-                                slot.total_bytes = total_bytes;
+            let pull_res = match session.wait_endpoint().await {
+                Ok(ep) => {
+                    p2p::pull_file_to_dest(
+                        &ep,
+                        &session.conn_pool,
+                        sender_addr,
+                        Some(cfg.relay_url.as_str()),
+                        &lib_root,
+                        &remote_rel,
+                        &tmp_dest,
+                        &meta.content_hash,
+                        |done_bytes, total_bytes, _speed_bps, route_kind| {
+                            if let Ok(mut tr) = dl_tracker_cb.lock() {
+                                if let Some(slot) = tr.vault_active.get_mut(&drop_id_cb) {
+                                    slot.done_bytes = done_bytes;
+                                    if total_bytes > 0 {
+                                        slot.total_bytes = total_bytes;
+                                    }
+                                    if !route_kind.is_empty() {
+                                        slot.route_kind = route_kind.to_string();
+                                    }
+                                }
                             }
-                            if !route_kind.is_empty() {
-                                slot.route_kind = route_kind.to_string();
-                            }
-                        }
-                    }
-                    apply_download_tracker_to_status(&dl_tracker_cb);
-                },
-            )
-            .await;
+                            apply_download_tracker_to_status(&dl_tracker_cb);
+                        },
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
 
             if let Ok(mut tr) = session.download_tracker.lock() {
                 tr.vault_active.remove(&rec.drop_id);
@@ -2950,45 +3327,52 @@ async fn perform_drop_cycle(
 
         let drop_id_cb = rec.drop_id.clone();
         let dl_tracker_cb = session.download_tracker.clone();
-        let pull_res = p2p::pull_file_to_dest(
-            &session.endpoint,
-            &session.conn_pool,
-            sender_addr,
-            Some(cfg.relay_url.as_str()),
-            &lib_root,
-            &remote_rel,
-            &final_dest,
-            &meta.content_hash,
-            |done_bytes, total_bytes, speed_bps, route_kind| {
-                if let Ok(mut tr) = dl_tracker_cb.lock() {
-                    if let Some(slot) = tr.drop_active.get_mut(&drop_id_cb) {
-                        slot.done_bytes = done_bytes;
-                        if total_bytes > 0 {
-                            slot.total_bytes = total_bytes;
+        let pull_res = match session.wait_endpoint().await {
+            Ok(ep) => {
+                p2p::pull_file_to_dest(
+                    &ep,
+                    &session.conn_pool,
+                    sender_addr,
+                    Some(cfg.relay_url.as_str()),
+                    &lib_root,
+                    &remote_rel,
+                    &final_dest,
+                    &meta.content_hash,
+                    |done_bytes, total_bytes, speed_bps, route_kind| {
+                        if let Ok(mut tr) = dl_tracker_cb.lock() {
+                            if let Some(slot) = tr.drop_active.get_mut(&drop_id_cb) {
+                                slot.done_bytes = done_bytes;
+                                if total_bytes > 0 {
+                                    slot.total_bytes = total_bytes;
+                                }
+                                if !route_kind.is_empty() {
+                                    slot.route_kind = route_kind.to_string();
+                                }
+                            }
                         }
-                        if !route_kind.is_empty() {
-                            slot.route_kind = route_kind.to_string();
-                        }
-                    }
-                }
-                apply_download_tracker_to_status(&dl_tracker_cb);
-                update_status(|s| {
-                    if let Some(d) = s.drop_items.iter_mut().find(|d| d.drop_id == drop_id_cb) {
-                        d.state = "transferring".to_string();
-                        d.transferred_bytes = done_bytes;
-                        if total_bytes > 0 {
-                            d.total_bytes = total_bytes;
-                        }
-                        d.speed_bps = speed_bps;
-                        if !route_kind.is_empty() {
-                            d.route_kind = route_kind.to_string();
-                        }
-                        d.updated_at_ms = util::now_ms();
-                    }
-                });
-            },
-        )
-        .await;
+                        apply_download_tracker_to_status(&dl_tracker_cb);
+                        update_status(|s| {
+                            if let Some(d) =
+                                s.drop_items.iter_mut().find(|d| d.drop_id == drop_id_cb)
+                            {
+                                d.state = "transferring".to_string();
+                                d.transferred_bytes = done_bytes;
+                                if total_bytes > 0 {
+                                    d.total_bytes = total_bytes;
+                                }
+                                d.speed_bps = speed_bps;
+                                if !route_kind.is_empty() {
+                                    d.route_kind = route_kind.to_string();
+                                }
+                                d.updated_at_ms = util::now_ms();
+                            }
+                        });
+                    },
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
 
         if let Ok(mut tr) = session.download_tracker.lock() {
             tr.drop_active.remove(&rec.drop_id);
@@ -3083,8 +3467,10 @@ async fn run_sync_loop(
     peer_names: Arc<std::sync::RwLock<HashMap<String, String>>>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
-    let mut last_addr_json = String::new();
-    let mut periodic = tokio::time::interval(Duration::from_secs(30));
+    let mut periodic = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(30),
+        Duration::from_secs(30),
+    );
     periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
@@ -3098,13 +3484,17 @@ async fn run_sync_loop(
             break;
         }
 
-        // Refresh our iroh endpoint addr on coordinator if direct/relay addrs updated
-        if let Ok(cur_addr) = serde_json::to_string(&session.endpoint.addr()) {
-            if cur_addr != last_addr_json {
+        // Refresh our iroh endpoint addr on coordinator ONLY if direct/relay addrs actually changed
+        // since the last registration by `run_ws_loop` or `watch_addr`.
+        if let Ok((_, _, cur_sig)) = current_registration_signature(&session) {
+            let unchanged = session
+                .last_registered_sig
+                .lock()
+                .map(|g| *g == cur_sig)
+                .unwrap_or(false);
+            if !unchanged {
                 match register_self_on_server(&session).await {
-                    Ok(_) => {
-                        last_addr_json = cur_addr;
-                    }
+                    Ok(_) => {}
                     Err(RegisterError::Revoked) => {
                         revoke_self_session(&session);
                         break;
@@ -3273,115 +3663,15 @@ async fn perform_sync_cycle(
         }
     }
 
-    // 3. Update trusted peer whitelist & decrypt device table
-    let mut device_infos = Vec::new();
-    let mut device_name_map: HashMap<String, String> = HashMap::new();
-    let mut online_peer_addrs: HashMap<String, String> = HashMap::new();
-
-    {
-        let mut peer_set = trusted_peers.write().await;
-        for dev in &snapshot.devices {
-            if !dev.node_id.is_empty() {
-                peer_set.insert(dev.node_id.clone());
-            }
-        }
-    }
-
-    for dev in &snapshot.devices {
-        let name = crypto::decrypt_str(&cfg.family_key, &dev.enc_name)
-            .unwrap_or_else(|_| "未知设备".to_string());
-        device_name_map.insert(dev.device_id.clone(), name.clone());
-        if !dev.node_id.is_empty() {
-            if let Ok(mut pm) = peer_names.write() {
-                pm.insert(dev.node_id.clone(), name.clone());
-            }
-        }
-
-        if dev.online && dev.device_id != cfg.device_id {
-            if let Ok(plain_addr) = crypto::decrypt_str(&cfg.family_key, &dev.iroh_addr_json) {
-                online_peer_addrs.insert(dev.device_id.clone(), plain_addr);
-            } else if dev.iroh_addr_json.trim_start().starts_with('{') {
-                online_peer_addrs.insert(dev.device_id.clone(), dev.iroh_addr_json.clone());
-            }
-        }
-
-        let inferred_type = if !dev.device_type.trim().is_empty() {
-            dev.device_type.trim().to_string()
-        } else if dev.device_id.starts_with("win_") {
-            "pc".to_string()
-        } else {
-            "phone".to_string()
-        };
-
-        device_infos.push(SyncDeviceInfo {
-            device_id: dev.device_id.clone(),
-            name,
-            device_type: inferred_type,
-            online: dev.online,
-            last_seen_ms: dev.last_seen_ms,
-            registered_at_ms: if dev.registered_at_ms > 0 {
-                dev.registered_at_ms
-            } else {
-                dev.last_seen_ms
-            },
-            subscribed_categories: dev.subscribed_categories.clone(),
-            is_self: dev.device_id == cfg.device_id,
-        });
-    }
-    device_infos.sort_by(|a, b| {
-        a.registered_at_ms
-            .cmp(&b.registered_at_ms)
-            .then_with(|| a.device_id.cmp(&b.device_id))
-    });
-
-    // Quietly pre-warm pooled P2P connections to online peers so UDP hole-punching
-    // finishes in the background before actual file transfers start.
-    for addr_json in online_peer_addrs.values() {
-        let ep = session.endpoint.clone();
-        let pool = session.conn_pool.clone();
-        let addr_clone = addr_json.clone();
-        let relay_clone = Some(cfg.relay_url.clone());
-        tokio::spawn(async move {
-            p2p::prewarm_peer(ep, pool, addr_clone, relay_clone).await;
-        });
-    }
-
-    // 4. Decrypt remote GlobalState if newer than local, then ACK so coordinator purges once all devices sync
-    if let Some(gs) = &snapshot.global_state {
-        let current_known_rev = get_status().remote_state_revision;
-        let mut should_ack = false;
-        if gs.revision > current_known_rev && gs.updated_by != cfg.device_id {
-            if let Ok(plain_json) = crypto::decrypt_str(&cfg.family_key, &gs.enc_payload) {
-                update_status(|s| {
-                    s.remote_state_revision = gs.revision;
-                    s.remote_state_json = Some(plain_json);
-                });
-                should_ack = true;
-            }
-        } else if gs.revision > current_known_rev {
-            update_status(|s| {
-                s.remote_state_revision = gs.revision;
-            });
-            should_ack = true;
-        } else {
-            // Already up-to-date on this revision; still ACK so server can purge the blob cleanly
-            should_ack = true;
-        }
-
-        if should_ack {
-            let ack_body = serde_json::json!({
-                "device_id": cfg.device_id,
-                "revision": gs.revision,
-            });
-            let _ = session
-                .http_client()
-                .post(format!("{}/api/v1/state/ack", cfg.server_url))
-                .header("Authorization", format!("Bearer {}", session.auth_token))
-                .json(&ack_body)
-                .send()
-                .await;
-        }
-    }
+    // 3 & 4. Update trusted peer whitelist, decrypt device table, prewarm online peers & hydrate remote GlobalState
+    let (device_infos, device_name_map, online_peer_addrs) = apply_snapshot_devices_and_state(
+        session,
+        trusted_peers,
+        peer_names,
+        &snapshot,
+        true,
+    )
+    .await;
 
     // 5. Reconcile remote items: apply tombstones first, then build transfer queue with live per-item progress
     let mut pending_offline: Vec<PendingOfflineItem> = Vec::new();
@@ -3824,9 +4114,17 @@ async fn perform_sync_cycle(
                 }
             });
 
+            let ep = match session.wait_endpoint().await {
+                Ok(ep) => ep,
+                Err(e) => {
+                    last_err_msg = Some(e.to_string());
+                    break;
+                }
+            };
+
             let pull_res = if sidecars_only {
                 p2p::pull_sidecars_from_peer(
-                    &session.endpoint,
+                    &ep,
                     &session.conn_pool,
                     peer_addr_json,
                     Some(cfg.relay_url.as_str()),
@@ -3864,7 +4162,7 @@ async fn perform_sync_cycle(
                 .await
             } else {
                 p2p::pull_item_from_peer(
-                    &session.endpoint,
+                    &ep,
                     &session.conn_pool,
                     peer_addr_json,
                     Some(cfg.relay_url.as_str()),
@@ -4069,8 +4367,10 @@ async fn perform_sync_cycle(
         let sess_heal = session.clone();
         tokio::spawn(async move {
             p2p::clear_conn_pool(&sess_heal.conn_pool).await;
-            sess_heal.endpoint.network_change().await;
-            let _ = tokio::time::timeout(Duration::from_secs(2), sess_heal.endpoint.online()).await;
+            if let Some(ep) = sess_heal.endpoint_now() {
+                ep.network_change().await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), ep.online()).await;
+            }
             let _ = register_self_on_server(&sess_heal).await;
         });
     }
@@ -4083,11 +4383,19 @@ async fn perform_sync_cycle(
     }
     apply_download_tracker_to_status(&session.download_tracker);
 
+    let mut final_devices = device_infos;
     update_status(|s| {
         s.phase = "idle".to_string();
         s.active_transfer = None;
         s.last_sync_ms = util::now_ms();
-        s.devices = device_infos;
+        if s.ws_connected {
+            for d in &mut final_devices {
+                if d.is_self {
+                    d.online = true;
+                }
+            }
+        }
+        s.devices = final_devices;
         s.pending_offline_items = pending_offline;
     });
 
@@ -4242,9 +4550,285 @@ fn reconcile_manifest_after_push(
     changed
 }
 
+struct ManifestComicHint {
+    size_bytes: u64,
+    modified_ms: i64,
+    title: String,
+    has_sidecars: bool,
+}
+
+fn push_comic_series_sync_items(
+    library_root: &Path,
+    series: crate::api::models::ComicSeries,
+    out: &mut Vec<ScannedItem>,
+) {
+    let multi = series.volumes.len() > 1;
+    let mut series_sidecars = Vec::new();
+    let series_dir = library_root.join(&series.rel_path);
+    if series_dir.is_dir() {
+        if let Some(xml) = comic::find_series_comic_info_xml(&series_dir) {
+            series_sidecars.push(util::normalize_rel_path(library_root, &xml));
+        }
+        if let Some(cov) = comic::find_series_cover_image(&series_dir) {
+            series_sidecars.push(util::normalize_rel_path(library_root, &cov));
+        }
+    }
+    series_sidecars.sort();
+    for (vol_idx, vol) in series.volumes.into_iter().enumerate() {
+        let abs = PathBuf::from(&vol.abs_path);
+        let is_dir = vol.kind == "dir";
+        let (size_bytes, mod_ms) = if is_dir {
+            dir_size_and_latest_mtime(&abs)
+        } else {
+            fs::metadata(&abs)
+                .map(|m| (m.len(), util::modified_ms(&m)))
+                .unwrap_or((0, 0))
+        };
+        let title = if multi {
+            format!("{} · {}", series.title, vol.title)
+        } else {
+            series.title.clone()
+        };
+        let vol_sidecars = if vol_idx == 0 {
+            series_sidecars.clone()
+        } else {
+            Vec::new()
+        };
+        let (sc_sz, sc_mt) = sidecars_stats(library_root, &vol_sidecars);
+        out.push(ScannedItem {
+            item_id: util::make_stable_id("sync_c", &vol.rel_path),
+            category: "comic".to_string(),
+            rel_path: vol.rel_path,
+            title,
+            abs_path: abs,
+            size_bytes,
+            modified_ms: mod_ms,
+            is_dir,
+            sidecars: vol_sidecars,
+            sidecars_size_bytes: sc_sz,
+            sidecars_mtime_ms: sc_mt,
+        });
+    }
+}
+
+/// Scans a comic directory for sync with a zero-ZIP-open fast path when all `.cbz` files
+/// in a pure-CBZ series folder already match the persisted manifest `(size_bytes, modified_ms)`
+/// and the `vol_idx == 0` sidecar owner is unambiguous. Any added, modified, or untracked
+/// chapter cleanly falls back to `comic::scan_single_dir_volumes` for that series alone.
+fn scan_comic_dir_for_sync(
+    library_root: &Path,
+    comics_root: &Path,
+    dir: &Path,
+    comic_hints: &HashMap<String, ManifestComicHint>,
+    out: &mut Vec<ScannedItem>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut direct_non_cover_images = 0u32;
+    let mut direct_cbzs: Vec<PathBuf> = Vec::new();
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if util::is_hidden_or_junk(&name) {
+            continue;
+        }
+        let p = entry.path();
+        if p.is_file() {
+            if util::is_image_ext(&p) {
+                if !comic::is_series_cover_filename(&name) {
+                    direct_non_cover_images += 1;
+                }
+            } else if util::is_comic_archive_ext(&p) {
+                direct_cbzs.push(p);
+            }
+        } else if p.is_dir() {
+            subdirs.push(p);
+        }
+    }
+
+    let mut has_image_subdir = false;
+    let mut nested_category_dirs: Vec<PathBuf> = Vec::new();
+    for sd in &subdirs {
+        if comic::dir_has_direct_images(sd) {
+            has_image_subdir = true;
+        } else {
+            nested_category_dirs.push(sd.clone());
+        }
+    }
+
+    // Pure-CBZ series folder (standard AiO format): attempt zero-ZIP-open fast path!
+    if direct_non_cover_images == 0 && !has_image_subdir && !direct_cbzs.is_empty() {
+        let mut series_sidecars = Vec::new();
+        if let Some(xml) = comic::find_series_comic_info_xml(dir) {
+            series_sidecars.push(util::normalize_rel_path(library_root, &xml));
+        }
+        if let Some(cov) = comic::find_series_cover_image(dir) {
+            series_sidecars.push(util::normalize_rel_path(library_root, &cov));
+        }
+        series_sidecars.sort();
+
+        struct FastCbzCandidate {
+            item_id: String,
+            rel_path: String,
+            title: String,
+            abs_path: PathBuf,
+            size_bytes: u64,
+            modified_ms: i64,
+            had_sidecars: bool,
+        }
+
+        let mut candidates = Vec::with_capacity(direct_cbzs.len());
+        let mut all_unchanged = true;
+        for cbz in &direct_cbzs {
+            let Ok(m) = fs::metadata(cbz) else {
+                all_unchanged = false;
+                break;
+            };
+            let size_bytes = m.len();
+            let mod_ms = util::modified_ms(&m);
+            let rel_path = util::normalize_rel_path(library_root, cbz);
+            let item_id = util::make_stable_id("sync_c", &rel_path);
+            let Some(hint) = comic_hints.get(&item_id) else {
+                all_unchanged = false;
+                break;
+            };
+            if hint.size_bytes != size_bytes || hint.modified_ms != mod_ms {
+                all_unchanged = false;
+                break;
+            }
+            candidates.push(FastCbzCandidate {
+                item_id,
+                rel_path,
+                title: hint.title.clone(),
+                abs_path: cbz.clone(),
+                size_bytes,
+                modified_ms: mod_ms,
+                had_sidecars: hint.has_sidecars,
+            });
+        }
+
+        if all_unchanged {
+            let owner_idx_opt: std::result::Result<Option<usize>, ()> = if series_sidecars.is_empty()
+            {
+                Ok(None)
+            } else if candidates.len() == 1 {
+                Ok(Some(0))
+            } else {
+                let owners: Vec<usize> = candidates
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, c)| if c.had_sidecars { Some(idx) } else { None })
+                    .collect();
+                if owners.len() == 1 {
+                    Ok(Some(owners[0]))
+                } else {
+                    Err(())
+                }
+            };
+
+            if let Ok(owner_idx) = owner_idx_opt {
+                let (sc_sz, sc_mt) = if owner_idx.is_some() {
+                    sidecars_stats(library_root, &series_sidecars)
+                } else {
+                    (0, 0)
+                };
+                for (idx, c) in candidates.into_iter().enumerate() {
+                    let (vol_sidecars, s_sz, s_mt) = if owner_idx == Some(idx) {
+                        (series_sidecars.clone(), sc_sz, sc_mt)
+                    } else {
+                        (Vec::new(), 0, 0)
+                    };
+                    out.push(ScannedItem {
+                        item_id: c.item_id,
+                        category: "comic".to_string(),
+                        rel_path: c.rel_path,
+                        title: c.title,
+                        abs_path: c.abs_path,
+                        size_bytes: c.size_bytes,
+                        modified_ms: c.modified_ms,
+                        is_dir: false,
+                        sidecars: vol_sidecars,
+                        sidecars_size_bytes: s_sz,
+                        sidecars_mtime_ms: s_mt,
+                    });
+                }
+                for nested in nested_category_dirs {
+                    scan_comic_dir_for_sync(library_root, comics_root, &nested, comic_hints, out);
+                }
+                return;
+            }
+        }
+    }
+
+    // Fallback: full per-series scan (handles new/edited chapters, image folders, or first-time sidecar assignment)
+    let (series_opt, nested_dirs) = comic::scan_single_dir_volumes(library_root, comics_root, dir);
+    if let Some(series) = series_opt {
+        push_comic_series_sync_items(library_root, series, out);
+    }
+    for nested in nested_dirs {
+        scan_comic_dir_for_sync(library_root, comics_root, &nested, comic_hints, out);
+    }
+}
+
+fn scan_comics_for_sync(
+    library_root: &Path,
+    comics_root: &Path,
+    comic_hints: &HashMap<String, ManifestComicHint>,
+    out: &mut Vec<ScannedItem>,
+) -> bool {
+    let Ok(entries) = fs::read_dir(comics_root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        if util::is_hidden_or_junk(&name) || util::is_library_transfer_dir(library_root, &path) {
+            continue;
+        }
+        if path.is_file() && util::is_comic_archive_ext(&path) {
+            let rel_path = util::normalize_rel_path(library_root, &path);
+            let item_id = util::make_stable_id("sync_c", &rel_path);
+            let fast_hit = fs::metadata(&path).ok().and_then(|m| {
+                let sz = m.len();
+                let mt = util::modified_ms(&m);
+                comic_hints.get(&item_id).and_then(|h| {
+                    if h.size_bytes == sz && h.modified_ms == mt {
+                        Some((sz, mt, h.title.clone()))
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some((size_bytes, modified_ms, title)) = fast_hit {
+                out.push(ScannedItem {
+                    item_id,
+                    category: "comic".to_string(),
+                    rel_path,
+                    title,
+                    abs_path: path,
+                    size_bytes,
+                    modified_ms,
+                    is_dir: false,
+                    sidecars: Vec::new(),
+                    sidecars_size_bytes: 0,
+                    sidecars_mtime_ms: 0,
+                });
+            } else if let Some(series) = comic::scan_standalone_cbz_series(library_root, &path) {
+                push_comic_series_sync_items(library_root, series, out);
+            }
+        } else if path.is_dir() {
+            scan_comic_dir_for_sync(library_root, comics_root, &path, comic_hints, out);
+        }
+    }
+    true
+}
+
 fn scan_local_sync_items(
     library_root: &Path,
     subscribed: &HashSet<String>,
+    comic_hints: &HashMap<String, ManifestComicHint>,
 ) -> (Vec<ScannedItem>, HashSet<String>) {
     let mut out = Vec::new();
     let mut io_error_categories: HashSet<String> = HashSet::new();
@@ -4392,60 +4976,8 @@ fn scan_local_sync_items(
             None
         };
         if let Some(dir) = comics_dir {
-            if fs::read_dir(&dir).is_err() {
+            if !scan_comics_for_sync(library_root, &dir, comic_hints, &mut out) {
                 io_error_categories.insert("comic".to_string());
-            } else {
-                let series_list = comic::scan_comics_dir(library_root, &dir);
-                for series in series_list {
-                    let multi = series.volumes.len() > 1;
-                    let mut series_sidecars = Vec::new();
-                    let series_dir = library_root.join(&series.rel_path);
-                    if series_dir.is_dir() {
-                        if let Some(xml) = comic::find_series_comic_info_xml(&series_dir) {
-                            series_sidecars.push(util::normalize_rel_path(library_root, &xml));
-                        }
-                        if let Some(cov) = comic::find_series_cover_image(&series_dir) {
-                            series_sidecars.push(util::normalize_rel_path(library_root, &cov));
-                        }
-                    }
-                    for (vol_idx, vol) in series.volumes.into_iter().enumerate() {
-                        let abs = PathBuf::from(&vol.abs_path);
-                        let is_dir = vol.kind == "dir";
-                        let (size_bytes, mod_ms) = if is_dir {
-                            dir_size_and_latest_mtime(&abs)
-                        } else {
-                            fs::metadata(&abs)
-                                .map(|m| (m.len(), util::modified_ms(&m)))
-                                .unwrap_or((0, 0))
-                        };
-                        let title = if multi {
-                            format!("{} · {}", series.title, vol.title)
-                        } else {
-                            series.title.clone()
-                        };
-                        let vol_sidecars = if vol_idx == 0 {
-                            let mut sc = series_sidecars.clone();
-                            sc.sort();
-                            sc
-                        } else {
-                            Vec::new()
-                        };
-                        let (sc_sz, sc_mt) = sidecars_stats(library_root, &vol_sidecars);
-                        out.push(ScannedItem {
-                            item_id: util::make_stable_id("sync_c", &vol.rel_path),
-                            category: "comic".to_string(),
-                            rel_path: vol.rel_path,
-                            title,
-                            abs_path: abs,
-                            size_bytes,
-                            modified_ms: mod_ms,
-                            is_dir,
-                            sidecars: vol_sidecars,
-                            sidecars_size_bytes: sc_sz,
-                            sidecars_mtime_ms: sc_mt,
-                        });
-                    }
-                }
             }
         }
     }
@@ -4546,7 +5078,29 @@ fn scan_and_diff_local_with_policy(
     implicit_grace_ms: i64,
     missing_confirm_ms: i64,
 ) -> Result<(Vec<String>, Vec<LocalManifestEntry>, Vec<String>, Option<String>)> {
-    let (scanned, io_error_categories) = scan_local_sync_items(library_root, subscribed);
+    let comic_hints: HashMap<String, ManifestComicHint> = manifest_lock
+        .lock()
+        .map(|mf| {
+            mf.entries
+                .iter()
+                .filter(|(_, e)| !e.deleted && !e.is_dir && e.category == "comic")
+                .map(|(id, e)| {
+                    (
+                        id.clone(),
+                        ManifestComicHint {
+                            size_bytes: e.size_bytes,
+                            modified_ms: e.modified_ms,
+                            title: e.title.clone(),
+                            has_sidecars: !e.sidecars.is_empty(),
+                        },
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (scanned, io_error_categories) =
+        scan_local_sync_items(library_root, subscribed, &comic_hints);
     let scanned_map: HashMap<String, ScannedItem> = scanned
         .into_iter()
         .map(|s| (s.item_id.clone(), s))
@@ -5386,6 +5940,8 @@ mod tests {
             let (sk_b, _) = p2p::load_or_create_secret_key(None);
             let ep_a = p2p::bind_iroh_endpoint(sk_a, &relay_url).await.unwrap();
             let ep_b = p2p::bind_iroh_endpoint(sk_b, &relay_url).await.unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(4), ep_a.online()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(4), ep_b.online()).await;
 
             let trusted = Arc::new(RwLock::new(HashSet::from([ep_b.id().to_string()])));
             let upload_events = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -5822,6 +6378,172 @@ mod tests {
         assert_eq!(m.revision, 2, "Legacy sidecar hash backfill must NEVER bump revision to 3!");
         assert!(m.sidecars_holder_id.is_empty(), "Legacy backfill must NEVER claim sidecar authorship!");
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fast_manifest_comic_sync_scan_matches_full_scan_and_tracks_sidecars() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::CompressionMethod;
+
+        let tmp = std::env::temp_dir().join(format!("aio_fast_comic_sync_{}", util::now_ms()));
+        let series_dir = tmp.join("Comics").join("快速扫描漫");
+        let cfg_dir = tmp.join("cfg");
+        fs::create_dir_all(&series_dir).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(tmp.join(".sync-root"), "ok").unwrap();
+        fs::write(
+            series_dir.join("ComicInfo.xml"),
+            "<ComicInfo><Series>快速扫描漫</Series></ComicInfo>",
+        )
+        .unwrap();
+        let tiny_png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE,
+        ];
+        fs::write(series_dir.join("cover.png"), tiny_png).unwrap();
+
+        let write_cbz = |fname: &str, title: &str, num: &str| {
+            let f = File::create(series_dir.join(fname)).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            z.start_file("ComicInfo.xml", stored).unwrap();
+            z.write_all(
+                format!("<ComicInfo><Title>{}</Title><Number>{}</Number></ComicInfo>", title, num)
+                    .as_bytes(),
+            )
+            .unwrap();
+            z.start_file("001.png", stored).unwrap();
+            z.write_all(tiny_png).unwrap();
+            z.finish().unwrap();
+        };
+        // Filename order is intentionally reversed vs <Number> so vol_idx == 0 is `z_ch1.cbz`!
+        write_cbz("z_ch1.cbz", "第1话", "1");
+        write_cbz("a_ch2.cbz", "第2话", "2");
+
+        let mf_lock = Arc::new(Mutex::new(LocalManifestFile::default()));
+        let strikes = Arc::new(Mutex::new(HashMap::new()));
+        let cfg_str = cfg_dir.to_string_lossy().to_string();
+        let sub: HashSet<String> = ["comic".into()].into_iter().collect();
+
+        // 1. Cold initial scan populates manifest; z_ch1.cbz owns series sidecars
+        let (p1, m1, _, _) =
+            scan_and_diff_local(&tmp, &cfg_str, "win_pc", &sub, true, &mf_lock, &strikes).unwrap();
+        assert_eq!(p1.len(), 2);
+        assert_eq!(m1.len(), 2);
+        let ch1_rel = "Comics/快速扫描漫/z_ch1.cbz";
+        let ch2_rel = "Comics/快速扫描漫/a_ch2.cbz";
+        let ch1_id = util::make_stable_id("sync_c", ch1_rel);
+        let ch2_id = util::make_stable_id("sync_c", ch2_rel);
+        {
+            let mf = mf_lock.lock().unwrap();
+            assert_eq!(mf.entries[&ch1_id].sidecars.len(), 2);
+            assert!(mf.entries[&ch2_id].sidecars.is_empty());
+        }
+
+        // 2. Verify zero-ZIP-open fast path produces exact parity with full scan
+        let hints: HashMap<String, ManifestComicHint> = mf_lock
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|(id, e)| {
+                (
+                    id.clone(),
+                    ManifestComicHint {
+                        size_bytes: e.size_bytes,
+                        modified_ms: e.modified_ms,
+                        title: e.title.clone(),
+                        has_sidecars: !e.sidecars.is_empty(),
+                    },
+                )
+            })
+            .collect();
+        let (fast_items, _) = scan_local_sync_items(&tmp, &sub, &hints);
+        let (full_items, _) = scan_local_sync_items(&tmp, &sub, &HashMap::new());
+        assert_eq!(fast_items.len(), full_items.len());
+        for full in &full_items {
+            let fast = fast_items
+                .iter()
+                .find(|x| x.item_id == full.item_id)
+                .expect("fast scan missing item");
+            assert_eq!(fast.rel_path, full.rel_path);
+            assert_eq!(fast.size_bytes, full.size_bytes);
+            assert_eq!(fast.modified_ms, full.modified_ms);
+            assert_eq!(fast.sidecars, full.sidecars);
+            assert_eq!(fast.sidecars_size_bytes, full.sidecars_size_bytes);
+            assert_eq!(fast.sidecars_mtime_ms, full.sidecars_mtime_ms);
+        }
+
+        // 3. Updating cover.png while CBZs are unchanged is STILL detected via fast path
+        let mut bigger_png = tiny_png.to_vec();
+        bigger_png.extend_from_slice(&[0u8; 32]);
+        fs::write(series_dir.join("cover.png"), &bigger_png).unwrap();
+        let (_, m2, _, _) =
+            scan_and_diff_local(&tmp, &cfg_str, "win_pc", &sub, true, &mf_lock, &strikes).unwrap();
+        let ch1_m2 = m2.iter().find(|e| e.item_id == ch1_id).unwrap();
+        let ch2_m2 = m2.iter().find(|e| e.item_id == ch2_id).unwrap();
+        assert_eq!(ch1_m2.revision, 2);
+        assert_eq!(ch2_m2.revision, 1);
+
+        // 4. Adding a new earlier chapter (Number=0) automatically falls back and moves sidecars
+        write_cbz("000_prologue.cbz", "序章", "0");
+        let (p3, m3, _, _) =
+            scan_and_diff_local(&tmp, &cfg_str, "win_pc", &sub, true, &mf_lock, &strikes).unwrap();
+        assert_eq!(p3.len(), 3);
+        let ch0_id = util::make_stable_id("sync_c", "Comics/快速扫描漫/000_prologue.cbz");
+        assert!(m3.iter().any(|e| e.item_id == ch0_id && e.sidecars.len() == 2));
+        {
+            let mf = mf_lock.lock().unwrap();
+            assert_eq!(mf.entries[&ch0_id].sidecars.len(), 2);
+            assert!(mf.entries[&ch1_id].sidecars.is_empty());
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn start_sync_returns_instantly_without_waiting_for_wmi_or_unreachable_relay() {
+        let _guard = test_status_guard();
+        let tmp = std::env::temp_dir().join(format!("aio_fast_start_test_{}", util::now_ms()));
+        let lib = tmp.join("Library");
+        let cfg_dir = tmp.join("config");
+        fs::create_dir_all(&lib).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+
+        let started = Instant::now();
+        let snap = start_sync(SyncStartConfig {
+            device_id: "fast_boot_dev".to_string(),
+            device_name: "Fast PC".to_string(),
+            device_type: "pc".to_string(),
+            iroh_secret_key_hex: String::new(),
+            server_url: "http://127.0.0.1:1".to_string(),
+            relay_url: "http://127.0.0.1:2".to_string(),
+            family_key: crypto::generate_family_key(),
+            library_root: lib.to_string_lossy().to_string(),
+            config_dir: cfg_dir.to_string_lossy().to_string(),
+            subscribed_categories: vec!["novel".into(), "comic".into(), "music".into()],
+            sync_delete_enabled: true,
+            use_local_trash: true,
+            last_applied_state_revision: 0,
+            max_auto_pull_bytes: 0,
+            force_rejoin: false,
+        })
+        .expect("start_sync should succeed immediately");
+        let elapsed = started.elapsed();
+
+        assert!(snap.running);
+        assert!(!snap.node_id.is_empty());
+        assert_eq!(snap.iroh_secret_key_hex.len(), 64);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "start_sync blocked for {:?} (expected < 500ms)",
+            elapsed
+        );
+
+        let _ = stop_sync();
         let _ = fs::remove_dir_all(&tmp);
     }
 

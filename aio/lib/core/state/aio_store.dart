@@ -1617,8 +1617,11 @@ class AioAppState extends ChangeNotifier {
 
   /// Called right after frame #1 paints to silently refresh library metadata
   /// and retry any pending Vault session restore if native channels were not yet ready.
-  Future<void> refreshInBackground() async {
+  Future<void> refreshInBackground({Duration scanDelay = Duration.zero}) async {
     await retryPendingVaultSessionRestore();
+    if (scanDelay > Duration.zero && library != null) {
+      await Future<void>.delayed(scanDelay);
+    }
     final root = resolvedLibraryRootPath;
     if (root.isNotEmpty && Directory(root).existsSync()) {
       await scanLibrary();

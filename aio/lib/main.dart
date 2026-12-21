@@ -111,11 +111,17 @@ Future<void> main() async {
   // Paint the very first frame immediately with cached library & theme (zero white flash).
   runApp(AioApp(appState: appState, music: music, sync: sync, updater: updater));
 
-  // Defer audio engine initialization, background scan, and optional silent sync/update check until after frame #1.
+  // Defer audio engine initialization, sync handshake, background scan, and optional update check until after frame #1.
+  // Start sync BEFORE background disk scan (staggered slightly when cached index is already painted)
+  // so initial coordinator registration & WebSocket connection complete with zero disk I/O contention.
   WidgetsBinding.instance.addPostFrameCallback((_) {
     music.init();
-    appState.refreshInBackground();
     sync.initAfterFirstFrame();
+    appState.refreshInBackground(
+      scanDelay: appState.device.syncEnabled && appState.library != null
+          ? const Duration(milliseconds: 400)
+          : Duration.zero,
+    );
     updater.initAfterFirstFrame();
   });
 }

@@ -10,6 +10,7 @@ use anyhow::{anyhow, Result};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -42,13 +43,27 @@ struct CachedCbzIndex {
     pages: Arc<Vec<CachedCbzPageEntry>>,
 }
 
+#[derive(Clone)]
+struct CachedCbzVolMeta {
+    size_bytes: u64,
+    modified_ms: i64,
+    page_count: u32,
+    info: Option<ComicInfoMeta>,
+}
+
 static CBZ_INDEX_CACHE: OnceLock<Mutex<Vec<CachedCbzIndex>>> = OnceLock::new();
+static CBZ_VOL_META_CACHE: OnceLock<Mutex<HashMap<String, CachedCbzVolMeta>>> = OnceLock::new();
 static VAULT_CBZ_RAM_CACHE: OnceLock<Mutex<Vec<(String, Arc<Vec<u8>>)>>> = OnceLock::new();
 
 pub fn clear_vault_caches() {
     if let Some(cache) = CBZ_INDEX_CACHE.get() {
         if let Ok(mut guard) = cache.lock() {
             guard.retain(|c| !vault::is_vault_uri(&c.path));
+        }
+    }
+    if let Some(cache) = CBZ_VOL_META_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.retain(|k, _| !vault::is_vault_uri(k));
         }
     }
     if let Some(cache) = VAULT_CBZ_RAM_CACHE.get() {
@@ -112,7 +127,7 @@ pub fn scan_single_dir_for_vault(parent: &Path, dir: &Path) -> Vec<ComicSeries> 
     out
 }
 
-fn is_series_cover_filename(name: &str) -> bool {
+pub fn is_series_cover_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -267,28 +282,71 @@ fn read_dir_comic_info(dir: &Path) -> Option<ComicInfoMeta> {
     Some(parse_comic_info_xml_str(&text))
 }
 
-fn read_cbz_comic_info(cbz_path: &Path) -> Option<ComicInfoMeta> {
-    let file = File::open(cbz_path).ok()?;
-    let mut archive = ZipArchive::new(file).ok()?;
-    for i in 0..archive.len() {
-        let mut entry = match archive.by_index(i) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        if entry.is_dir() {
-            continue;
-        }
-        let name = entry.name();
-        let file_name = name.rsplit('/').next().unwrap_or(name);
-        if file_name.eq_ignore_ascii_case("ComicInfo.xml") {
-            let mut buf = Vec::new();
-            if entry.read_to_end(&mut buf).is_ok() {
-                let text = decode_text_bytes(&buf);
-                return Some(parse_comic_info_xml_str(&text));
+fn read_cbz_volume_meta_cached(
+    cbz_path: &Path,
+    size_bytes: u64,
+    mod_ms: i64,
+) -> Result<(u32, Option<ComicInfoMeta>)> {
+    let key = cbz_path.to_string_lossy().to_string();
+    let cache = CBZ_VOL_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            if hit.size_bytes == size_bytes && hit.modified_ms == mod_ms {
+                return Ok((hit.page_count, hit.info.clone()));
             }
         }
     }
-    None
+
+    let file = File::open(cbz_path)?;
+    let mut archive = ZipArchive::new(file)?;
+    let mut count = 0u32;
+    let mut comic_info_entry: Option<String> = None;
+    for name in archive.file_names() {
+        if name.ends_with('/') {
+            continue;
+        }
+        if comic_info_entry.is_none() {
+            let file_name = name.rsplit('/').next().unwrap_or(name);
+            if file_name.eq_ignore_ascii_case("ComicInfo.xml") {
+                comic_info_entry = Some(name.to_string());
+                continue;
+            }
+        }
+        if name.split('/').any(is_hidden_or_junk) {
+            continue;
+        }
+        if is_image_ext(Path::new(name)) {
+            count += 1;
+        }
+    }
+
+    let info = if let Some(xml_name) = comic_info_entry {
+        archive.by_name(&xml_name).ok().and_then(|mut entry| {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).ok()?;
+            let text = decode_text_bytes(&buf);
+            Some(parse_comic_info_xml_str(&text))
+        })
+    } else {
+        None
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 20_000 {
+            guard.clear();
+        }
+        guard.insert(
+            key,
+            CachedCbzVolMeta {
+                size_bytes,
+                modified_ms: mod_ms,
+                page_count: count,
+                info: info.clone(),
+            },
+        );
+    }
+
+    Ok((count, info))
 }
 
 fn merge_series_meta(primary: Option<ComicInfoMeta>, fallback: Option<ComicInfoMeta>) -> ComicInfoMeta {
@@ -328,6 +386,36 @@ fn cmp_volumes(a: &ComicVolume, b: &ComicVolume) -> Ordering {
     }
 }
 
+pub fn scan_standalone_cbz_series(library_root: &Path, path: &Path) -> Option<ComicSeries> {
+    let (vol, info) = make_cbz_volume(library_root, path).ok()?;
+    let meta = info.unwrap_or_default();
+    let title = if !meta.series.is_empty() {
+        meta.series.clone()
+    } else {
+        vol.title.clone()
+    };
+    let rel_path = vol.rel_path.clone();
+    let cover_path = vol.abs_path.clone();
+    let total_pages_hint = vol.page_count;
+    let mod_ms = vol.modified_ms;
+    Some(ComicSeries {
+        id: make_stable_id("cms", &rel_path),
+        title,
+        author: meta.author,
+        description: meta.summary,
+        tags: meta.tags,
+        manga_rtl_hint: meta.manga_rtl,
+        webtoon_hint: meta.webtoon,
+        folder: String::new(),
+        rel_path,
+        cover_volume_path: cover_path,
+        cover_volume_kind: "cbz".to_string(),
+        volumes: vec![vol],
+        total_pages_hint,
+        modified_ms: mod_ms,
+    })
+}
+
 pub fn scan_comics_dir(library_root: &Path, comics_root: &Path) -> Vec<ComicSeries> {
     let mut series_list = Vec::new();
     if !comics_root.is_dir() {
@@ -353,33 +441,8 @@ pub fn scan_comics_dir(library_root: &Path, comics_root: &Path) -> Vec<ComicSeri
             continue;
         }
         if path.is_file() && is_comic_archive_ext(&path) {
-            if let Ok((vol, info)) = make_cbz_volume(library_root, &path) {
-                let meta = info.unwrap_or_default();
-                let title = if !meta.series.is_empty() {
-                    meta.series.clone()
-                } else {
-                    vol.title.clone()
-                };
-                let rel_path = vol.rel_path.clone();
-                let cover_path = vol.abs_path.clone();
-                let total_pages_hint = vol.page_count;
-                let mod_ms = vol.modified_ms;
-                series_list.push(ComicSeries {
-                    id: make_stable_id("cms", &rel_path),
-                    title,
-                    author: meta.author,
-                    description: meta.summary,
-                    tags: meta.tags,
-                    manga_rtl_hint: meta.manga_rtl,
-                    webtoon_hint: meta.webtoon,
-                    folder: String::new(),
-                    rel_path,
-                    cover_volume_path: cover_path,
-                    cover_volume_kind: "cbz".to_string(),
-                    volumes: vec![vol],
-                    total_pages_hint,
-                    modified_ms: mod_ms,
-                });
+            if let Some(series) = scan_standalone_cbz_series(library_root, &path) {
+                series_list.push(series);
             }
         } else if path.is_dir() {
             collect_series_from_dir(library_root, comics_root, &path, &mut series_list);
@@ -396,8 +459,22 @@ fn collect_series_from_dir(
     dir: &Path,
     out: &mut Vec<ComicSeries>,
 ) {
+    let (series_opt, nested_category_dirs) = scan_single_dir_volumes(library_root, comics_root, dir);
+    if let Some(series) = series_opt {
+        out.push(series);
+    }
+    for cat in nested_category_dirs {
+        collect_series_from_dir(library_root, comics_root, &cat, out);
+    }
+}
+
+pub fn scan_single_dir_volumes(
+    library_root: &Path,
+    comics_root: &Path,
+    dir: &Path,
+) -> (Option<ComicSeries>, Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return (None, Vec::new());
     };
     let mut direct_non_cover_images = 0u32;
     let mut direct_cbzs = Vec::new();
@@ -459,24 +536,27 @@ fn collect_series_from_dir(
                 .parent()
                 .map(|p| normalize_rel_path(comics_root, p))
                 .unwrap_or_default();
-            out.push(ComicSeries {
-                id: make_stable_id("cms", &rel_path),
-                title,
-                author: meta.author,
-                description: meta.summary,
-                tags: meta.tags,
-                manga_rtl_hint: meta.manga_rtl,
-                webtoon_hint: meta.webtoon,
-                folder,
-                rel_path,
-                cover_volume_path: cover_path,
-                cover_volume_kind: cover_kind,
-                volumes: vec![vol],
-                total_pages_hint: pages,
-                modified_ms: mod_ms,
-            });
+            return (
+                Some(ComicSeries {
+                    id: make_stable_id("cms", &rel_path),
+                    title,
+                    author: meta.author,
+                    description: meta.summary,
+                    tags: meta.tags,
+                    manga_rtl_hint: meta.manga_rtl,
+                    webtoon_hint: meta.webtoon,
+                    folder,
+                    rel_path,
+                    cover_volume_path: cover_path,
+                    cover_volume_kind: cover_kind,
+                    volumes: vec![vol],
+                    total_pages_hint: pages,
+                    modified_ms: mod_ms,
+                }),
+                Vec::new(),
+            );
         }
-        return;
+        return (None, Vec::new());
     }
 
     // Case 2: Folder contains CBZs or chapter image-folders -> multi-volume ComicSeries
@@ -515,7 +595,7 @@ fn collect_series_from_dir(
         }
     }
 
-    if !volumes.is_empty() {
+    let series_opt = if !volumes.is_empty() {
         volumes.sort_by(cmp_volumes);
         let meta = merge_series_meta(dir_meta, first_vol_meta);
         let rel_path = normalize_rel_path(library_root, dir);
@@ -548,7 +628,7 @@ fn collect_series_from_dir(
                 mod_ms = mod_ms.max(modified_ms(&m));
             }
         }
-        out.push(ComicSeries {
+        Some(ComicSeries {
             id: make_stable_id("cms", &rel_path),
             title,
             author: meta.author,
@@ -563,16 +643,15 @@ fn collect_series_from_dir(
             volumes,
             total_pages_hint,
             modified_ms: mod_ms,
-        });
-    }
+        })
+    } else {
+        None
+    };
 
-    // Recurse into category folders (e.g. Comics/作者名/作品名/Vol1.cbz)
-    for cat in nested_category_dirs {
-        collect_series_from_dir(library_root, comics_root, &cat, out);
-    }
+    (series_opt, nested_category_dirs)
 }
 
-fn dir_has_direct_images(dir: &Path) -> bool {
+pub fn dir_has_direct_images(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
@@ -598,28 +677,11 @@ fn dir_has_direct_images(dir: &Path) -> bool {
     non_cover_imgs > 0 && !any_cbz_or_subdir
 }
 
-fn count_cbz_images_fast(path: &Path) -> Result<usize> {
-    let file = File::open(path)?;
-    let archive = ZipArchive::new(file)?;
-    let mut count = 0usize;
-    for name in archive.file_names() {
-        if name.ends_with('/') {
-            continue;
-        }
-        if name.split('/').any(is_hidden_or_junk) {
-            continue;
-        }
-        if is_image_ext(Path::new(name)) {
-            count += 1;
-        }
-    }
-    Ok(count)
-}
-
 fn make_cbz_volume(library_root: &Path, path: &Path) -> Result<(ComicVolume, Option<ComicInfoMeta>)> {
     let meta = fs::metadata(path)?;
-    let page_count = count_cbz_images_fast(path)? as u32;
-    let info = read_cbz_comic_info(path);
+    let size_bytes = meta.len();
+    let mod_ms = modified_ms(&meta);
+    let (page_count, info) = read_cbz_volume_meta_cached(path, size_bytes, mod_ms)?;
     let rel_path = normalize_rel_path(library_root, path);
     let fallback_title = path
         .file_stem()
@@ -640,8 +702,8 @@ fn make_cbz_volume(library_root: &Path, path: &Path) -> Result<(ComicVolume, Opt
             abs_path: path.to_string_lossy().to_string(),
             kind: "cbz".to_string(),
             page_count,
-            size_bytes: meta.len(),
-            modified_ms: modified_ms(&meta),
+            size_bytes,
+            modified_ms: mod_ms,
             number_sort,
         },
         info,
@@ -1049,10 +1111,15 @@ pub fn update_comic_series_metadata(
             writer.finish()?;
         }
         atomic_replace_file(&tmp_path, &target)?;
+        let key = target.to_string_lossy().to_string();
         if let Some(cache) = CBZ_INDEX_CACHE.get() {
             if let Ok(mut guard) = cache.lock() {
-                let key = target.to_string_lossy().to_string();
                 guard.retain(|e| e.path != key);
+            }
+        }
+        if let Some(cache) = CBZ_VOL_META_CACHE.get() {
+            if let Ok(mut guard) = cache.lock() {
+                guard.remove(&key);
             }
         }
         return Ok(true);
@@ -1182,6 +1249,75 @@ mod tests {
         let w = i32::from_le_bytes(page_bmp[18..22].try_into().unwrap());
         let h = i32::from_le_bytes(page_bmp[22..26].try_into().unwrap());
         assert_eq!((w, h), (16, 16));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cbz_volume_meta_cache_hits_and_invalidates_on_file_update() {
+        let root = std::env::temp_dir().join(format!(
+            "aio_comic_cache_test_{}",
+            crate::core::util::now_ms()
+        ));
+        let comics_root = root.join("Comics");
+        let series_dir = comics_root.join("缓存测试");
+        fs::create_dir_all(&series_dir).unwrap();
+
+        let tiny_png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE,
+        ];
+        let cbz_path = series_dir.join("001.cbz");
+        {
+            let f = File::create(&cbz_path).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            z.start_file("001.png", stored).unwrap();
+            z.write_all(tiny_png).unwrap();
+            z.start_file("002.png", stored).unwrap();
+            z.write_all(tiny_png).unwrap();
+            z.start_file("ComicInfo.xml", stored).unwrap();
+            z.write_all(
+                "<ComicInfo><Title>第1话 初版</Title><Number>1</Number></ComicInfo>".as_bytes(),
+            )
+                .unwrap();
+            z.finish().unwrap();
+        }
+
+        let scan1 = scan_comics_dir(&root, &comics_root);
+        assert_eq!(scan1.len(), 1);
+        assert_eq!(scan1[0].volumes[0].page_count, 2);
+        assert_eq!(scan1[0].volumes[0].title, "第1话 初版");
+        assert_eq!(scan1[0].volumes[0].number_sort, Some(1.0));
+
+        // Second scan hits CBZ_VOL_META_CACHE with identical results
+        let scan2 = scan_comics_dir(&root, &comics_root);
+        assert_eq!(scan2[0].volumes[0].page_count, 2);
+        assert_eq!(scan2[0].volumes[0].title, "第1话 初版");
+
+        // Replace CBZ with 3 pages and revised title -> cache auto-invalidates via size/mtime
+        {
+            let f = File::create(&cbz_path).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            for img in ["001.png", "002.png", "003.png"] {
+                z.start_file(img, stored).unwrap();
+                z.write_all(tiny_png).unwrap();
+            }
+            z.start_file("ComicInfo.xml", stored).unwrap();
+            z.write_all(
+                "<ComicInfo><Title>第1话 修订版</Title><Number>1.5</Number></ComicInfo>"
+                    .as_bytes(),
+            )
+            .unwrap();
+            z.finish().unwrap();
+        }
+
+        let scan3 = scan_comics_dir(&root, &comics_root);
+        assert_eq!(scan3[0].volumes[0].page_count, 3);
+        assert_eq!(scan3[0].volumes[0].title, "第1话 修订版");
+        assert_eq!(scan3[0].volumes[0].number_sort, Some(1.5));
 
         let _ = fs::remove_dir_all(&root);
     }

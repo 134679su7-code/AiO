@@ -206,8 +206,9 @@ pub async fn bind_iroh_endpoint(secret_key: SecretKey, relay_url_str: &str) -> R
         .await
         .map_err(|e| anyhow!("绑定 iroh P2P 端点失败: {}", e))?;
 
-    // Give relay handshake + QAD NAT discovery up to 4s to register public & direct addresses
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(4), endpoint.online()).await;
+    // Return immediately after local socket bind (~5-15ms) instead of blocking up to 4s on
+    // relay/QAD discovery. `register_self_on_server` attaches our relay URL via `ensure_relay_url`
+    // immediately, and `endpoint.watch_addr()` publishes public NAT/direct addresses asynchronously.
     Ok(endpoint)
 }
 

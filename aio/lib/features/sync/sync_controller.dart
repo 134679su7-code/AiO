@@ -52,6 +52,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
 
   Timer? _pollTimer;
   Duration _pollInterval = const Duration(seconds: 2);
+  DateTime? _fastPollUntil;
   Timer? _pushDebounce;
   BigInt _lastLibrarySeq = BigInt.zero;
   BigInt _lastIncomingDropSeq = BigInt.zero;
@@ -274,7 +275,6 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       WidgetsBinding.instance.addObserver(this);
       _observerRegistered = true;
     }
-    await _detectAndApplyDeviceType();
     if (Platform.isAndroid) {
       _netChannel.setMethodCallHandler((call) async {
         if (call.method == 'networkChanged') {
@@ -290,6 +290,11 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
           await rust_sync.syncStop().catchError((_) => false);
         }
       });
+    }
+    if (appState.device.deviceType.isEmpty) {
+      await _detectAndApplyDeviceType();
+    } else {
+      unawaited(_detectAndApplyDeviceType());
     }
     _lastAppliedRemoteRev = appState.device.lastAppliedStateRevision;
     // Preload persisted Quick Drop history & lazy deleted-file markers so records work offline too
@@ -357,6 +362,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       await _startEngine();
     } else {
       rust_sync.syncNetworkChanged();
+      _boostStartupPolling();
       _pollOnce();
     }
   }
@@ -460,6 +466,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
         // Android Doze/background sleep frequently drops NAT & relay sockets silently;
         // reset HTTP/QUIC pools & refresh iroh relay immediately on resume.
         rust_sync.syncNetworkChanged();
+        _boostStartupPolling();
         refreshDropHistoryNow();
         _pollOnce();
       } else {
@@ -579,6 +586,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     try {
       _pollTimer?.cancel();
       _pollTimer = null;
+      _fastPollUntil = null;
       _pushDebounce?.cancel();
       _pushDebounce = null;
       if (forgetConfig &&
@@ -616,6 +624,9 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
     rust_sync.syncTriggerNow();
+    if (!status.wsConnected) {
+      _boostStartupPolling();
+    }
     refreshDropHistoryNow();
     _pollOnce();
   }
@@ -766,8 +777,15 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       );
     }
 
-    _startPolling();
+    _boostStartupPolling();
     notifyListeners();
+  }
+
+  /// Temporarily polls at 120ms right after engine start or reconnect so the UI reflects
+  /// coordinator registration & WebSocket readiness within ~100-200ms instead of waiting 2s.
+  void _boostStartupPolling([Duration window = const Duration(seconds: 6)]) {
+    _fastPollUntil = DateTime.now().add(window);
+    _startPolling(const Duration(milliseconds: 120));
   }
 
   void _startPolling([Duration interval = const Duration(seconds: 2)]) {
@@ -831,6 +849,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     if (next.phase == 'revoked' && appState.device.syncEnabled) {
       _pollTimer?.cancel();
       _pollTimer = null;
+      _fastPollUntil = null;
       _pushDebounce?.cancel();
       _pushDebounce = null;
       revokedNotice = next.lastError ?? '本机已被其他设备注销';
@@ -841,7 +860,11 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
 
-    // Adaptive polling: 320ms during active uploads/downloads for smooth progress ring, 2s when idle
+    // Adaptive polling:
+    // - 120ms during initial startup/reconnect burst so green ring & devices appear instantly
+    // - 400ms while still disconnected/reconnecting after the initial burst
+    // - 320ms during active uploads/downloads for smooth progress ring
+    // - 2s once connected & idle
     if (next.running) {
       final hasActiveDropTransfer =
           next.dropItems.any((d) => d.state == 'transferring');
@@ -851,9 +874,24 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
           next.vaultActiveDownloadCount > 0 ||
           next.vaultActiveUploadCount > 0 ||
           hasActiveDropTransfer;
-      final desired = hasActiveTraffic
-          ? const Duration(milliseconds: 320)
-          : const Duration(seconds: 2);
+      final isConnecting = next.phase == 'connecting' || !next.wsConnected;
+      final inFastWindow = _fastPollUntil != null &&
+          DateTime.now().isBefore(_fastPollUntil!);
+      final stillHydrating =
+          isConnecting || (inFastWindow && next.devices.isEmpty);
+      if (!stillHydrating && next.wsConnected && next.devices.isNotEmpty) {
+        _fastPollUntil = null;
+      }
+      final Duration desired;
+      if (stillHydrating && inFastWindow) {
+        desired = const Duration(milliseconds: 120);
+      } else if (isConnecting) {
+        desired = const Duration(milliseconds: 400);
+      } else if (hasActiveTraffic) {
+        desired = const Duration(milliseconds: 320);
+      } else {
+        desired = const Duration(seconds: 2);
+      }
       if (_pollInterval != desired) {
         _startPolling(desired);
       }
