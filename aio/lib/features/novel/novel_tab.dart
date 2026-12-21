@@ -9,6 +9,7 @@ import 'package:aio/core/widgets/async_cover.dart';
 import 'package:aio/core/widgets/hover_card.dart';
 import 'package:aio/core/widgets/library_welcome_card.dart';
 import 'package:aio/core/widgets/media_metadata_editor.dart';
+import 'package:aio/core/widgets/shelf_bundle_ui.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/novel/novel_category_dialogs.dart';
 import 'package:aio/features/novel/novel_detail_page.dart';
@@ -21,6 +22,33 @@ import 'package:aio/features/vault/vault_ui.dart';
 import 'package:aio/src/rust/api/models.dart';
 
 enum _NovelView { recent, collection, folders }
+
+class _NovelShelfEntry {
+  final NovelItem? single;
+  final ShelfBundle? bundle;
+  final List<NovelItem> members;
+  final int activityMs;
+  final int modifiedMs;
+  final String sortTitle;
+
+  _NovelShelfEntry.single(
+    NovelItem item, {
+    required this.activityMs,
+    required this.modifiedMs,
+  })  : single = item,
+        bundle = null,
+        members = const [],
+        sortTitle = item.title;
+
+  _NovelShelfEntry.bundle(
+    ShelfBundle b, {
+    required this.members,
+    required this.activityMs,
+    required this.modifiedMs,
+  })  : single = null,
+        bundle = b,
+        sortTitle = b.name;
+}
 
 class NovelTab extends StatefulWidget {
   final AioAppState appState;
@@ -94,8 +122,8 @@ class _NovelTabState extends State<NovelTab> {
     }
   }
 
-  void _openNovelDetail(NovelItem novel) {
-    Navigator.of(context).push(
+  void _openNovelDetail(NovelItem novel, {BuildContext? navContext}) {
+    Navigator.of(navContext ?? context).push(
       MaterialPageRoute(
         builder: (_) => NovelDetailPage(
           novel: novel,
@@ -107,8 +135,8 @@ class _NovelTabState extends State<NovelTab> {
     );
   }
 
-  void _openNovelReader(NovelItem novel) {
-    Navigator.of(context).push(
+  void _openNovelReader(NovelItem novel, {BuildContext? navContext}) {
+    Navigator.of(navContext ?? context).push(
       MaterialPageRoute(
         builder: (_) => novel.format == 'pdf'
             ? PdfReaderPage(
@@ -125,12 +153,12 @@ class _NovelTabState extends State<NovelTab> {
     );
   }
 
-  void _handleNovelTap(NovelItem novel) {
+  void _handleNovelTap(NovelItem novel, {BuildContext? navContext}) {
     final hasProgress = widget.appState.novelProgress.containsKey(novel.id);
     if (hasProgress) {
-      _openNovelReader(novel);
+      _openNovelReader(novel, navContext: navContext);
     } else {
-      _openNovelDetail(novel);
+      _openNovelDetail(novel, navContext: navContext);
     }
   }
 
@@ -151,15 +179,32 @@ class _NovelTabState extends State<NovelTab> {
     }
   }
 
-  Future<void> _showMobileActionSheet(NovelItem novel) async {
+  Future<void> _showMobileActionSheet(
+    NovelItem novel, {
+    BuildContext? actionContext,
+    bool inBundlePopover = false,
+  }) async {
+    final hostCtx = actionContext ?? context;
     final isVault = novel.absPath.startsWith('aiov://');
+    final currentBundle = widget.appState.bundleForNovel(novel.id);
     final choice = await showModalBottomSheet<String>(
-      context: context,
+      context: hostCtx,
       showDragHandle: true,
       builder: (ctx) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (currentBundle != null)
+              ListTile(
+                leading: const Icon(Icons.link_off_rounded),
+                title: Text('移出合集「${currentBundle.name}」'),
+                onTap: () => Navigator.pop(ctx, 'bundle_remove'),
+              ),
+            ListTile(
+              leading: const Icon(Icons.layers_outlined),
+              title: Text(currentBundle != null ? '更换所属合集…' : '移入合集…'),
+              onTap: () => Navigator.pop(ctx, 'bundle_pick'),
+            ),
             ListTile(
               leading: const Icon(Icons.label_outline_rounded),
               title: const Text('加入分类'),
@@ -224,24 +269,51 @@ class _NovelTabState extends State<NovelTab> {
         ),
       ),
     );
-    if (!mounted) return;
-    if (choice == 'category') {
+    if (!mounted || !hostCtx.mounted || choice == null) return;
+    if (choice == 'bundle_remove') {
+      await widget.appState.removeItemFromShelfBundle(
+        isComic: false,
+        itemId: novel.id,
+      );
+      if (hostCtx.mounted) {
+        AioToast.show(
+          hostCtx,
+          '已将《${novel.title}》移回主书架',
+          tone: AioToastTone.success,
+        );
+      }
+    } else if (choice == 'bundle_pick') {
+      await ShelfBundleDialogs.pickBundleForItem<NovelItem>(
+        context: hostCtx,
+        appState: widget.appState,
+        isComic: false,
+        item: novel,
+        allItems: widget.appState.novels,
+        unitLabel: '本',
+        itemIdOf: (n) => n.id,
+        itemTitleOf: (n) => n.title,
+        itemSubtitleOf: (n) => n.author,
+      );
+    } else if (choice == 'category') {
       await NovelCategoryDialogs.pickCategoriesForBook(
-        context,
+        hostCtx,
         widget.appState,
         novel,
       );
     } else if (choice == 'edit') {
-      await MediaMetadataEditor.editEpub(context, widget.appState, novel);
+      await MediaMetadataEditor.editEpub(hostCtx, widget.appState, novel);
     } else if (choice == 'to_epub') {
+      if (inBundlePopover) {
+        await Navigator.of(hostCtx).maybePop();
+      }
       widget.onConvertTxtToEpub?.call(novel);
     } else if (choice == 'detail') {
-      _openNovelDetail(novel);
+      _openNovelDetail(novel, navContext: hostCtx);
     } else if (choice == 'open') {
-      _openNovelReader(novel);
+      _openNovelReader(novel, navContext: hostCtx);
     } else if (choice == 'vault_send') {
       await VaultSendDeviceSheet.show(
-        context,
+        hostCtx,
         sync: widget.sync,
         category: 'novel',
         itemId: novel.id,
@@ -290,12 +362,28 @@ class _NovelTabState extends State<NovelTab> {
     }
   }
 
-  Future<void> _showContextMenu(NovelItem novel, Offset pos) async {
+  Future<void> _showContextMenu(
+    NovelItem novel,
+    Offset pos, {
+    BuildContext? actionContext,
+    bool inBundlePopover = false,
+  }) async {
+    final hostCtx = actionContext ?? context;
     final isVault = novel.absPath.startsWith('aiov://');
+    final currentBundle = widget.appState.bundleForNovel(novel.id);
     final choice = await showMenu<String>(
-      context: context,
+      context: hostCtx,
       position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx + 1, pos.dy + 1),
       items: [
+        if (currentBundle != null)
+          PopupMenuItem(
+            value: 'bundle_remove',
+            child: Text('移出合集「${currentBundle.name}」'),
+          ),
+        PopupMenuItem(
+          value: 'bundle_pick',
+          child: Text(currentBundle != null ? '更换所属合集…' : '移入合集…'),
+        ),
         const PopupMenuItem(value: 'category', child: Text('加入分类')),
         if (novel.format == 'epub')
           const PopupMenuItem(value: 'edit', child: Text('编辑信息与封面')),
@@ -321,24 +409,51 @@ class _NovelTabState extends State<NovelTab> {
         ),
       ],
     );
-    if (!mounted) return;
-    if (choice == 'category') {
+    if (!mounted || !hostCtx.mounted || choice == null) return;
+    if (choice == 'bundle_remove') {
+      await widget.appState.removeItemFromShelfBundle(
+        isComic: false,
+        itemId: novel.id,
+      );
+      if (hostCtx.mounted) {
+        AioToast.show(
+          hostCtx,
+          '已将《${novel.title}》移回主书架',
+          tone: AioToastTone.success,
+        );
+      }
+    } else if (choice == 'bundle_pick') {
+      await ShelfBundleDialogs.pickBundleForItem<NovelItem>(
+        context: hostCtx,
+        appState: widget.appState,
+        isComic: false,
+        item: novel,
+        allItems: widget.appState.novels,
+        unitLabel: '本',
+        itemIdOf: (n) => n.id,
+        itemTitleOf: (n) => n.title,
+        itemSubtitleOf: (n) => n.author,
+      );
+    } else if (choice == 'category') {
       await NovelCategoryDialogs.pickCategoriesForBook(
-        context,
+        hostCtx,
         widget.appState,
         novel,
       );
     } else if (choice == 'edit') {
-      await MediaMetadataEditor.editEpub(context, widget.appState, novel);
+      await MediaMetadataEditor.editEpub(hostCtx, widget.appState, novel);
     } else if (choice == 'to_epub') {
+      if (inBundlePopover) {
+        await Navigator.of(hostCtx).maybePop();
+      }
       widget.onConvertTxtToEpub?.call(novel);
     } else if (choice == 'detail') {
-      _openNovelDetail(novel);
+      _openNovelDetail(novel, navContext: hostCtx);
     } else if (choice == 'open') {
-      _openNovelReader(novel);
+      _openNovelReader(novel, navContext: hostCtx);
     } else if (choice == 'vault_send') {
       await VaultSendDeviceSheet.show(
-        context,
+        hostCtx,
         sync: widget.sync,
         category: 'novel',
         itemId: novel.id,
@@ -449,6 +564,385 @@ class _NovelTabState extends State<NovelTab> {
     }
   }
 
+  Widget _buildNovelCard(
+    BuildContext cardContext,
+    NovelItem novel, {
+    bool compact = false,
+  }) {
+    final scheme = Theme.of(cardContext).colorScheme;
+    final progress = widget.appState.novelProgress[novel.id];
+    final pct = ((progress?.overallProgress ?? 0) * 100).round();
+    final coverKey = 'nvl_${novel.id}_${novel.modifiedMs}';
+    final radius = BorderRadius.circular(compact ? 11 : 14);
+
+    return HoverMediaCard(
+      borderRadius: radius,
+      onSecondaryTap: (pos) => _showContextMenu(
+        novel,
+        pos,
+        actionContext: cardContext,
+        inBundlePopover: compact,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(
+            child: ClipRRect(
+              borderRadius: radius,
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    child: AsyncCover(
+                      cacheKey: coverKey,
+                      initialBytes: widget.appState.peekCover(coverKey),
+                      loader: () => widget.appState.loadNovelCover(novel),
+                      fallbackLabel: novel.title,
+                      fallbackIcon: novel.format == 'pdf'
+                          ? Icons.picture_as_pdf_rounded
+                          : Icons.menu_book_rounded,
+                      borderRadius: radius,
+                    ),
+                  ),
+                  Positioned(
+                    top: compact ? 6 : 8,
+                    right: compact ? 6 : 8,
+                    child: Container(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: compact ? 5.5 : 7,
+                        vertical: compact ? 2 : 2.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.56),
+                        borderRadius: BorderRadius.circular(compact ? 6 : 8),
+                      ),
+                      child: Text(
+                        novel.format.toUpperCase(),
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: compact ? 9.0 : 10.0,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: 0.4,
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (progress != null)
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      child: LinearProgressIndicator(
+                        value: progress.overallProgress,
+                        minHeight: compact ? 3.0 : 3.5,
+                        backgroundColor: Colors.black26,
+                      ),
+                    ),
+                  Positioned.fill(
+                    child: Material(
+                      type: MaterialType.transparency,
+                      child: InkWell(
+                        key: ValueKey(
+                          compact
+                              ? 'bundle_novel_cover_${novel.id}'
+                              : 'novel_cover_${novel.id}',
+                        ),
+                        borderRadius: radius,
+                        onTap: () =>
+                            _handleNovelTap(novel, navContext: cardContext),
+                        onLongPress: () => _showMobileActionSheet(
+                          novel,
+                          actionContext: cardContext,
+                          inBundlePopover: compact,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          SizedBox(height: compact ? 3 : 4),
+          Material(
+            type: MaterialType.transparency,
+            child: InkWell(
+              key: ValueKey(
+                compact
+                    ? 'bundle_novel_info_${novel.id}'
+                    : 'novel_info_${novel.id}',
+              ),
+              borderRadius: BorderRadius.circular(8),
+              onTap: () => _openNovelDetail(novel, navContext: cardContext),
+              onLongPress: () => _showMobileActionSheet(
+                novel,
+                actionContext: cardContext,
+                inBundlePopover: compact,
+              ),
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(2, compact ? 2.5 : 4, 2, 2),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        novel.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontWeight: FontWeight.w600,
+                          fontSize: compact ? 12.0 : 13.5,
+                        ),
+                      ),
+                      const SizedBox(height: 1.5),
+                      Text(
+                        progress != null
+                            ? '${novel.author} · $pct%'
+                            : novel.author,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: compact ? 10.5 : 11.5,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _openNovelBundlePopover(ShelfBundle bundle, {Rect? sourceRect}) {
+    showShelfBundlePopover<NovelItem>(
+      context: context,
+      appState: widget.appState,
+      isComic: false,
+      bundleId: bundle.id,
+      unitLabel: '本',
+      resolveAllItems: () => widget.appState.novels,
+      sortMembers: _sortByRecent,
+      itemIdOf: (n) => n.id,
+      itemTitleOf: (n) => n.title,
+      itemSubtitleOf: (n) => n.author,
+      compactItemBuilder: (popCtx, novel) =>
+          _buildNovelCard(popCtx, novel, compact: true),
+      sourceRect: sourceRect,
+    );
+  }
+
+  Widget _buildNovelBundleCard(
+    ShelfBundle bundle,
+    List<NovelItem> members,
+    List<NovelItem> allNovels,
+  ) {
+    int startedCount = 0;
+    double progressSum = 0;
+    String? latestReadTitle;
+    int latestReadTs = 0;
+
+    for (final n in members) {
+      final prog = widget.appState.novelProgress[n.id];
+      if (prog != null) {
+        startedCount++;
+        progressSum += prog.overallProgress;
+        final ts = widget.appState.latestNovelActivityMs(n.id);
+        if (ts >= latestReadTs) {
+          latestReadTs = ts;
+          latestReadTitle = n.title;
+        }
+      }
+    }
+
+    final subtitle = startedCount > 0 && latestReadTitle != null
+        ? '已读 $startedCount/${members.length} 本 · $latestReadTitle'
+        : (bundle.description.isNotEmpty
+            ? bundle.description
+            : '合集 · ${members.length} 本');
+
+    return ShelfBundleCard<NovelItem>(
+      bundle: bundle,
+      members: members,
+      unitLabel: '本',
+      subtitle: subtitle,
+      progressRatio: startedCount > 0 && members.isNotEmpty
+          ? progressSum / members.length
+          : null,
+      itemIdOf: (n) => n.id,
+      coverSpecOf: (n) {
+        final key = 'nvl_${n.id}_${n.modifiedMs}';
+        return BundleCoverSpec(
+          cacheKey: key,
+          initialBytes: widget.appState.peekCover(key),
+          loader: () => widget.appState.loadNovelCover(n),
+          fallbackLabel: n.title,
+          fallbackIcon: n.format == 'pdf'
+              ? Icons.picture_as_pdf_rounded
+              : Icons.menu_book_rounded,
+        );
+      },
+      onTap: (rect) => _openNovelBundlePopover(bundle, sourceRect: rect),
+      onLongPress: () => ShelfBundleDialogs.showBundleMenu<NovelItem>(
+        context: context,
+        appState: widget.appState,
+        isComic: false,
+        bundle: bundle,
+        allItems: allNovels,
+        members: members,
+        unitLabel: '本',
+        itemIdOf: (n) => n.id,
+        itemTitleOf: (n) => n.title,
+        itemSubtitleOf: (n) => n.author,
+        onOpenPopover: () => _openNovelBundlePopover(bundle),
+      ),
+      onSecondaryTap: (pos) => ShelfBundleDialogs.showBundleMenu<NovelItem>(
+        context: context,
+        appState: widget.appState,
+        isComic: false,
+        bundle: bundle,
+        allItems: allNovels,
+        members: members,
+        unitLabel: '本',
+        itemIdOf: (n) => n.id,
+        itemTitleOf: (n) => n.title,
+        itemSubtitleOf: (n) => n.author,
+        onOpenPopover: () => _openNovelBundlePopover(bundle),
+        globalPos: pos,
+      ),
+    );
+  }
+
+  Widget _buildRecentShelf(List<NovelItem> sortedNovels) {
+    final scheme = Theme.of(context).colorScheme;
+    final bundles = widget.appState.novelBundles;
+    if (bundles.isEmpty) {
+      return _buildGrid(sortedNovels);
+    }
+
+    final byId = <String, NovelItem>{for (final n in sortedNovels) n.id: n};
+    final entries = <_NovelShelfEntry>[];
+
+    if (_query.isEmpty) {
+      final bundledIds = <String>{};
+      for (final b in bundles) {
+        final members = <NovelItem>[
+          for (final id in b.itemIds)
+            if (byId.containsKey(id)) byId[id]!,
+        ];
+        for (final m in members) {
+          bundledIds.add(m.id);
+        }
+        final sortedMembers = _sortByRecent(members);
+        entries.add(
+          _NovelShelfEntry.bundle(
+            b,
+            members: sortedMembers,
+            activityMs:
+                widget.appState.latestNovelBundleActivityMs(b, sortedMembers),
+            modifiedMs:
+                widget.appState.latestNovelBundleModifiedMs(b, sortedMembers),
+          ),
+        );
+      }
+      for (final n in sortedNovels) {
+        if (!bundledIds.contains(n.id)) {
+          entries.add(
+            _NovelShelfEntry.single(
+              n,
+              activityMs: widget.appState.latestNovelActivityMs(n.id),
+              modifiedMs: n.modifiedMs,
+            ),
+          );
+        }
+      }
+    } else {
+      final q = _query.toLowerCase();
+      for (final b in bundles) {
+        if (b.name.toLowerCase().contains(q) ||
+            b.description.toLowerCase().contains(q)) {
+          final members = _sortByRecent([
+            for (final id in b.itemIds)
+              if (byId.containsKey(id)) byId[id]!,
+          ]);
+          entries.add(
+            _NovelShelfEntry.bundle(
+              b,
+              members: members,
+              activityMs:
+                  widget.appState.latestNovelBundleActivityMs(b, members),
+              modifiedMs:
+                  widget.appState.latestNovelBundleModifiedMs(b, members),
+            ),
+          );
+        }
+      }
+      for (final n in sortedNovels) {
+        if (n.title.toLowerCase().contains(q) ||
+            n.author.toLowerCase().contains(q)) {
+          entries.add(
+            _NovelShelfEntry.single(
+              n,
+              activityMs: widget.appState.latestNovelActivityMs(n.id),
+              modifiedMs: n.modifiedMs,
+            ),
+          );
+        }
+      }
+    }
+
+    entries.sort((a, b) {
+      if (a.activityMs > 0 && b.activityMs > 0) {
+        final cmp = b.activityMs.compareTo(a.activityMs);
+        if (cmp != 0) return cmp;
+      } else if (a.activityMs > 0) {
+        return -1;
+      } else if (b.activityMs > 0) {
+        return 1;
+      }
+      final mCmp = b.modifiedMs.compareTo(a.modifiedMs);
+      if (mCmp != 0) return mCmp;
+      return a.sortTitle.compareTo(b.sortTitle);
+    });
+
+    if (entries.isEmpty) {
+      return Center(
+        child: Text(
+          '没有匹配的图书',
+          style: TextStyle(color: scheme.onSurfaceVariant),
+        ),
+      );
+    }
+
+    final width = MediaQuery.sizeOf(context).width;
+    final cols =
+        width >= 1150 ? 6 : (width >= 820 ? 4 : (width >= 560 ? 3 : 2));
+
+    return GridView.builder(
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 110),
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: cols,
+        mainAxisSpacing: 18,
+        crossAxisSpacing: 16,
+        childAspectRatio: 0.62,
+      ),
+      itemCount: entries.length,
+      itemBuilder: (ctx, i) {
+        final entry = entries[i];
+        if (entry.bundle != null) {
+          return _buildNovelBundleCard(
+            entry.bundle!,
+            entry.members,
+            sortedNovels,
+          );
+        }
+        return _buildNovelCard(ctx, entry.single!);
+      },
+    );
+  }
+
   Widget _buildGrid(List<NovelItem> list) {
     final scheme = Theme.of(context).colorScheme;
     final filtered = _query.isEmpty
@@ -481,131 +975,7 @@ class _NovelTabState extends State<NovelTab> {
         childAspectRatio: 0.62,
       ),
       itemCount: filtered.length,
-      itemBuilder: (_, i) {
-        final novel = filtered[i];
-        final progress = widget.appState.novelProgress[novel.id];
-        final pct = ((progress?.overallProgress ?? 0) * 100).round();
-
-        final coverKey = 'nvl_${novel.id}_${novel.modifiedMs}';
-
-        return HoverMediaCard(
-          borderRadius: BorderRadius.circular(14),
-          onSecondaryTap: (pos) => _showContextMenu(novel, pos),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(14),
-                  child: Stack(
-                    children: [
-                      Positioned.fill(
-                        child: AsyncCover(
-                          cacheKey: coverKey,
-                          initialBytes: widget.appState.peekCover(coverKey),
-                          loader: () => widget.appState.loadNovelCover(novel),
-                          fallbackLabel: novel.title,
-                          fallbackIcon: novel.format == 'pdf'
-                              ? Icons.picture_as_pdf_rounded
-                              : Icons.menu_book_rounded,
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                      ),
-                      Positioned(
-                        top: 8,
-                        right: 8,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 7,
-                            vertical: 2.5,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.black.withValues(alpha: 0.56),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Text(
-                            novel.format.toUpperCase(),
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 10,
-                              fontWeight: FontWeight.w600,
-                              letterSpacing: 0.4,
-                            ),
-                          ),
-                        ),
-                      ),
-                      if (progress != null)
-                        Positioned(
-                          left: 0,
-                          right: 0,
-                          bottom: 0,
-                          child: LinearProgressIndicator(
-                            value: progress.overallProgress,
-                            minHeight: 3.5,
-                            backgroundColor: Colors.black26,
-                          ),
-                        ),
-                      Positioned.fill(
-                        child: Material(
-                          type: MaterialType.transparency,
-                          child: InkWell(
-                            key: ValueKey('novel_cover_${novel.id}'),
-                            borderRadius: BorderRadius.circular(14),
-                            onTap: () => _handleNovelTap(novel),
-                            onLongPress: () => _showMobileActionSheet(novel),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(height: 4),
-              Material(
-                type: MaterialType.transparency,
-                child: InkWell(
-                  key: ValueKey('novel_info_${novel.id}'),
-                  borderRadius: BorderRadius.circular(8),
-                  onTap: () => _openNovelDetail(novel),
-                  onLongPress: () => _showMobileActionSheet(novel),
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(2, 4, 2, 2),
-                    child: SizedBox(
-                      width: double.infinity,
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            novel.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w600,
-                              fontSize: 13.5,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            progress != null
-                                ? '${novel.author} · $pct%'
-                                : novel.author,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: scheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        );
-      },
+      itemBuilder: (ctx, i) => _buildNovelCard(ctx, filtered[i]),
     );
   }
 
@@ -944,10 +1314,10 @@ class _NovelTabState extends State<NovelTab> {
               ),
             Expanded(
               child: switch (_view) {
-                _NovelView.recent => _buildGrid(sortedNovels),
+                _NovelView.recent => _buildRecentShelf(sortedNovels),
                 _NovelView.collection => activeCollection != null
                     ? _buildCollectionView(activeCollection, sortedNovels)
-                    : _buildGrid(sortedNovels),
+                    : _buildRecentShelf(sortedNovels),
                 _NovelView.folders => _buildFoldersView(sortedNovels),
               },
             ),

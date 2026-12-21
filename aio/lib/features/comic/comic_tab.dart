@@ -8,6 +8,7 @@ import 'package:aio/core/widgets/async_cover.dart';
 import 'package:aio/core/widgets/hover_card.dart';
 import 'package:aio/core/widgets/library_welcome_card.dart';
 import 'package:aio/core/widgets/media_metadata_editor.dart';
+import 'package:aio/core/widgets/shelf_bundle_ui.dart';
 import 'package:aio/features/comic/comic_category_dialogs.dart';
 import 'package:aio/features/comic/comic_detail_page.dart';
 import 'package:aio/features/comic/comic_reader_page.dart';
@@ -18,6 +19,33 @@ import 'package:aio/features/vault/vault_ui.dart';
 import 'package:aio/src/rust/api/models.dart';
 
 enum _ComicView { recent, collection, folders }
+
+class _ComicShelfEntry {
+  final ComicSeries? single;
+  final ShelfBundle? bundle;
+  final List<ComicSeries> members;
+  final int activityMs;
+  final int modifiedMs;
+  final String sortTitle;
+
+  _ComicShelfEntry.single(
+    ComicSeries item, {
+    required this.activityMs,
+    required this.modifiedMs,
+  })  : single = item,
+        bundle = null,
+        members = const [],
+        sortTitle = item.title;
+
+  _ComicShelfEntry.bundle(
+    ShelfBundle b, {
+    required this.members,
+    required this.activityMs,
+    required this.modifiedMs,
+  })  : single = null,
+        bundle = b,
+        sortTitle = b.name;
+}
 
 class ComicTab extends StatefulWidget {
   final AioAppState appState;
@@ -83,8 +111,9 @@ class _ComicTabState extends State<ComicTab> {
   void _openComicDetail(
     ComicSeries series, {
     bool manageChapters = false,
+    BuildContext? navContext,
   }) {
-    Navigator.of(context).push(
+    Navigator.of(navContext ?? context).push(
       MaterialPageRoute(
         builder: (_) => ComicDetailPage(
           series: series,
@@ -97,7 +126,7 @@ class _ComicTabState extends State<ComicTab> {
     );
   }
 
-  void _openComicReader(ComicSeries series) {
+  void _openComicReader(ComicSeries series, {BuildContext? navContext}) {
     if (series.volumes.isEmpty) return;
     final resolved = resolveComicExtras(
       series,
@@ -105,7 +134,7 @@ class _ComicTabState extends State<ComicTab> {
     );
     final mainVols = resolved.mainVolumes;
     if (mainVols.isEmpty) {
-      _openComicDetail(series);
+      _openComicDetail(series, navContext: navContext);
       return;
     }
     final prog = widget.appState.comicProgress[series.id];
@@ -118,7 +147,7 @@ class _ComicTabState extends State<ComicTab> {
         pageIdx = prog.pageIndex;
       }
     }
-    Navigator.of(context).push(
+    Navigator.of(navContext ?? context).push(
       MaterialPageRoute(
         builder: (_) => ComicReaderPage(
           series: series,
@@ -133,12 +162,12 @@ class _ComicTabState extends State<ComicTab> {
     );
   }
 
-  void _handleComicTap(ComicSeries series) {
+  void _handleComicTap(ComicSeries series, {BuildContext? navContext}) {
     final hasProgress = widget.appState.comicProgress.containsKey(series.id);
     if (hasProgress) {
-      _openComicReader(series);
+      _openComicReader(series, navContext: navContext);
     } else {
-      _openComicDetail(series);
+      _openComicDetail(series, navContext: navContext);
     }
   }
 
@@ -210,16 +239,33 @@ class _ComicTabState extends State<ComicTab> {
     return false;
   }
 
-  Future<void> _showMobileActionSheet(ComicSeries series) async {
+  Future<void> _showMobileActionSheet(
+    ComicSeries series, {
+    BuildContext? actionContext,
+    bool inBundlePopover = false,
+  }) async {
+    final hostCtx = actionContext ?? context;
     final isVault = series.id.startsWith('vcms_');
     final isMulti = series.volumes.length > 1;
+    final currentBundle = widget.appState.bundleForComic(series.id);
     final choice = await showModalBottomSheet<String>(
-      context: context,
+      context: hostCtx,
       showDragHandle: true,
       builder: (ctx) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (currentBundle != null)
+              ListTile(
+                leading: const Icon(Icons.link_off_rounded),
+                title: Text('移出合集「${currentBundle.name}」'),
+                onTap: () => Navigator.pop(ctx, 'bundle_remove'),
+              ),
+            ListTile(
+              leading: const Icon(Icons.layers_outlined),
+              title: Text(currentBundle != null ? '更换所属合集…' : '移入合集…'),
+              onTap: () => Navigator.pop(ctx, 'bundle_pick'),
+            ),
             ListTile(
               leading: const Icon(Icons.label_outline_rounded),
               title: const Text('加入分类'),
@@ -288,24 +334,53 @@ class _ComicTabState extends State<ComicTab> {
         ),
       ),
     );
-    if (!mounted || choice == null) return;
-    if (choice == 'category') {
+    if (!mounted || !hostCtx.mounted || choice == null) return;
+    if (choice == 'bundle_remove') {
+      await widget.appState.removeItemFromShelfBundle(
+        isComic: true,
+        itemId: series.id,
+      );
+      if (hostCtx.mounted) {
+        AioToast.show(
+          hostCtx,
+          '已将《${series.title}》移回主书架',
+          tone: AioToastTone.success,
+        );
+      }
+    } else if (choice == 'bundle_pick') {
+      await ShelfBundleDialogs.pickBundleForItem<ComicSeries>(
+        context: hostCtx,
+        appState: widget.appState,
+        isComic: true,
+        item: series,
+        allItems: widget.appState.comics,
+        unitLabel: '部',
+        itemIdOf: (c) => c.id,
+        itemTitleOf: (c) => c.title,
+        itemSubtitleOf: (c) => c.author.isNotEmpty
+            ? c.author
+            : '${c.volumes.length} 话',
+      );
+    } else if (choice == 'category') {
       await ComicCategoryDialogs.pickCategoriesForSeries(
-        context,
+        hostCtx,
         widget.appState,
         series,
       );
     } else if (choice == 'edit') {
-      await MediaMetadataEditor.editComic(context, widget.appState, series);
+      await MediaMetadataEditor.editComic(hostCtx, widget.appState, series);
     } else if (choice == 'organize_comic') {
+      if (inBundlePopover) {
+        await Navigator.of(hostCtx).maybePop();
+      }
       widget.onEditComicInOrganizer?.call(series);
     } else if (choice == 'detail') {
-      _openComicDetail(series);
+      _openComicDetail(series, navContext: hostCtx);
     } else if (choice == 'open') {
-      _openComicReader(series);
+      _openComicReader(series, navContext: hostCtx);
     } else if (choice == 'vault_send') {
       await VaultSendDeviceSheet.show(
-        context,
+        hostCtx,
         sync: widget.sync,
         category: 'comic',
         itemId: series.id,
@@ -316,19 +391,35 @@ class _ComicTabState extends State<ComicTab> {
     } else if (choice == 'reveal') {
       await widget.appState.revealInExplorer(_seriesRootAbsPath(series));
     } else if (choice == 'delete_chapter') {
-      _openComicDetail(series, manageChapters: true);
+      _openComicDetail(series, manageChapters: true, navContext: hostCtx);
     } else if (choice == 'delete_whole') {
       await _confirmDeleteWholeSeries(series);
     }
   }
 
-  Future<void> _showContextMenu(ComicSeries series, Offset pos) async {
+  Future<void> _showContextMenu(
+    ComicSeries series,
+    Offset pos, {
+    BuildContext? actionContext,
+    bool inBundlePopover = false,
+  }) async {
+    final hostCtx = actionContext ?? context;
     final isVault = series.id.startsWith('vcms_');
     final isMulti = series.volumes.length > 1;
+    final currentBundle = widget.appState.bundleForComic(series.id);
     final choice = await showMenu<String>(
-      context: context,
+      context: hostCtx,
       position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx + 1, pos.dy + 1),
       items: [
+        if (currentBundle != null)
+          PopupMenuItem(
+            value: 'bundle_remove',
+            child: Text('移出合集「${currentBundle.name}」'),
+          ),
+        PopupMenuItem(
+          value: 'bundle_pick',
+          child: Text(currentBundle != null ? '更换所属合集…' : '移入合集…'),
+        ),
         const PopupMenuItem(value: 'category', child: Text('加入分类')),
         const PopupMenuItem(value: 'edit', child: Text('编辑信息与封面')),
         if (widget.onEditComicInOrganizer != null)
@@ -354,24 +445,53 @@ class _ComicTabState extends State<ComicTab> {
         ),
       ],
     );
-    if (!mounted || choice == null) return;
-    if (choice == 'category') {
+    if (!mounted || !hostCtx.mounted || choice == null) return;
+    if (choice == 'bundle_remove') {
+      await widget.appState.removeItemFromShelfBundle(
+        isComic: true,
+        itemId: series.id,
+      );
+      if (hostCtx.mounted) {
+        AioToast.show(
+          hostCtx,
+          '已将《${series.title}》移回主书架',
+          tone: AioToastTone.success,
+        );
+      }
+    } else if (choice == 'bundle_pick') {
+      await ShelfBundleDialogs.pickBundleForItem<ComicSeries>(
+        context: hostCtx,
+        appState: widget.appState,
+        isComic: true,
+        item: series,
+        allItems: widget.appState.comics,
+        unitLabel: '部',
+        itemIdOf: (c) => c.id,
+        itemTitleOf: (c) => c.title,
+        itemSubtitleOf: (c) => c.author.isNotEmpty
+            ? c.author
+            : '${c.volumes.length} 话',
+      );
+    } else if (choice == 'category') {
       await ComicCategoryDialogs.pickCategoriesForSeries(
-        context,
+        hostCtx,
         widget.appState,
         series,
       );
     } else if (choice == 'edit') {
-      await MediaMetadataEditor.editComic(context, widget.appState, series);
+      await MediaMetadataEditor.editComic(hostCtx, widget.appState, series);
     } else if (choice == 'organize_comic') {
+      if (inBundlePopover) {
+        await Navigator.of(hostCtx).maybePop();
+      }
       widget.onEditComicInOrganizer?.call(series);
     } else if (choice == 'detail') {
-      _openComicDetail(series);
+      _openComicDetail(series, navContext: hostCtx);
     } else if (choice == 'open') {
-      _openComicReader(series);
+      _openComicReader(series, navContext: hostCtx);
     } else if (choice == 'vault_send') {
       await VaultSendDeviceSheet.show(
-        context,
+        hostCtx,
         sync: widget.sync,
         category: 'comic',
         itemId: series.id,
@@ -382,7 +502,7 @@ class _ComicTabState extends State<ComicTab> {
     } else if (choice == 'reveal') {
       await widget.appState.revealInExplorer(_seriesRootAbsPath(series));
     } else if (choice == 'delete_chapter') {
-      _openComicDetail(series, manageChapters: true);
+      _openComicDetail(series, manageChapters: true, navContext: hostCtx);
     } else if (choice == 'delete_whole') {
       await _confirmDeleteWholeSeries(series);
     }
@@ -484,6 +604,411 @@ class _ComicTabState extends State<ComicTab> {
     }
   }
 
+  Widget _buildComicCard(
+    BuildContext cardContext,
+    ComicSeries series, {
+    bool compact = false,
+  }) {
+    final scheme = Theme.of(cardContext).colorScheme;
+    final extraGroups = widget.appState.comicExtraGroupsFor(series.id);
+    final resolved = resolveComicExtras(series, extraGroups);
+    final prog = widget.appState.comicProgress[series.id];
+    final overallRatio = computeComicSeriesProgress(
+      series,
+      prog,
+      extraGroups: extraGroups,
+    );
+    final pct = (overallRatio * 100).round();
+    final coverKey = comicCoverCacheKey(series);
+    final radius = BorderRadius.circular(compact ? 11 : 14);
+
+    final subtitle = () {
+      if (prog != null && resolved.mainVolumes.isNotEmpty) {
+        final mainVols = resolved.mainVolumes;
+        final volIdx = mainVols.indexWhere((v) => v.id == prog.volumeId);
+        if (mainVols.length > 1 && volIdx >= 0) {
+          return '第 ${volIdx + 1}/${mainVols.length} 话 · $pct%';
+        }
+        return '第 ${prog.pageIndex + 1}/${prog.totalPages} 页 · $pct%';
+      }
+      if (series.author.isNotEmpty) {
+        return series.author;
+      }
+      return '${series.totalPagesHint} 页';
+    }();
+
+    return HoverMediaCard(
+      borderRadius: radius,
+      onSecondaryTap: (pos) => _showContextMenu(
+        series,
+        pos,
+        actionContext: cardContext,
+        inBundlePopover: compact,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(
+            child: ClipRRect(
+              borderRadius: radius,
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    child: AsyncCover(
+                      cacheKey: coverKey,
+                      initialBytes: widget.appState.peekCover(coverKey),
+                      loader: () => widget.appState.loadComicCover(series),
+                      fallbackLabel: series.title,
+                      fallbackIcon: Icons.auto_stories_rounded,
+                      borderRadius: radius,
+                    ),
+                  ),
+                  Positioned(
+                    top: compact ? 6 : 8,
+                    right: compact ? 6 : 8,
+                    child: Container(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: compact ? 5.5 : 7,
+                        vertical: compact ? 2 : 2.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.58),
+                        borderRadius: BorderRadius.circular(compact ? 6 : 8),
+                      ),
+                      child: Text(
+                        series.volumes.length > 1
+                            ? resolved.formatCountLabel()
+                            : '${series.totalPagesHint} 页',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: compact ? 9.5 : 10.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (prog != null)
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      child: LinearProgressIndicator(
+                        value: overallRatio,
+                        minHeight: compact ? 3.0 : 3.5,
+                        backgroundColor: Colors.black26,
+                      ),
+                    ),
+                  Positioned.fill(
+                    child: Material(
+                      type: MaterialType.transparency,
+                      child: InkWell(
+                        key: ValueKey(
+                          compact
+                              ? 'bundle_comic_cover_${series.id}'
+                              : 'comic_cover_${series.id}',
+                        ),
+                        borderRadius: radius,
+                        onTap: () =>
+                            _handleComicTap(series, navContext: cardContext),
+                        onLongPress: () => _showMobileActionSheet(
+                          series,
+                          actionContext: cardContext,
+                          inBundlePopover: compact,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          SizedBox(height: compact ? 3 : 4),
+          Material(
+            type: MaterialType.transparency,
+            child: InkWell(
+              key: ValueKey(
+                compact
+                    ? 'bundle_comic_info_${series.id}'
+                    : 'comic_info_${series.id}',
+              ),
+              borderRadius: BorderRadius.circular(8),
+              onTap: () => _openComicDetail(series, navContext: cardContext),
+              onLongPress: () => _showMobileActionSheet(
+                series,
+                actionContext: cardContext,
+                inBundlePopover: compact,
+              ),
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(2, compact ? 2.5 : 4, 2, 2),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        series.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontWeight: FontWeight.w600,
+                          fontSize: compact ? 12.0 : 13.5,
+                        ),
+                      ),
+                      const SizedBox(height: 1.5),
+                      Text(
+                        subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: compact ? 10.5 : 11.5,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _openComicBundlePopover(ShelfBundle bundle, {Rect? sourceRect}) {
+    showShelfBundlePopover<ComicSeries>(
+      context: context,
+      appState: widget.appState,
+      isComic: true,
+      bundleId: bundle.id,
+      unitLabel: '部',
+      resolveAllItems: () => widget.appState.comics,
+      sortMembers: _sortByRecent,
+      itemIdOf: (c) => c.id,
+      itemTitleOf: (c) => c.title,
+      itemSubtitleOf: (c) =>
+          c.author.isNotEmpty ? c.author : '${c.volumes.length} 话',
+      compactItemBuilder: (popCtx, series) =>
+          _buildComicCard(popCtx, series, compact: true),
+      sourceRect: sourceRect,
+    );
+  }
+
+  Widget _buildComicBundleCard(
+    ShelfBundle bundle,
+    List<ComicSeries> members,
+    List<ComicSeries> allComics,
+  ) {
+    int startedCount = 0;
+    double progressSum = 0;
+    String? latestReadTitle;
+    int latestReadTs = 0;
+
+    for (final s in members) {
+      final prog = widget.appState.comicProgress[s.id];
+      if (prog != null) {
+        startedCount++;
+        progressSum += computeComicSeriesProgress(
+          s,
+          prog,
+          extraGroups: widget.appState.comicExtraGroupsFor(s.id),
+        );
+        final ts = widget.appState.latestComicActivityMs(s.id);
+        if (ts >= latestReadTs) {
+          latestReadTs = ts;
+          latestReadTitle = s.title;
+        }
+      }
+    }
+
+    final subtitle = startedCount > 0 && latestReadTitle != null
+        ? '已读 $startedCount/${members.length} 部 · $latestReadTitle'
+        : (bundle.description.isNotEmpty
+            ? bundle.description
+            : '合集 · ${members.length} 部');
+
+    return ShelfBundleCard<ComicSeries>(
+      bundle: bundle,
+      members: members,
+      unitLabel: '部',
+      subtitle: subtitle,
+      progressRatio:
+          startedCount > 0 && members.isNotEmpty ? progressSum / members.length : null,
+      itemIdOf: (s) => s.id,
+      coverSpecOf: (s) {
+        final key = comicCoverCacheKey(s);
+        return BundleCoverSpec(
+          cacheKey: key,
+          initialBytes: widget.appState.peekCover(key),
+          loader: () => widget.appState.loadComicCover(s),
+          fallbackLabel: s.title,
+          fallbackIcon: Icons.auto_stories_rounded,
+        );
+      },
+      onTap: (rect) => _openComicBundlePopover(bundle, sourceRect: rect),
+      onLongPress: () => ShelfBundleDialogs.showBundleMenu<ComicSeries>(
+        context: context,
+        appState: widget.appState,
+        isComic: true,
+        bundle: bundle,
+        allItems: allComics,
+        members: members,
+        unitLabel: '部',
+        itemIdOf: (c) => c.id,
+        itemTitleOf: (c) => c.title,
+        itemSubtitleOf: (c) =>
+            c.author.isNotEmpty ? c.author : '${c.volumes.length} 话',
+        onOpenPopover: () => _openComicBundlePopover(bundle),
+      ),
+      onSecondaryTap: (pos) => ShelfBundleDialogs.showBundleMenu<ComicSeries>(
+        context: context,
+        appState: widget.appState,
+        isComic: true,
+        bundle: bundle,
+        allItems: allComics,
+        members: members,
+        unitLabel: '部',
+        itemIdOf: (c) => c.id,
+        itemTitleOf: (c) => c.title,
+        itemSubtitleOf: (c) =>
+            c.author.isNotEmpty ? c.author : '${c.volumes.length} 话',
+        onOpenPopover: () => _openComicBundlePopover(bundle),
+        globalPos: pos,
+      ),
+    );
+  }
+
+  Widget _buildRecentShelf(List<ComicSeries> sortedComics) {
+    final scheme = Theme.of(context).colorScheme;
+    final bundles = widget.appState.comicBundles;
+    if (bundles.isEmpty) {
+      return _buildGrid(sortedComics);
+    }
+
+    final byId = <String, ComicSeries>{for (final c in sortedComics) c.id: c};
+    final entries = <_ComicShelfEntry>[];
+
+    if (_query.isEmpty) {
+      final bundledIds = <String>{};
+      for (final b in bundles) {
+        final members = <ComicSeries>[
+          for (final id in b.itemIds)
+            if (byId.containsKey(id)) byId[id]!,
+        ];
+        for (final m in members) {
+          bundledIds.add(m.id);
+        }
+        final sortedMembers = _sortByRecent(members);
+        entries.add(
+          _ComicShelfEntry.bundle(
+            b,
+            members: sortedMembers,
+            activityMs:
+                widget.appState.latestComicBundleActivityMs(b, sortedMembers),
+            modifiedMs:
+                widget.appState.latestComicBundleModifiedMs(b, sortedMembers),
+          ),
+        );
+      }
+      for (final c in sortedComics) {
+        if (!bundledIds.contains(c.id)) {
+          entries.add(
+            _ComicShelfEntry.single(
+              c,
+              activityMs: widget.appState.latestComicActivityMs(c.id),
+              modifiedMs: c.modifiedMs,
+            ),
+          );
+        }
+      }
+    } else {
+      // Search penetrates bundles so users find individual short comics AND matching bundle names
+      final q = _query.toLowerCase();
+      for (final b in bundles) {
+        if (b.name.toLowerCase().contains(q) ||
+            b.description.toLowerCase().contains(q)) {
+          final members = _sortByRecent([
+            for (final id in b.itemIds)
+              if (byId.containsKey(id)) byId[id]!,
+          ]);
+          entries.add(
+            _ComicShelfEntry.bundle(
+              b,
+              members: members,
+              activityMs:
+                  widget.appState.latestComicBundleActivityMs(b, members),
+              modifiedMs:
+                  widget.appState.latestComicBundleModifiedMs(b, members),
+            ),
+          );
+        }
+      }
+      for (final c in sortedComics) {
+        final matches = c.title.toLowerCase().contains(q) ||
+            c.author.toLowerCase().contains(q) ||
+            c.tags.any((t) => t.toLowerCase().contains(q));
+        if (matches) {
+          entries.add(
+            _ComicShelfEntry.single(
+              c,
+              activityMs: widget.appState.latestComicActivityMs(c.id),
+              modifiedMs: c.modifiedMs,
+            ),
+          );
+        }
+      }
+    }
+
+    entries.sort((a, b) {
+      if (a.activityMs > 0 && b.activityMs > 0) {
+        final cmp = b.activityMs.compareTo(a.activityMs);
+        if (cmp != 0) return cmp;
+      } else if (a.activityMs > 0) {
+        return -1;
+      } else if (b.activityMs > 0) {
+        return 1;
+      }
+      final mCmp = b.modifiedMs.compareTo(a.modifiedMs);
+      if (mCmp != 0) return mCmp;
+      return a.sortTitle.compareTo(b.sortTitle);
+    });
+
+    if (entries.isEmpty) {
+      return Center(
+        child: Text(
+          '没有匹配的漫画',
+          style: TextStyle(color: scheme.onSurfaceVariant),
+        ),
+      );
+    }
+
+    final width = MediaQuery.sizeOf(context).width;
+    final cols =
+        width >= 1150 ? 6 : (width >= 820 ? 4 : (width >= 560 ? 3 : 2));
+
+    return GridView.builder(
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 110),
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: cols,
+        mainAxisSpacing: 18,
+        crossAxisSpacing: 16,
+        childAspectRatio: 0.62,
+      ),
+      itemCount: entries.length,
+      itemBuilder: (ctx, i) {
+        final entry = entries[i];
+        if (entry.bundle != null) {
+          return _buildComicBundleCard(
+            entry.bundle!,
+            entry.members,
+            sortedComics,
+          );
+        }
+        return _buildComicCard(ctx, entry.single!);
+      },
+    );
+  }
+
   Widget _buildGrid(List<ComicSeries> list) {
     final scheme = Theme.of(context).colorScheme;
     final filtered = _query.isEmpty
@@ -520,149 +1045,7 @@ class _ComicTabState extends State<ComicTab> {
         childAspectRatio: 0.62,
       ),
       itemCount: filtered.length,
-      itemBuilder: (_, i) {
-        final series = filtered[i];
-        final extraGroups = widget.appState.comicExtraGroupsFor(series.id);
-        final resolved = resolveComicExtras(series, extraGroups);
-        final prog = widget.appState.comicProgress[series.id];
-        final overallRatio = computeComicSeriesProgress(
-          series,
-          prog,
-          extraGroups: extraGroups,
-        );
-        final pct = (overallRatio * 100).round();
-        final coverKey = comicCoverCacheKey(series);
-
-        final subtitle = () {
-          if (prog != null && resolved.mainVolumes.isNotEmpty) {
-            final mainVols = resolved.mainVolumes;
-            final volIdx = mainVols.indexWhere((v) => v.id == prog.volumeId);
-            if (mainVols.length > 1 && volIdx >= 0) {
-              return '第 ${volIdx + 1}/${mainVols.length} 话 · $pct%';
-            }
-            return '第 ${prog.pageIndex + 1}/${prog.totalPages} 页 · $pct%';
-          }
-          if (series.author.isNotEmpty) {
-            return series.author;
-          }
-          return '${series.totalPagesHint} 页';
-        }();
-
-        return HoverMediaCard(
-          borderRadius: BorderRadius.circular(14),
-          onSecondaryTap: (pos) => _showContextMenu(series, pos),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(14),
-                  child: Stack(
-                    children: [
-                      Positioned.fill(
-                        child: AsyncCover(
-                          cacheKey: coverKey,
-                          initialBytes: widget.appState.peekCover(coverKey),
-                          loader: () => widget.appState.loadComicCover(series),
-                          fallbackLabel: series.title,
-                          fallbackIcon: Icons.auto_stories_rounded,
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                      ),
-                      Positioned(
-                        top: 8,
-                        right: 8,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 7,
-                            vertical: 2.5,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.black.withValues(alpha: 0.58),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Text(
-                            series.volumes.length > 1
-                                ? resolved.formatCountLabel()
-                                : '${series.totalPagesHint} 页',
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ),
-                      ),
-                      if (prog != null)
-                        Positioned(
-                          left: 0,
-                          right: 0,
-                          bottom: 0,
-                          child: LinearProgressIndicator(
-                            value: overallRatio,
-                            minHeight: 3.5,
-                            backgroundColor: Colors.black26,
-                          ),
-                        ),
-                      Positioned.fill(
-                        child: Material(
-                          type: MaterialType.transparency,
-                          child: InkWell(
-                            key: ValueKey('comic_cover_${series.id}'),
-                            borderRadius: BorderRadius.circular(14),
-                            onTap: () => _handleComicTap(series),
-                            onLongPress: () => _showMobileActionSheet(series),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(height: 4),
-              Material(
-                type: MaterialType.transparency,
-                child: InkWell(
-                  key: ValueKey('comic_info_${series.id}'),
-                  borderRadius: BorderRadius.circular(8),
-                  onTap: () => _openComicDetail(series),
-                  onLongPress: () => _showMobileActionSheet(series),
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(2, 4, 2, 2),
-                    child: SizedBox(
-                      width: double.infinity,
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            series.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w600,
-                              fontSize: 13.5,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            subtitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: scheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        );
-      },
+      itemBuilder: (ctx, i) => _buildComicCard(ctx, filtered[i]),
     );
   }
 
@@ -996,10 +1379,10 @@ class _ComicTabState extends State<ComicTab> {
               ),
             Expanded(
               child: switch (_view) {
-                _ComicView.recent => _buildGrid(sortedComics),
+                _ComicView.recent => _buildRecentShelf(sortedComics),
                 _ComicView.collection => activeCollection != null
                     ? _buildCollectionView(activeCollection, sortedComics)
-                    : _buildGrid(sortedComics),
+                    : _buildRecentShelf(sortedComics),
                 _ComicView.folders => _buildFoldersView(sortedComics),
               },
             ),

@@ -12,6 +12,7 @@ class AsyncCover extends StatefulWidget {
   final IconData fallbackIcon;
   final BorderRadius borderRadius;
   final BoxFit fit;
+  final bool compactFallback;
 
   const AsyncCover({
     super.key,
@@ -22,6 +23,7 @@ class AsyncCover extends StatefulWidget {
     required this.fallbackIcon,
     this.borderRadius = const BorderRadius.all(Radius.circular(12)),
     this.fit = BoxFit.cover,
+    this.compactFallback = false,
   });
 
   @override
@@ -123,13 +125,14 @@ class _AsyncCoverState extends State<AsyncCover> {
                     child: Builder(
                       builder: (_) {
                         final shortest = constraints.biggest.shortestSide;
-                        final isTiny = shortest < 52;
-                        final pad = isTiny ? 4.0 : 10.0;
+                        final isTiny = widget.compactFallback || shortest < 52;
+                        final pad = isTiny ? 3.0 : 10.0;
                         final iconSize = isTiny
-                            ? (shortest * 0.56).clamp(14.0, 22.0)
+                            ? (shortest * 0.45).clamp(11.0, 18.0)
                             : 26.0;
-                        final showLabel =
-                            widget.fallbackLabel.isNotEmpty && shortest >= 64;
+                        final showLabel = !widget.compactFallback &&
+                            widget.fallbackLabel.isNotEmpty &&
+                            shortest >= 64;
                         return Padding(
                           padding: EdgeInsets.all(pad),
                           child: Column(

@@ -788,6 +788,87 @@ class ComicCollection {
       );
 }
 
+/// Exclusive 1-to-many shelf container ("合集") that collapses multiple standalone
+/// short comics or novels into a single 3×3 collage card on the main shelf without
+/// moving any files on disk (zero P2P file re-transfer).
+class ShelfBundle {
+  final String id;
+  final String name;
+  final String description;
+  final List<String> itemIds;
+
+  /// Optional member item ID whose cover replaces the default 3×3 randomized collage.
+  final String? coverItemId;
+
+  /// Deterministic shuffle seed for the 3×3 mini-cover collage (user can re-roll anytime).
+  final int coverSeed;
+  final int createdAtMs;
+  final int updatedAtMs;
+
+  const ShelfBundle({
+    required this.id,
+    required this.name,
+    this.description = '',
+    required this.itemIds,
+    this.coverItemId,
+    this.coverSeed = 0,
+    required this.createdAtMs,
+    this.updatedAtMs = 0,
+  });
+
+  ShelfBundle copyWith({
+    String? name,
+    String? description,
+    List<String>? itemIds,
+    String? coverItemId,
+    bool clearCoverItemId = false,
+    int? coverSeed,
+    int? updatedAtMs,
+  }) =>
+      ShelfBundle(
+        id: id,
+        name: name ?? this.name,
+        description: description ?? this.description,
+        itemIds: itemIds ?? this.itemIds,
+        coverItemId:
+            clearCoverItemId ? null : (coverItemId ?? this.coverItemId),
+        coverSeed: coverSeed ?? this.coverSeed,
+        createdAtMs: createdAtMs,
+        updatedAtMs: updatedAtMs ?? this.updatedAtMs,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        if (description.isNotEmpty) 'description': description,
+        'itemIds': itemIds,
+        if (coverItemId != null && coverItemId!.isNotEmpty)
+          'coverItemId': coverItemId,
+        if (coverSeed != 0) 'coverSeed': coverSeed,
+        'createdAtMs': createdAtMs,
+        'updatedAtMs': updatedAtMs,
+      };
+
+  factory ShelfBundle.fromJson(Map<String, dynamic> j) {
+    final created = (j['createdAtMs'] as num?)?.toInt() ?? 0;
+    final rawCover = (j['coverItemId'] as String?)?.trim();
+    return ShelfBundle(
+      id: (j['id'] as String?) ?? '',
+      name: (j['name'] as String?) ?? '未命名合集',
+      description: (j['description'] as String?) ?? '',
+      itemIds: (j['itemIds'] as List<dynamic>?)
+              ?.map((e) => e.toString())
+              .where((e) => e.isNotEmpty)
+              .toList() ??
+          const [],
+      coverItemId: (rawCover == null || rawCover.isEmpty) ? null : rawCover,
+      coverSeed: (j['coverSeed'] as num?)?.toInt() ?? 0,
+      createdAtMs: created,
+      updatedAtMs: (j['updatedAtMs'] as num?)?.toInt() ?? created,
+    );
+  }
+}
+
 class AioAppState extends ChangeNotifier {
   GlobalSettings global = const GlobalSettings();
   DeviceSettings device = const DeviceSettings();
@@ -807,11 +888,13 @@ class AioAppState extends ChangeNotifier {
   final Map<String, List<NovelBookmark>> _pubNovelBookmarks = {};
   final Map<String, int> _pubNovelBookmarksUpdatedAtMs = {};
   final List<NovelCollection> _pubNovelCollections = [];
+  final List<ShelfBundle> _pubNovelBundles = [];
   final Map<String, List<NovelExtraGroup>> _pubNovelExtraGroups = {};
   final Map<String, Map<String, NovelProgress>> _pubNovelExtraProgress = {};
   final Map<String, int> _pubNovelExtrasUpdatedAtMs = {};
   final Map<String, ComicProgress> _pubComicProgress = {};
   final List<ComicCollection> _pubComicCollections = [];
+  final List<ShelfBundle> _pubComicBundles = [];
   final Map<String, List<ComicExtraGroup>> _pubComicExtraGroups = {};
   final Map<String, Map<String, ComicProgress>> _pubComicExtraProgress = {};
   final Map<String, int> _pubComicExtrasUpdatedAtMs = {};
@@ -827,10 +910,12 @@ class AioAppState extends ChangeNotifier {
   final Map<String, NovelProgress> _vaultNovelProgress = {};
   final Map<String, List<NovelBookmark>> _vaultNovelBookmarks = {};
   final List<NovelCollection> _vaultNovelCollections = [];
+  final List<ShelfBundle> _vaultNovelBundles = [];
   final Map<String, List<NovelExtraGroup>> _vaultNovelExtraGroups = {};
   final Map<String, Map<String, NovelProgress>> _vaultNovelExtraProgress = {};
   final Map<String, ComicProgress> _vaultComicProgress = {};
   final List<ComicCollection> _vaultComicCollections = [];
+  final List<ShelfBundle> _vaultComicBundles = [];
   final Map<String, List<ComicExtraGroup>> _vaultComicExtraGroups = {};
   final Map<String, Map<String, ComicProgress>> _vaultComicExtraProgress = {};
   final Map<String, String> _vaultComicModeOverrides = {};
@@ -847,6 +932,8 @@ class AioAppState extends ChangeNotifier {
       isVaultUnlocked ? _vaultNovelBookmarks : _pubNovelBookmarks;
   List<NovelCollection> get novelCollections =>
       isVaultUnlocked ? _vaultNovelCollections : _pubNovelCollections;
+  List<ShelfBundle> get novelBundles =>
+      isVaultUnlocked ? _vaultNovelBundles : _pubNovelBundles;
   Map<String, List<NovelExtraGroup>> get novelExtraGroups =>
       isVaultUnlocked ? _vaultNovelExtraGroups : _pubNovelExtraGroups;
   Map<String, Map<String, NovelProgress>> get novelExtraProgress =>
@@ -855,6 +942,8 @@ class AioAppState extends ChangeNotifier {
       isVaultUnlocked ? _vaultComicProgress : _pubComicProgress;
   List<ComicCollection> get comicCollections =>
       isVaultUnlocked ? _vaultComicCollections : _pubComicCollections;
+  List<ShelfBundle> get comicBundles =>
+      isVaultUnlocked ? _vaultComicBundles : _pubComicBundles;
   Map<String, List<ComicExtraGroup>> get comicExtraGroups =>
       isVaultUnlocked ? _vaultComicExtraGroups : _pubComicExtraGroups;
   Map<String, Map<String, ComicProgress>> get comicExtraProgress =>
@@ -876,7 +965,7 @@ class AioAppState extends ChangeNotifier {
 
   // Bounded LRU in-memory cache + persistent disk cache for thumbnails
   final LinkedHashMap<String, Uint8List?> _coverCache = LinkedHashMap();
-  static const int _maxCoverCache = 180;
+  static const int _maxCoverCache = 260;
 
   File? _stateFile;
   File? _indexCacheFile;
@@ -889,7 +978,9 @@ class AioAppState extends ChangeNotifier {
 
   int _globalUpdatedAtMs = 0;
   int _novelCollectionsUpdatedAtMs = 0;
+  int _novelBundlesUpdatedAtMs = 0;
   int _comicCollectionsUpdatedAtMs = 0;
+  int _comicBundlesUpdatedAtMs = 0;
   int _comicOverridesUpdatedAtMs = 0;
   int _playlistsUpdatedAtMs = 0;
   int _favoritesUpdatedAtMs = 0;
@@ -1042,10 +1133,12 @@ class AioAppState extends ChangeNotifier {
     _vaultNovelProgress.clear();
     _vaultNovelBookmarks.clear();
     _vaultNovelCollections.clear();
+    _vaultNovelBundles.clear();
     _vaultNovelExtraGroups.clear();
     _vaultNovelExtraProgress.clear();
     _vaultComicProgress.clear();
     _vaultComicCollections.clear();
+    _vaultComicBundles.clear();
     _vaultComicExtraGroups.clear();
     _vaultComicExtraProgress.clear();
     _vaultComicModeOverrides.clear();
@@ -1088,6 +1181,12 @@ class AioAppState extends ChangeNotifier {
           nc.whereType<Map<String, dynamic>>().map(NovelCollection.fromJson),
         );
       }
+      final nbundles = map['novelBundles'] as List<dynamic>?;
+      if (nbundles != null) {
+        _vaultNovelBundles.addAll(
+          nbundles.whereType<Map<String, dynamic>>().map(ShelfBundle.fromJson),
+        );
+      }
       final neg = map['novelExtraGroups'] as Map<String, dynamic>?;
       if (neg != null) {
         for (final entry in neg.entries) {
@@ -1127,6 +1226,12 @@ class AioAppState extends ChangeNotifier {
       if (cc != null) {
         _vaultComicCollections.addAll(
           cc.whereType<Map<String, dynamic>>().map(ComicCollection.fromJson),
+        );
+      }
+      final cbundles = map['comicBundles'] as List<dynamic>?;
+      if (cbundles != null) {
+        _vaultComicBundles.addAll(
+          cbundles.whereType<Map<String, dynamic>>().map(ShelfBundle.fromJson),
         );
       }
       final ceg = map['comicExtraGroups'] as Map<String, dynamic>?;
@@ -1213,6 +1318,7 @@ class AioAppState extends ChangeNotifier {
         ),
         'novelCollections':
             _vaultNovelCollections.map((c) => c.toJson()).toList(),
+        'novelBundles': _vaultNovelBundles.map((b) => b.toJson()).toList(),
         'novelExtraGroups': _vaultNovelExtraGroups.map(
           (k, v) => MapEntry(k, v.map((g) => g.toJson()).toList()),
         ),
@@ -1226,6 +1332,7 @@ class AioAppState extends ChangeNotifier {
             _vaultComicProgress.map((k, v) => MapEntry(k, v.toJson())),
         'comicCollections':
             _vaultComicCollections.map((c) => c.toJson()).toList(),
+        'comicBundles': _vaultComicBundles.map((b) => b.toJson()).toList(),
         'comicExtraGroups': _vaultComicExtraGroups.map(
           (k, v) => MapEntry(k, v.map((g) => g.toJson()).toList()),
         ),
@@ -1537,10 +1644,30 @@ class AioAppState extends ChangeNotifier {
       if (category == 'novel') {
         _vaultNovelExtraGroups.remove(itemId);
         _vaultNovelExtraProgress.remove(itemId);
+        for (var i = 0; i < _vaultNovelBundles.length; i++) {
+          if (_vaultNovelBundles[i].itemIds.contains(itemId)) {
+            final nextIds =
+                _vaultNovelBundles[i].itemIds.where((e) => e != itemId).toList();
+            _vaultNovelBundles[i] = _vaultNovelBundles[i].copyWith(
+              itemIds: nextIds,
+              clearCoverItemId: _vaultNovelBundles[i].coverItemId == itemId,
+            );
+          }
+        }
         await _saveVaultStateToDisk();
       } else if (category == 'comic') {
         _vaultComicExtraGroups.remove(itemId);
         _vaultComicExtraProgress.remove(itemId);
+        for (var i = 0; i < _vaultComicBundles.length; i++) {
+          if (_vaultComicBundles[i].itemIds.contains(itemId)) {
+            final nextIds =
+                _vaultComicBundles[i].itemIds.where((e) => e != itemId).toList();
+            _vaultComicBundles[i] = _vaultComicBundles[i].copyWith(
+              itemIds: nextIds,
+              clearCoverItemId: _vaultComicBundles[i].coverItemId == itemId,
+            );
+          }
+        }
         await _saveVaultStateToDisk();
       }
       await refreshVaultLibrary();
@@ -1642,8 +1769,12 @@ class AioAppState extends ChangeNotifier {
       _globalUpdatedAtMs = (map['globalUpdatedAtMs'] as num?)?.toInt() ?? 0;
       _novelCollectionsUpdatedAtMs =
           (map['novelCollectionsUpdatedAtMs'] as num?)?.toInt() ?? 0;
+      _novelBundlesUpdatedAtMs =
+          (map['novelBundlesUpdatedAtMs'] as num?)?.toInt() ?? 0;
       _comicCollectionsUpdatedAtMs =
           (map['comicCollectionsUpdatedAtMs'] as num?)?.toInt() ?? 0;
+      _comicBundlesUpdatedAtMs =
+          (map['comicBundlesUpdatedAtMs'] as num?)?.toInt() ?? 0;
       _comicOverridesUpdatedAtMs =
           (map['comicOverridesUpdatedAtMs'] as num?)?.toInt() ?? 0;
       _playlistsUpdatedAtMs = (map['playlistsUpdatedAtMs'] as num?)?.toInt() ?? 0;
@@ -1681,6 +1812,12 @@ class AioAppState extends ChangeNotifier {
           nc
               .whereType<Map<String, dynamic>>()
               .map(NovelCollection.fromJson),
+        );
+      }
+      final nBundles = map['novelBundles'] as List<dynamic>?;
+      if (nBundles != null) {
+        _pubNovelBundles.addAll(
+          nBundles.whereType<Map<String, dynamic>>().map(ShelfBundle.fromJson),
         );
       }
       final neg = map['novelExtraGroups'] as Map<String, dynamic>?;
@@ -1730,6 +1867,12 @@ class AioAppState extends ChangeNotifier {
           cc
               .whereType<Map<String, dynamic>>()
               .map(ComicCollection.fromJson),
+        );
+      }
+      final cBundles = map['comicBundles'] as List<dynamic>?;
+      if (cBundles != null) {
+        _pubComicBundles.addAll(
+          cBundles.whereType<Map<String, dynamic>>().map(ShelfBundle.fromJson),
         );
       }
       final ceg = map['comicExtraGroups'] as Map<String, dynamic>?;
@@ -2015,7 +2158,9 @@ class AioAppState extends ChangeNotifier {
       'global': global.toJson(),
       'globalUpdatedAtMs': _globalUpdatedAtMs,
       'novelCollectionsUpdatedAtMs': _novelCollectionsUpdatedAtMs,
+      'novelBundlesUpdatedAtMs': _novelBundlesUpdatedAtMs,
       'comicCollectionsUpdatedAtMs': _comicCollectionsUpdatedAtMs,
+      'comicBundlesUpdatedAtMs': _comicBundlesUpdatedAtMs,
       'comicOverridesUpdatedAtMs': _comicOverridesUpdatedAtMs,
       'playlistsUpdatedAtMs': _playlistsUpdatedAtMs,
       'favoritesUpdatedAtMs': _favoritesUpdatedAtMs,
@@ -2028,6 +2173,7 @@ class AioAppState extends ChangeNotifier {
       ),
       'novelBookmarksUpdatedAtMs': _pubNovelBookmarksUpdatedAtMs,
       'novelCollections': _pubNovelCollections.map((c) => c.toJson()).toList(),
+      'novelBundles': _pubNovelBundles.map((b) => b.toJson()).toList(),
       'novelExtraGroups': _pubNovelExtraGroups.map(
         (k, v) => MapEntry(k, v.map((g) => g.toJson()).toList()),
       ),
@@ -2040,6 +2186,7 @@ class AioAppState extends ChangeNotifier {
       ),
       'comicProgress': _pubComicProgress.map((k, v) => MapEntry(k, v.toJson())),
       'comicCollections': _pubComicCollections.map((c) => c.toJson()).toList(),
+      'comicBundles': _pubComicBundles.map((b) => b.toJson()).toList(),
       'comicExtraGroups': _pubComicExtraGroups.map(
         (k, v) => MapEntry(k, v.map((g) => g.toJson()).toList()),
       ),
@@ -2077,7 +2224,9 @@ class AioAppState extends ChangeNotifier {
       'global': global.toJson(),
       'globalUpdatedAtMs': _globalUpdatedAtMs,
       'novelCollectionsUpdatedAtMs': _novelCollectionsUpdatedAtMs,
+      'novelBundlesUpdatedAtMs': _novelBundlesUpdatedAtMs,
       'comicCollectionsUpdatedAtMs': _comicCollectionsUpdatedAtMs,
+      'comicBundlesUpdatedAtMs': _comicBundlesUpdatedAtMs,
       'comicOverridesUpdatedAtMs': _comicOverridesUpdatedAtMs,
       'playlistsUpdatedAtMs': _playlistsUpdatedAtMs,
       'favoritesUpdatedAtMs': _favoritesUpdatedAtMs,
@@ -2089,6 +2238,7 @@ class AioAppState extends ChangeNotifier {
       ),
       'novelBookmarksUpdatedAtMs': _pubNovelBookmarksUpdatedAtMs,
       'novelCollections': _pubNovelCollections.map((c) => c.toJson()).toList(),
+      'novelBundles': _pubNovelBundles.map((b) => b.toJson()).toList(),
       'novelExtraGroups': _pubNovelExtraGroups.map(
         (k, v) => MapEntry(k, v.map((g) => g.toJson()).toList()),
       ),
@@ -2101,6 +2251,7 @@ class AioAppState extends ChangeNotifier {
       ),
       'comicProgress': _pubComicProgress.map((k, v) => MapEntry(k, v.toJson())),
       'comicCollections': _pubComicCollections.map((c) => c.toJson()).toList(),
+      'comicBundles': _pubComicBundles.map((b) => b.toJson()).toList(),
       'comicExtraGroups': _pubComicExtraGroups.map(
         (k, v) => MapEntry(k, v.map((g) => g.toJson()).toList()),
       ),
@@ -2192,6 +2343,17 @@ class AioAppState extends ChangeNotifier {
         _novelCollectionsUpdatedAtMs = rNcTs;
       }
 
+      final rNbTs = (map['novelBundlesUpdatedAtMs'] as num?)?.toInt() ?? 0;
+      final rNb = map['novelBundles'] as List<dynamic>?;
+      if (rNb != null && rNbTs >= _novelBundlesUpdatedAtMs) {
+        _pubNovelBundles
+          ..clear()
+          ..addAll(
+            rNb.whereType<Map<String, dynamic>>().map(ShelfBundle.fromJson),
+          );
+        _novelBundlesUpdatedAtMs = rNbTs;
+      }
+
       final rNeg = map['novelExtraGroups'] as Map<String, dynamic>?;
       final rNegTs = map['novelExtrasUpdatedAtMs'] as Map<String, dynamic>?;
       if (rNeg != null) {
@@ -2256,6 +2418,17 @@ class AioAppState extends ChangeNotifier {
                 .map(ComicCollection.fromJson),
           );
         _comicCollectionsUpdatedAtMs = rCcTs;
+      }
+
+      final rCbTs = (map['comicBundlesUpdatedAtMs'] as num?)?.toInt() ?? 0;
+      final rCb = map['comicBundles'] as List<dynamic>?;
+      if (rCb != null && rCbTs >= _comicBundlesUpdatedAtMs) {
+        _pubComicBundles
+          ..clear()
+          ..addAll(
+            rCb.whereType<Map<String, dynamic>>().map(ShelfBundle.fromJson),
+          );
+        _comicBundlesUpdatedAtMs = rCbTs;
       }
 
       final rCeg = map['comicExtraGroups'] as Map<String, dynamic>?;
@@ -3301,6 +3474,264 @@ class AioAppState extends ChangeNotifier {
     }
     notifyListeners();
     await _persistActiveState();
+  }
+
+  // --- Shelf Bundles / 合集 (Exclusive 1-to-many stacks, Cloud-Synced & Vault-Isolated) ---
+
+  List<ShelfBundle> shelfBundles({required bool isComic}) =>
+      isComic ? comicBundles : novelBundles;
+
+  ShelfBundle? bundleForItem(String itemId, {required bool isComic}) {
+    for (final b in shelfBundles(isComic: isComic)) {
+      if (b.itemIds.contains(itemId)) return b;
+    }
+    return null;
+  }
+
+  ShelfBundle? bundleForNovel(String novelId) =>
+      bundleForItem(novelId, isComic: false);
+
+  ShelfBundle? bundleForComic(String seriesId) =>
+      bundleForItem(seriesId, isComic: true);
+
+  ShelfBundle? shelfBundleById(String bundleId, {required bool isComic}) {
+    for (final b in shelfBundles(isComic: isComic)) {
+      if (b.id == bundleId) return b;
+    }
+    return null;
+  }
+
+  void _touchBundlesTimestamp({required bool isComic, required int now}) {
+    if (isVaultUnlocked) return;
+    if (isComic) {
+      _comicBundlesUpdatedAtMs = now;
+    } else {
+      _novelBundlesUpdatedAtMs = now;
+    }
+  }
+
+  Future<ShelfBundle> createShelfBundle({
+    required bool isComic,
+    required String name,
+    String description = '',
+    Iterable<String> itemIds = const [],
+  }) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final cleanName = name.trim().isEmpty ? '未命名合集' : name.trim();
+    final uniqueIds = <String>[];
+    final seen = <String>{};
+    for (final raw in itemIds) {
+      if (raw.isNotEmpty && seen.add(raw)) {
+        uniqueIds.add(raw);
+      }
+    }
+    final list = shelfBundles(isComic: isComic);
+    // Enforce 1-to-many exclusivity: detach claimed items from any previous bundle
+    if (seen.isNotEmpty) {
+      for (var i = 0; i < list.length; i++) {
+        final b = list[i];
+        if (b.itemIds.any(seen.contains)) {
+          final remaining = b.itemIds.where((id) => !seen.contains(id)).toList();
+          list[i] = b.copyWith(
+            itemIds: remaining,
+            clearCoverItemId: b.coverItemId != null && seen.contains(b.coverItemId),
+            updatedAtMs: now,
+          );
+        }
+      }
+    }
+    final prefix = isComic ? 'cb' : 'nb';
+    final bundle = ShelfBundle(
+      id: '${prefix}_${now}_${list.length}',
+      name: cleanName,
+      description: description.trim(),
+      itemIds: uniqueIds,
+      coverSeed: now & 0x7fffffff,
+      createdAtMs: now,
+      updatedAtMs: now,
+    );
+    list.add(bundle);
+    _touchBundlesTimestamp(isComic: isComic, now: now);
+    notifyListeners();
+    await _persistActiveState();
+    return bundle;
+  }
+
+  Future<void> updateShelfBundle({
+    required bool isComic,
+    required String bundleId,
+    String? name,
+    String? description,
+    String? coverItemId,
+    bool clearCoverItemId = false,
+    int? coverSeed,
+  }) async {
+    final list = shelfBundles(isComic: isComic);
+    final idx = list.indexWhere((b) => b.id == bundleId);
+    if (idx < 0) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final cur = list[idx];
+    final nextName =
+        name != null && name.trim().isNotEmpty ? name.trim() : cur.name;
+    final nextDesc = description != null ? description.trim() : cur.description;
+    list[idx] = cur.copyWith(
+      name: nextName,
+      description: nextDesc,
+      coverItemId: coverItemId,
+      clearCoverItemId: clearCoverItemId,
+      coverSeed: coverSeed,
+      updatedAtMs: now,
+    );
+    _touchBundlesTimestamp(isComic: isComic, now: now);
+    notifyListeners();
+    await _persistActiveState();
+  }
+
+  Future<void> shuffleShelfBundleCover({
+    required bool isComic,
+    required String bundleId,
+  }) async {
+    final cur = shelfBundleById(bundleId, isComic: isComic);
+    if (cur == null) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final nextSeed = (cur.coverSeed * 1664525 + 1013904223 + (now & 0xffff)) &
+        0x7fffffff;
+    await updateShelfBundle(
+      isComic: isComic,
+      bundleId: bundleId,
+      clearCoverItemId: true,
+      coverSeed: nextSeed == cur.coverSeed ? nextSeed + 1 : nextSeed,
+    );
+  }
+
+  Future<void> setShelfBundleItems({
+    required bool isComic,
+    required String bundleId,
+    required Iterable<String> itemIds,
+  }) async {
+    final list = shelfBundles(isComic: isComic);
+    final idx = list.indexWhere((b) => b.id == bundleId);
+    if (idx < 0) return;
+    final uniqueIds = <String>[];
+    final claimed = <String>{};
+    for (final raw in itemIds) {
+      if (raw.isNotEmpty && claimed.add(raw)) {
+        uniqueIds.add(raw);
+      }
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    for (var i = 0; i < list.length; i++) {
+      final b = list[i];
+      if (i == idx) {
+        final keepCover =
+            b.coverItemId != null && claimed.contains(b.coverItemId);
+        list[i] = b.copyWith(
+          itemIds: uniqueIds,
+          clearCoverItemId: !keepCover,
+          updatedAtMs: now,
+        );
+      } else if (b.itemIds.any(claimed.contains)) {
+        final remaining =
+            b.itemIds.where((id) => !claimed.contains(id)).toList();
+        list[i] = b.copyWith(
+          itemIds: remaining,
+          clearCoverItemId:
+              b.coverItemId != null && claimed.contains(b.coverItemId),
+          updatedAtMs: now,
+        );
+      }
+    }
+    _touchBundlesTimestamp(isComic: isComic, now: now);
+    notifyListeners();
+    await _persistActiveState();
+  }
+
+  Future<void> addItemToShelfBundle({
+    required bool isComic,
+    required String bundleId,
+    required String itemId,
+  }) async {
+    final target = shelfBundleById(bundleId, isComic: isComic);
+    if (target == null || itemId.isEmpty) return;
+    if (target.itemIds.contains(itemId)) return;
+    await setShelfBundleItems(
+      isComic: isComic,
+      bundleId: bundleId,
+      itemIds: [...target.itemIds, itemId],
+    );
+  }
+
+  Future<void> removeItemFromShelfBundle({
+    required bool isComic,
+    required String itemId,
+  }) async {
+    final list = shelfBundles(isComic: isComic);
+    var changed = false;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    for (var i = 0; i < list.length; i++) {
+      final b = list[i];
+      if (b.itemIds.contains(itemId)) {
+        final remaining = b.itemIds.where((id) => id != itemId).toList();
+        list[i] = b.copyWith(
+          itemIds: remaining,
+          clearCoverItemId: b.coverItemId == itemId,
+          updatedAtMs: now,
+        );
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    _touchBundlesTimestamp(isComic: isComic, now: now);
+    notifyListeners();
+    await _persistActiveState();
+  }
+
+  Future<void> dissolveShelfBundle({
+    required bool isComic,
+    required String bundleId,
+  }) async {
+    final list = shelfBundles(isComic: isComic);
+    final before = list.length;
+    list.removeWhere((b) => b.id == bundleId);
+    if (list.length == before) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _touchBundlesTimestamp(isComic: isComic, now: now);
+    notifyListeners();
+    await _persistActiveState();
+  }
+
+  int latestComicBundleActivityMs(ShelfBundle bundle, List<ComicSeries> members) {
+    int latest = 0;
+    for (final s in members) {
+      final t = latestComicActivityMs(s.id);
+      if (t > latest) latest = t;
+    }
+    return latest;
+  }
+
+  int latestComicBundleModifiedMs(ShelfBundle bundle, List<ComicSeries> members) {
+    int latest = bundle.updatedAtMs > 0 ? bundle.updatedAtMs : bundle.createdAtMs;
+    for (final s in members) {
+      if (s.modifiedMs > latest) latest = s.modifiedMs;
+    }
+    return latest;
+  }
+
+  int latestNovelBundleActivityMs(ShelfBundle bundle, List<NovelItem> members) {
+    int latest = 0;
+    for (final n in members) {
+      final t = latestNovelActivityMs(n.id);
+      if (t > latest) latest = t;
+    }
+    return latest;
+  }
+
+  int latestNovelBundleModifiedMs(ShelfBundle bundle, List<NovelItem> members) {
+    int latest = bundle.updatedAtMs > 0 ? bundle.updatedAtMs : bundle.createdAtMs;
+    for (final n in members) {
+      if (n.modifiedMs > latest) latest = n.modifiedMs;
+    }
+    return latest;
   }
 
   // --- Comic Progress & Per-Series Reading Overrides ---

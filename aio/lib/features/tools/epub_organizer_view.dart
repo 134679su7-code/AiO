@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/utils/chapter_title_formatter.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
+import 'package:aio/core/widgets/shelf_bundle_ui.dart';
 import 'package:aio/features/novel/novel_session_cache.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
@@ -151,6 +152,7 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
 
   _EpubOutputMode _outputMode = _EpubOutputMode.library;
   String? _exportDir;
+  String? _targetBundleId;
   bool _deleteSourceAfterImport = false;
 
   Timer? _debounce;
@@ -1048,6 +1050,7 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
       _EpubOutputMode.both => isVault ? 'vault_and_export' : 'library_and_export',
     };
 
+    final beforeIds = widget.appState.novels.map((n) => n.id).toSet();
     setState(() => _building = true);
     try {
       final EpubBuildResult result;
@@ -1142,6 +1145,45 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
         await widget.appState.scanLibrary(silent: true);
       }
 
+      String? assignedBundleName;
+      if (needsLibrary &&
+          _targetBundleId != null &&
+          _targetBundleId!.isNotEmpty) {
+        final targetBundle = widget.appState.shelfBundleById(
+          _targetBundleId!,
+          isComic: false,
+        );
+        if (targetBundle != null) {
+          final afterNovels = widget.appState.novels;
+          NovelItem? imported;
+          final newlyAdded =
+              afterNovels.where((n) => !beforeIds.contains(n.id)).toList();
+          if (newlyAdded.length == 1) {
+            imported = newlyAdded.first;
+          } else {
+            final normOutputs = result.outputPaths
+                .map((p) => p.replaceAll('\\', '/').toLowerCase())
+                .toList();
+            for (final n in afterNovels) {
+              final absNorm = n.absPath.replaceAll('\\', '/').toLowerCase();
+              if (normOutputs.any((o) => o == absNorm)) {
+                imported = n;
+                break;
+              }
+            }
+            imported ??= newlyAdded.isNotEmpty ? newlyAdded.first : null;
+          }
+          if (imported != null) {
+            await widget.appState.addItemToShelfBundle(
+              isComic: false,
+              bundleId: targetBundle.id,
+              itemId: imported.id,
+            );
+            assignedBundleName = targetBundle.name;
+          }
+        }
+      }
+
       if (!isPaste &&
           _deleteSourceAfterImport &&
           needsLibrary &&
@@ -1160,6 +1202,7 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
         result,
         importedOrUpdatedInLibrary: needsLibrary || needsOverwrite,
         wasOverwrite: needsOverwrite,
+        assignedBundleName: assignedBundleName,
       );
     } catch (e) {
       if (!mounted) return;
@@ -1172,6 +1215,7 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
     EpubBuildResult result, {
     required bool importedOrUpdatedInLibrary,
     required bool wasOverwrite,
+    String? assignedBundleName,
   }) async {
     final destLabel = wasOverwrite
         ? (result.importedToVault ? '已覆盖更新隐私空间原书' : '已覆盖更新原 EPUB 文件')
@@ -1197,6 +1241,17 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
             Text(
               '$destLabel · 共 ${result.chapterCount} 章 · ${_fmtBytes(result.sizeBytes.toInt())}',
             ),
+            if (assignedBundleName != null) ...[
+              const SizedBox(height: 6),
+              Text(
+                '已自动收入合集「$assignedBundleName」',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: Theme.of(ctx).colorScheme.primary,
+                ),
+              ),
+            ],
             if (result.outputPaths.isNotEmpty) ...[
               const SizedBox(height: 10),
               for (final p in result.outputPaths)
@@ -1933,6 +1988,15 @@ class EpubOrganizerViewState extends State<EpubOrganizerView> {
                       ],
                     ),
                   ],
+                  if (_outputMode == _EpubOutputMode.library ||
+                      _outputMode == _EpubOutputMode.both)
+                    OrganizerBundlePicker(
+                      appState: widget.appState,
+                      isComic: false,
+                      selectedBundleId: _targetBundleId,
+                      enabled: !_building,
+                      onChanged: (v) => setState(() => _targetBundleId = v),
+                    ),
                   if (!isPasteMode &&
                       _sourceNovel != null &&
                       _outputMode != _EpubOutputMode.exportOnly) ...[

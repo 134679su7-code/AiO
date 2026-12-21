@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/utils/chapter_title_formatter.dart';
 import 'package:aio/core/widgets/aio_toast.dart';
+import 'package:aio/core/widgets/shelf_bundle_ui.dart';
 import 'package:aio/src/rust/api/media.dart' as rust;
 import 'package:aio/src/rust/api/models.dart';
 
@@ -107,6 +108,7 @@ class ComicOrganizerViewState extends State<ComicOrganizerView> {
 
   _ComicOutputMode _outputMode = _ComicOutputMode.library;
   String? _exportDir;
+  String? _targetBundleId;
 
   bool get _isDesktop => Platform.isWindows;
   bool get _isEditingExistingSeries =>
@@ -675,13 +677,16 @@ class ComicOrganizerViewState extends State<ComicOrganizerView> {
       _ComicOutputMode.both => isVault ? 'vault_and_export' : 'library_and_export',
     };
 
+    final beforeIds = widget.appState.comics.map((c) => c.id).toSet();
+    final desiredTitle = _titleCtrl.text.trim().isEmpty
+        ? '未命名漫画'
+        : _titleCtrl.text.trim();
+
     setState(() => _building = true);
     try {
       final result = await rust.buildComicCbzSeries(
         request: ComicBuildRequest(
-          seriesTitle: _titleCtrl.text.trim().isEmpty
-              ? '未命名漫画'
-              : _titleCtrl.text.trim(),
+          seriesTitle: desiredTitle,
           author: _authorCtrl.text.trim(),
           description: _descCtrl.text.trim(),
           tags: _parseTags(_tagsCtrl.text),
@@ -721,12 +726,59 @@ class ComicOrganizerViewState extends State<ComicOrganizerView> {
         await widget.appState.scanLibrary(silent: true);
       }
 
+      String? assignedBundleName;
+      if (needsLibrary &&
+          _targetBundleId != null &&
+          _targetBundleId!.isNotEmpty) {
+        final targetBundle = widget.appState.shelfBundleById(
+          _targetBundleId!,
+          isComic: true,
+        );
+        if (targetBundle != null) {
+          final afterComics = widget.appState.comics;
+          ComicSeries? imported;
+          final newlyAdded =
+              afterComics.where((c) => !beforeIds.contains(c.id)).toList();
+          if (newlyAdded.length == 1) {
+            imported = newlyAdded.first;
+          } else {
+            final normOutputs = result.outputPaths
+                .map((p) => p.replaceAll('\\', '/').toLowerCase())
+                .toList();
+            final rootNorm = widget.appState.resolvedLibraryRootPath
+                .replaceAll('\\', '/')
+                .toLowerCase();
+            for (final c in afterComics) {
+              final absRel = '$rootNorm/${c.relPath.replaceAll('\\', '/').toLowerCase()}';
+              if (normOutputs.any((o) => o == absRel)) {
+                imported = c;
+                break;
+              }
+            }
+            imported ??= newlyAdded.isNotEmpty
+                ? newlyAdded.first
+                : afterComics
+                    .where((c) => c.title == desiredTitle)
+                    .lastOrNull;
+          }
+          if (imported != null) {
+            await widget.appState.addItemToShelfBundle(
+              isComic: true,
+              bundleId: targetBundle.id,
+              itemId: imported.id,
+            );
+            assignedBundleName = targetBundle.name;
+          }
+        }
+      }
+
       if (!mounted) return;
       setState(() => _building = false);
       await _showSuccessDialog(
         result,
         importedOrUpdatedInLibrary: needsLibrary || needsOverwrite,
         wasOverwrite: needsOverwrite,
+        assignedBundleName: assignedBundleName,
       );
     } catch (e) {
       if (!mounted) return;
@@ -739,6 +791,7 @@ class ComicOrganizerViewState extends State<ComicOrganizerView> {
     ComicBuildResult result, {
     required bool importedOrUpdatedInLibrary,
     required bool wasOverwrite,
+    String? assignedBundleName,
   }) async {
     final destLabel = wasOverwrite
         ? (result.importedToVault ? '已覆盖更新隐私空间原漫画' : '已覆盖更新原漫画目录')
@@ -764,6 +817,17 @@ class ComicOrganizerViewState extends State<ComicOrganizerView> {
             Text(
               '$destLabel · ${result.chapterCount} 话 · ${result.totalPages} 页 · ${_fmtBytes(result.totalSizeBytes.toInt())}',
             ),
+            if (assignedBundleName != null) ...[
+              const SizedBox(height: 6),
+              Text(
+                '已自动收入合集「$assignedBundleName」',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: Theme.of(ctx).colorScheme.primary,
+                ),
+              ),
+            ],
             if (result.outputPaths.isNotEmpty) ...[
               const SizedBox(height: 10),
               for (final p in result.outputPaths)
@@ -1460,6 +1524,15 @@ class ComicOrganizerViewState extends State<ComicOrganizerView> {
                       ],
                     ),
                   ],
+                  if (_outputMode == _ComicOutputMode.library ||
+                      _outputMode == _ComicOutputMode.both)
+                    OrganizerBundlePicker(
+                      appState: widget.appState,
+                      isComic: true,
+                      selectedBundleId: _targetBundleId,
+                      enabled: !_building,
+                      onChanged: (v) => setState(() => _targetBundleId = v),
+                    ),
                 ],
               ),
             ),
