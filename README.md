@@ -37,17 +37,42 @@
   - 客户端 `XChaCha20-Poly1305` 零知识加密 + `iroh` QUIC TLS 1.3 P2P 打洞直连（自托管中继自动兜底）；
   - 跨设备秒传文本、图片与文件（支持像微信一样直接从互传列表把文件拖出到桌面），以及局域网/公网快速重连与内置更新加速代理。
 
-### 自托管私人协调服与中继服
+### 自托管私人协调服与中继服（支持 `linux/amd64` 与 `linux/arm64`）
 
-部署配置见 [`server/deploy/docker-compose.yml`](server/deploy/docker-compose.yml) 与 [`server/deploy/relay.toml`](server/deploy/relay.toml)：
+支持裸 IP 直接运行，无需域名与商业证书。在已安装 Docker 的 Linux 服务器上执行一行脚本即可完成配置下载、自签名打洞证书生成与容器启动：
 
 ```bash
-# 在你的服务器 /opt/aio 目录下执行：
+curl -fsSL https://raw.githubusercontent.com/134679su7-code/AiO/main/server/deploy/install.sh | bash
+```
+
+<details>
+<summary>或手动分步部署（不运行脚本）</summary>
+
+```bash
+mkdir -p /opt/aio/data /opt/aio/relay && cd /opt/aio
+curl -fsSL https://raw.githubusercontent.com/134679su7-code/AiO/main/server/deploy/docker-compose.yml -o docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/134679su7-code/AiO/main/server/deploy/relay.toml -o relay/config.toml
+openssl req -x509 -newkey rsa:2048 -nodes -keyout relay/qad.key -out relay/qad.crt -days 3650 -subj "/CN=aio-relay"
+chmod 600 relay/qad.key && chmod 644 relay/qad.crt
 docker compose pull && docker compose up -d
 ```
 
-- 协调服务 API & 更新加速代理：端口 `18443`
-- `iroh-relay` 加密中继服务：端口 `18444`
+</details>
+
+**需要放行的云服务器安全组 / 防火墙端口：**
+
+| 端口 | 协议 | 用途 |
+| --- | --- | --- |
+| `18443` | TCP | 协调服务 API、状态信令与 GitHub Release 更新加速代理 |
+| `18444` | TCP | `iroh-relay` 加密中继服务（P2P 无法直连时自动兜底） |
+| `7842` | UDP | QUIC 地址发现（QAD），用于跨公网 P2P NAT 打洞直连 |
+
+**客户端连接方式：**
+
+1. **第一台设备**：打开 AiO → `设置` → `连接服务器`，仅填写 `IP:18443`（中继地址与主密钥留空即可自动推导/生成）；
+2. **其他设备**：直接扫码或粘贴第一台设备生成的 `aio://pair?...` 配对码一键加入。
+
+配置文件参考：[`server/deploy/install.sh`](server/deploy/install.sh)、[`server/deploy/docker-compose.yml`](server/deploy/docker-compose.yml)、[`server/deploy/relay.toml`](server/deploy/relay.toml)。
 
 ---
 
@@ -68,17 +93,42 @@ docker compose pull && docker compose up -d
   - 100% offline out of the box (no hardcoded servers); 1-tap `aio://pair?...` pairing.
   - Zero-knowledge client-side `XChaCha20-Poly1305` encryption + `iroh` QUIC TLS 1.3 P2P hole-punching with self-hosted relay fallback, non-blocking instant startup/reconnect, metered Wi-Fi guard, drag-out Quick Drop file sharing, and self-hosted GitHub Release update proxy.
 
-### Self-Hosting Coordinator & Relay
+### Self-Hosting Coordinator & Relay (`linux/amd64` & `linux/arm64`)
 
-See [`server/deploy/docker-compose.yml`](server/deploy/docker-compose.yml) and [`server/deploy/relay.toml`](server/deploy/relay.toml).
+Works directly over a bare IP — no domain name or paid TLS certificate required. On any Linux VPS with Docker installed, run:
 
 ```bash
-# On your VPS inside /opt/aio:
+curl -fsSL https://raw.githubusercontent.com/134679su7-code/AiO/main/server/deploy/install.sh | bash
+```
+
+<details>
+<summary>Or deploy manually without running the script</summary>
+
+```bash
+mkdir -p /opt/aio/data /opt/aio/relay && cd /opt/aio
+curl -fsSL https://raw.githubusercontent.com/134679su7-code/AiO/main/server/deploy/docker-compose.yml -o docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/134679su7-code/AiO/main/server/deploy/relay.toml -o relay/config.toml
+openssl req -x509 -newkey rsa:2048 -nodes -keyout relay/qad.key -out relay/qad.crt -days 3650 -subj "/CN=aio-relay"
+chmod 600 relay/qad.key && chmod 644 relay/qad.crt
 docker compose pull && docker compose up -d
 ```
 
-- Coordinator API & Update Proxy: port `18443`
-- `iroh-relay` encrypted relay: port `18444`
+</details>
+
+**Firewall / Security Group Ports:**
+
+| Port | Protocol | Purpose |
+| --- | --- | --- |
+| `18443` | TCP | Coordinator API, signaling & GitHub Release update cache proxy |
+| `18444` | TCP | `iroh-relay` encrypted relay fallback |
+| `7842` | UDP | QUIC Address Discovery (QAD) for P2P NAT hole-punching |
+
+**Connecting Clients:**
+
+1. **First device**: Open AiO → `Settings` → `Connect Server`, enter `IP:18443` (leave Relay URL and Family Key blank to auto-derive `:18444` and generate a 256-bit key).
+2. **Additional devices**: Scan the QR code or paste the `aio://pair?...` pairing link from the first device.
+
+See [`server/deploy/install.sh`](server/deploy/install.sh), [`server/deploy/docker-compose.yml`](server/deploy/docker-compose.yml), and [`server/deploy/relay.toml`](server/deploy/relay.toml).
 
 ---
 
