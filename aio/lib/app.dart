@@ -11,6 +11,7 @@ import 'package:aio/core/widgets/windows_title_bar.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/sync/sync_controller.dart';
 import 'package:aio/features/update/update_controller.dart';
+import 'package:aio/features/vault/vault_ui.dart';
 
 /// Root MaterialApp shell.
 /// Caches [ThemeData] instances and rebuilds ONLY when [themeMode] or [customFontFamily]
@@ -35,10 +36,12 @@ class AioApp extends StatefulWidget {
 }
 
 class _AioAppState extends State<AioApp> with WidgetsBindingObserver {
+  final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
   late ThemeMode _themeMode;
   late String _customFont;
   late ThemeData _lightTheme;
   late ThemeData _darkTheme;
+  bool _vaultUnlocked = false;
   bool _androidPrivacyProtected = false;
   bool _androidAppBackgrounded = false;
 
@@ -58,6 +61,7 @@ class _AioAppState extends State<AioApp> with WidgetsBindingObserver {
     _customFont = widget.appState.device.customFontFamily;
     _lightTheme = AioTheme.light(customFont: _customFont);
     _darkTheme = AioTheme.dark(customFont: _customFont);
+    _vaultUnlocked = widget.appState.isVaultUnlocked;
     _androidPrivacyProtected = _computeAndroidPrivacyProtected();
     WindowChrome.setAndroidSecureFlag(_androidPrivacyProtected);
     widget.appState.addListener(_onAppStateChanged);
@@ -96,17 +100,20 @@ class _AioAppState extends State<AioApp> with WidgetsBindingObserver {
   void _onAppStateChanged() {
     final nextMode = widget.appState.themeMode;
     final nextFont = widget.appState.device.customFontFamily;
+    final nextVaultUnlocked = widget.appState.isVaultUnlocked;
     final nextPrivacy = _computeAndroidPrivacyProtected();
     if (nextPrivacy != _androidPrivacyProtected) {
       WindowChrome.setAndroidSecureFlag(nextPrivacy);
     }
     if (nextMode == _themeMode &&
         nextFont == _customFont &&
+        nextVaultUnlocked == _vaultUnlocked &&
         nextPrivacy == _androidPrivacyProtected) {
       return;
     }
     setState(() {
       _themeMode = nextMode;
+      _vaultUnlocked = nextVaultUnlocked;
       _androidPrivacyProtected = nextPrivacy;
       if (nextFont != _customFont) {
         _customFont = nextFont;
@@ -119,6 +126,7 @@ class _AioAppState extends State<AioApp> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: _navigatorKey,
       title: 'AiO',
       debugShowCheckedModeBanner: false,
       locale: const Locale('zh', 'CN'),
@@ -129,23 +137,31 @@ class _AioAppState extends State<AioApp> with WidgetsBindingObserver {
         final content = child ?? const SizedBox.shrink();
         if (!Platform.isWindows) {
           final showVeil = _androidPrivacyProtected && _androidAppBackgrounded;
+          final showBall = _vaultUnlocked;
           final bg = Theme.of(context).scaffoldBackgroundColor;
           return ColoredBox(
             color: bg,
-            child: showVeil
+            child: (showBall || showVeil)
                 ? Stack(
                     fit: StackFit.expand,
                     children: [
                       content,
-                      // Neutral background privacy veil (zero Vault hints; never auto-locks)
-                      Positioned.fill(
-                        child: ColoredBox(
-                          color: bg,
-                          child: const Center(
-                            child: AioBrandIcon(size: 56),
+                      if (showBall)
+                        VaultFloatingBall(
+                          appState: widget.appState,
+                          music: widget.music,
+                          navigatorKey: _navigatorKey,
+                        ),
+                      // Neutral background privacy veil sits above EVERYTHING including the ball
+                      if (showVeil)
+                        Positioned.fill(
+                          child: ColoredBox(
+                            color: bg,
+                            child: const Center(
+                              child: AioBrandIcon(size: 56),
+                            ),
                           ),
                         ),
-                      ),
                     ],
                   )
                 : content,
@@ -176,6 +192,13 @@ class _AioAppState extends State<AioApp> with WidgetsBindingObserver {
               fit: StackFit.expand,
               children: [
                 MediaQuery(data: paddedMq, child: content),
+                if (_vaultUnlocked)
+                  VaultFloatingBall(
+                    appState: widget.appState,
+                    music: widget.music,
+                    navigatorKey: _navigatorKey,
+                    topBoundaryInset: WindowsTitleBar.kBarHeight,
+                  ),
                 const Positioned(
                   top: 0,
                   left: 0,

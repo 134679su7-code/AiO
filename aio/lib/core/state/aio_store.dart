@@ -272,6 +272,9 @@ class DeviceSettings {
   // Android-only per-device privacy & background keep-alive preferences (never synced)
   final bool vaultPrivacyGuard;
   final bool androidBackgroundKeepAlive;
+  // Per-device normalized free-floating Vault ball position (0..1, never synced)
+  final double vaultBallX;
+  final double vaultBallY;
 
   const DeviceSettings({
     this.deviceId = '',
@@ -309,6 +312,8 @@ class DeviceSettings {
     this.lastAppliedStateRevision = 0,
     this.vaultPrivacyGuard = true,
     this.androidBackgroundKeepAlive = true,
+    this.vaultBallX = 0.92,
+    this.vaultBallY = 0.78,
   });
 
   static final RegExp _autoNamePattern = RegExp(r'^(电脑|手机|平板)\s*\d+$');
@@ -385,6 +390,8 @@ class DeviceSettings {
     int? lastAppliedStateRevision,
     bool? vaultPrivacyGuard,
     bool? androidBackgroundKeepAlive,
+    double? vaultBallX,
+    double? vaultBallY,
   }) {
     return DeviceSettings(
       deviceId: deviceId ?? this.deviceId,
@@ -429,6 +436,8 @@ class DeviceSettings {
       vaultPrivacyGuard: vaultPrivacyGuard ?? this.vaultPrivacyGuard,
       androidBackgroundKeepAlive:
           androidBackgroundKeepAlive ?? this.androidBackgroundKeepAlive,
+      vaultBallX: (vaultBallX ?? this.vaultBallX).clamp(0.0, 1.0).toDouble(),
+      vaultBallY: (vaultBallY ?? this.vaultBallY).clamp(0.0, 1.0).toDouble(),
     );
   }
 
@@ -468,6 +477,8 @@ class DeviceSettings {
         'lastAppliedStateRevision': lastAppliedStateRevision,
         'vaultPrivacyGuard': vaultPrivacyGuard,
         'androidBackgroundKeepAlive': androidBackgroundKeepAlive,
+        'vaultBallX': vaultBallX,
+        'vaultBallY': vaultBallY,
       };
 
   factory DeviceSettings.fromJson(Map<String, dynamic>? json) {
@@ -548,6 +559,12 @@ class DeviceSettings {
       vaultPrivacyGuard: (json['vaultPrivacyGuard'] as bool?) ?? true,
       androidBackgroundKeepAlive:
           (json['androidBackgroundKeepAlive'] as bool?) ?? true,
+      vaultBallX: ((json['vaultBallX'] as num?)?.toDouble() ?? 0.92)
+          .clamp(0.0, 1.0)
+          .toDouble(),
+      vaultBallY: ((json['vaultBallY'] as num?)?.toDouble() ?? 0.78)
+          .clamp(0.0, 1.0)
+          .toDouble(),
     );
   }
 }

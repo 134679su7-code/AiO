@@ -1,6 +1,8 @@
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:aio/core/state/aio_store.dart';
@@ -23,34 +25,310 @@ class VaultPassphraseParser {
   }
 }
 
-/// Persistent top banner displayed ONLY while the Local Encrypted Vault is unlocked.
-/// Clicking 「锁定」 here is the ONLY way to lock/close the Vault.
-class VaultBanner extends StatefulWidget {
+/// Computes boundary-safe satellite center coordinates around [ballCenter] inside [safeRect].
+/// - In the open interior of the viewport, fans satellites symmetrically above the ball
+///   so a user's thumb/hand never obscures them.
+/// - Near any screen edge or corner, automatically rotates the fan toward the open interior
+///   so every satellite remains 100% visible without clipping.
+@visibleForTesting
+List<Offset> computeVaultSatelliteCenters({
+  required Offset ballCenter,
+  required Rect safeRect,
+  required int count,
+  double radius = 74.0,
+  double itemHalfW = 30.0,
+  double itemHalfH = 34.0,
+}) {
+  if (count <= 0) return const [];
+  final clampLeft = safeRect.left + itemHalfW;
+  final clampRight = math.max(clampLeft, safeRect.right - itemHalfW);
+  final clampTop = safeRect.top + itemHalfH;
+  final clampBottom = math.max(clampTop, safeRect.bottom - itemHalfH);
+
+  Offset clampPoint(Offset p) => Offset(
+        p.dx.clamp(clampLeft, clampRight),
+        p.dy.clamp(clampTop, clampBottom),
+      );
+
+  List<Offset> fanAt(double centerAngle, double stepRad) {
+    final start = centerAngle - stepRad * (count - 1) / 2.0;
+    return List<Offset>.generate(count, (i) {
+      final a = start + i * stepRad;
+      return Offset(
+        ballCenter.dx + math.cos(a) * radius,
+        ballCenter.dy + math.sin(a) * radius,
+      );
+    });
+  }
+
+  bool allInside(List<Offset> pts) {
+    for (final p in pts) {
+      if (p.dx < clampLeft ||
+          p.dx > clampRight ||
+          p.dy < clampTop ||
+          p.dy > clampBottom) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  double angleDiff(double a, double b) {
+    var d = (a - b) % (2 * math.pi);
+    if (d > math.pi) d -= 2 * math.pi;
+    if (d < -math.pi) d += 2 * math.pi;
+    return d.abs();
+  }
+
+  // 1. Prefer a clean upward fan (-90 deg) when it fits completely inside safeRect
+  const defaultStep = 56.0 * math.pi / 180.0;
+  final upFan = fanAt(-math.pi / 2.0, defaultStep);
+  if (allInside(upFan)) {
+    return upFan;
+  }
+
+  // 2. Near an edge or corner: search 36 candidate base angles around the ball and pick
+  //    the fully in-bounds arc closest to the inward direction toward viewport center.
+  final inwardAngle = math.atan2(
+    safeRect.center.dy - ballCenter.dy,
+    safeRect.center.dx - ballCenter.dx,
+  );
+  for (final stepDeg in const [54.0, 46.0, 40.0]) {
+    final stepRad = stepDeg * math.pi / 180.0;
+    List<Offset>? best;
+    double bestScore = double.infinity;
+    for (var k = 0; k < 36; k++) {
+      final candAngle = -math.pi + (2 * math.pi * k / 36.0);
+      final pts = fanAt(candAngle, stepRad);
+      if (!allInside(pts)) continue;
+      // Favor inward-facing arcs, with a slight tie-break toward upper half (better thumb visibility)
+      final score = angleDiff(candAngle, inwardAngle) +
+          0.12 * angleDiff(candAngle, -math.pi / 2.0);
+      if (score < bestScore) {
+        bestScore = score;
+        best = pts;
+      }
+    }
+    if (best != null) return best;
+  }
+
+  // 3. Absolute fallback on tiny viewports: fan inward and strictly clamp inside safeRect
+  return fanAt(inwardAngle, 44.0 * math.pi / 180.0).map(clampPoint).toList();
+}
+
+class _VaultSatelliteSpec {
+  final String id;
+  final IconData icon;
+  final String label;
+  final bool highlighted;
+  final VoidCallback onTap;
+
+  const _VaultSatelliteSpec({
+    required this.id,
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.highlighted = false,
+  });
+}
+
+/// Global free-floating Vault control ball displayed ONLY while the Local Encrypted Vault
+/// is unlocked (replaces the legacy top banner so zero vertical chrome is consumed and
+/// instant 1-tap locking works from inside readers, details, and every shelf).
+///
+/// Platform-native ergonomics:
+/// - Free drag anywhere inside the viewport — NEVER auto-snaps to screen edges; persists
+///   normalized `(vaultBallX, vaultBallY)` locally per device.
+/// - Single tap / left-click on the ball: instant 1-tap Vault lock & silent return to public shelf.
+/// - Windows desktop: right-click expands a radial satellite menu right around the ball (no long-press).
+/// - Android mobile/tablet: long-press expands the radial satellite menu around the ball
+///   (including inline privacy guard toggle).
+class VaultFloatingBall extends StatefulWidget {
+  static const double kBallSize = 44.0;
+  static const double kEdgeMargin = 8.0;
+  static const double kSatelliteSize = 42.0;
+
   final AioAppState appState;
   final MusicController music;
+  final GlobalKey<NavigatorState> navigatorKey;
+  final double topBoundaryInset;
+  @visibleForTesting
+  final bool? isDesktopOverride;
+  @visibleForTesting
+  final Future<void> Function()? onQuickLockOverride;
 
-  const VaultBanner({
+  const VaultFloatingBall({
     super.key,
     required this.appState,
     required this.music,
+    required this.navigatorKey,
+    this.topBoundaryInset = 0.0,
+    this.isDesktopOverride,
+    this.onQuickLockOverride,
   });
 
   @override
-  State<VaultBanner> createState() => _VaultBannerState();
+  State<VaultFloatingBall> createState() => _VaultFloatingBallState();
 }
 
-class _VaultBannerState extends State<VaultBanner> {
+class _VaultFloatingBallState extends State<VaultFloatingBall>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _menuAnim;
+  late final Animation<double> _menuScale;
+  late double _xRatio;
+  late double _yRatio;
+  bool _dragging = false;
+  bool _hovered = false;
+  bool _pressed = false;
   bool _busy = false;
+  bool _menuOpen = false;
+  double _dragLeft = 0.0;
+  double _dragTop = 0.0;
+
+  bool get _isDesktop =>
+      widget.isDesktopOverride ??
+      (Platform.isWindows || Platform.isMacOS || Platform.isLinux);
+
+  BuildContext? get _navContext => widget.navigatorKey.currentContext;
+
+  @override
+  void initState() {
+    super.initState();
+    _menuAnim = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 210),
+      reverseDuration: const Duration(milliseconds: 150),
+    );
+    _menuScale = CurvedAnimation(
+      parent: _menuAnim,
+      curve: Curves.easeOutBack,
+      reverseCurve: Curves.easeInCubic,
+    );
+    _xRatio = widget.appState.device.vaultBallX.clamp(0.0, 1.0);
+    _yRatio = widget.appState.device.vaultBallY.clamp(0.0, 1.0);
+    widget.appState.addListener(_syncFromDevice);
+  }
+
+  @override
+  void didUpdateWidget(covariant VaultFloatingBall oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.appState != widget.appState) {
+      oldWidget.appState.removeListener(_syncFromDevice);
+      widget.appState.addListener(_syncFromDevice);
+      _syncFromDevice();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.appState.removeListener(_syncFromDevice);
+    _menuAnim.dispose();
+    super.dispose();
+  }
+
+  void _syncFromDevice() {
+    if (!mounted) return;
+    if (_dragging) return;
+    final nx = widget.appState.device.vaultBallX.clamp(0.0, 1.0);
+    final ny = widget.appState.device.vaultBallY.clamp(0.0, 1.0);
+    if ((nx - _xRatio).abs() > 0.0005 || (ny - _yRatio).abs() > 0.0005) {
+      setState(() {
+        _xRatio = nx;
+        _yRatio = ny;
+      });
+    } else if (_menuOpen) {
+      // Refresh satellite states (e.g. Android privacy guard toggle) immediately
+      setState(() {});
+    }
+  }
+
+  Rect _safeRect(BuildContext context) {
+    final mq = MediaQuery.of(context);
+    final size = mq.size;
+    final pad = mq.padding;
+    final topPad = math.max(pad.top, widget.topBoundaryInset);
+    return Rect.fromLTRB(
+      pad.left + VaultFloatingBall.kEdgeMargin,
+      topPad + VaultFloatingBall.kEdgeMargin,
+      math.max(
+        pad.left + VaultFloatingBall.kEdgeMargin,
+        size.width - pad.right - VaultFloatingBall.kEdgeMargin,
+      ),
+      math.max(
+        topPad + VaultFloatingBall.kEdgeMargin,
+        size.height - pad.bottom - VaultFloatingBall.kEdgeMargin,
+      ),
+    );
+  }
+
+  ({double minX, double maxX, double minY, double maxY}) _playfieldBounds(
+    Rect safe,
+  ) {
+    final minX = safe.left;
+    final maxX = math.max(minX, safe.right - VaultFloatingBall.kBallSize);
+    final minY = safe.top;
+    final maxY = math.max(minY, safe.bottom - VaultFloatingBall.kBallSize);
+    return (minX: minX, maxX: maxX, minY: minY, maxY: maxY);
+  }
+
+  void _openMenu({bool haptic = false}) {
+    if (_busy || _dragging) return;
+    if (_menuOpen) return;
+    if (haptic) {
+      HapticFeedback.mediumImpact();
+    }
+    setState(() => _menuOpen = true);
+    _menuAnim.forward(from: 0.0);
+  }
+
+  void _toggleMenuDesktop() {
+    if (_busy || _dragging) return;
+    if (_menuOpen) {
+      _closeMenu();
+    } else {
+      _openMenu(haptic: false);
+    }
+  }
+
+  void _closeMenu() {
+    if (!_menuOpen) return;
+    setState(() => _menuOpen = false);
+    _menuAnim.reverse();
+  }
+
+  Future<void> _lockNow() async {
+    if (_busy || _dragging) return;
+    if (_menuOpen) {
+      _closeMenu();
+    }
+    if (widget.onQuickLockOverride != null) {
+      await widget.onQuickLockOverride!();
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      if (!_isDesktop) {
+        HapticFeedback.lightImpact();
+      }
+      widget.navigatorKey.currentState?.popUntil((route) => route.isFirst);
+      await widget.appState.lockVault(music: widget.music);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
 
   Future<void> _importDirect() async {
-    if (_busy) return;
+    _closeMenu();
+    final navCtx = _navContext;
+    if (_busy || navCtx == null || !navCtx.mounted) return;
     List<String> paths = const [];
 
-    if (Platform.isWindows) {
+    if (_isDesktop) {
       final mode = await showDialog<String>(
-        context: context,
+        context: navCtx,
         builder: (ctx) => AlertDialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
           title: const Text('直接加密导入隐私空间'),
           content: const Text(
             '选择本地文件或漫画/音乐文件夹，将直接加密写入本机保险柜（不经过公开书库、不参与同步）。\n也可以直接拖拽文件/文件夹到窗口中。',
@@ -109,19 +387,21 @@ class _VaultBannerState extends State<VaultBanner> {
         paths,
         moveFiles: false,
       );
-      if (!mounted) return;
+      final toastCtx = _navContext;
+      if (!mounted || toastCtx == null || !toastCtx.mounted) return;
       final parts = <String>[];
       if (summary.importedNovels > 0) parts.add('${summary.importedNovels} 图书');
       if (summary.importedComics > 0) parts.add('${summary.importedComics} 漫画');
       if (summary.importedMusic > 0) parts.add('${summary.importedMusic} 音乐');
       AioToast.show(
-        context,
+        toastCtx,
         parts.isEmpty ? '未识别到可加密导入的媒体文件' : '已加密导入隐私空间：${parts.join(' · ')}',
         tone: parts.isEmpty ? AioToastTone.warning : AioToastTone.success,
       );
     } catch (e) {
-      if (mounted) {
-        AioToast.show(context, '导入失败：$e', tone: AioToastTone.error);
+      final toastCtx = _navContext;
+      if (mounted && toastCtx != null && toastCtx.mounted) {
+        AioToast.show(toastCtx, '导入失败：$e', tone: AioToastTone.error);
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -129,164 +409,353 @@ class _VaultBannerState extends State<VaultBanner> {
   }
 
   Future<void> _openMoveFromPublic() async {
-    if (_busy) return;
-    await VaultMoveFromPublicSheet.show(context, widget.appState);
+    _closeMenu();
+    final navCtx = _navContext;
+    if (_busy || navCtx == null || !navCtx.mounted) return;
+    await VaultMoveFromPublicSheet.show(navCtx, widget.appState);
   }
 
   Future<void> _toggleAndroidPrivacyGuard() async {
-    if (_busy || !Platform.isAndroid) return;
     final d = widget.appState.device;
     final next = !d.vaultPrivacyGuard;
     await widget.appState.updateDevice(d.copyWith(vaultPrivacyGuard: next));
-    if (!mounted) return;
-    setState(() {});
+    if (mounted) setState(() {});
+    final toastCtx = _navContext;
+    if (!mounted || toastCtx == null || !toastCtx.mounted) return;
     AioToast.show(
-      context,
+      toastCtx,
       next ? '已开启防窥保护（多任务隐身·防截屏）' : '已临时关闭防窥保护（允许系统截屏）',
       icon: next ? Icons.verified_user_rounded : Icons.gpp_maybe_outlined,
-      duration: const Duration(milliseconds: 1900),
+      duration: const Duration(milliseconds: 1800),
     );
   }
 
-  Future<void> _lockNow() async {
-    if (_busy) return;
-    setState(() => _busy = true);
-    try {
-      await widget.appState.lockVault(music: widget.music);
-      if (mounted) {
-        AioToast.show(
-          context,
-          '隐私空间已锁定',
-          icon: Icons.lock_rounded,
-          duration: const Duration(milliseconds: 1600),
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _busy = false);
+  void _handlePanStart(DragStartDetails details) {
+    if (_menuOpen) {
+      _closeMenu();
     }
+    final bounds = _playfieldBounds(_safeRect(context));
+    final curLeft = bounds.minX + (bounds.maxX - bounds.minX) * _xRatio;
+    final curTop = bounds.minY + (bounds.maxY - bounds.minY) * _yRatio;
+    setState(() {
+      _dragging = true;
+      _pressed = false;
+      _dragLeft = curLeft;
+      _dragTop = curTop;
+    });
+  }
+
+  void _handlePanUpdate(DragUpdateDetails details) {
+    if (!_dragging) return;
+    final bounds = _playfieldBounds(_safeRect(context));
+    setState(() {
+      _dragLeft = (_dragLeft + details.delta.dx).clamp(bounds.minX, bounds.maxX);
+      _dragTop = (_dragTop + details.delta.dy).clamp(bounds.minY, bounds.maxY);
+    });
+  }
+
+  void _finishDrag() {
+    if (!_dragging) return;
+    final bounds = _playfieldBounds(_safeRect(context));
+    final spanX = bounds.maxX - bounds.minX;
+    final spanY = bounds.maxY - bounds.minY;
+    final nextX =
+        spanX > 0 ? ((_dragLeft - bounds.minX) / spanX).clamp(0.0, 1.0) : _xRatio;
+    final nextY =
+        spanY > 0 ? ((_dragTop - bounds.minY) / spanY).clamp(0.0, 1.0) : _yRatio;
+    setState(() {
+      _dragging = false;
+      _xRatio = nextX;
+      _yRatio = nextY;
+    });
+    widget.appState.updateDevice(
+      widget.appState.device.copyWith(vaultBallX: nextX, vaultBallY: nextY),
+    );
+  }
+
+  List<_VaultSatelliteSpec> _buildSatellites() {
+    final guardOn = widget.appState.device.vaultPrivacyGuard;
+    return [
+      _VaultSatelliteSpec(
+        id: 'import',
+        icon: Icons.add_circle_outline_rounded,
+        label: '导入',
+        onTap: _importDirect,
+      ),
+      _VaultSatelliteSpec(
+        id: 'move',
+        icon: Icons.drive_file_move_outlined,
+        label: '移入',
+        onTap: _openMoveFromPublic,
+      ),
+      if (!_isDesktop)
+        _VaultSatelliteSpec(
+          id: 'privacy',
+          icon: guardOn
+              ? Icons.verified_user_rounded
+              : Icons.gpp_maybe_outlined,
+          label: guardOn ? '防窥开' : '防窥关',
+          highlighted: guardOn,
+          onTap: _toggleAndroidPrivacyGuard,
+        ),
+    ];
+  }
+
+  Widget _buildSatelliteButton({
+    required _VaultSatelliteSpec spec,
+    required bool isDark,
+    required Color accent,
+    required Color fill,
+    required Color fg,
+  }) {
+    final borderCol = spec.highlighted
+        ? accent.withValues(alpha: 0.85)
+        : (isDark ? Colors.white24 : Colors.black12);
+    final iconCol = spec.highlighted ? accent : fg;
+    final labelBg = isDark
+        ? const Color(0xD81B1814)
+        : const Color(0xEBFFFFFF);
+
+    return Material(
+      color: Colors.transparent,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          InkWell(
+            onTap: spec.onTap,
+            customBorder: const CircleBorder(),
+            child: Ink(
+              width: VaultFloatingBall.kSatelliteSize,
+              height: VaultFloatingBall.kSatelliteSize,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: fill,
+                border: Border.all(color: borderCol, width: 1.15),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: isDark ? 0.38 : 0.14),
+                    blurRadius: 10,
+                    offset: const Offset(0, 3),
+                  ),
+                ],
+              ),
+              child: Center(
+                child: Icon(spec.icon, size: 19, color: iconCol),
+              ),
+            ),
+          ),
+          const SizedBox(height: 3),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+            decoration: BoxDecoration(
+              color: labelBg,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(
+                color: isDark ? Colors.white12 : Colors.black12,
+                width: 0.6,
+              ),
+            ),
+            child: Text(
+              spec.label,
+              maxLines: 1,
+              softWrap: false,
+              style: TextStyle(
+                fontSize: 10.5,
+                height: 1.15,
+                fontWeight: FontWeight.w600,
+                color: spec.highlighted ? accent : fg,
+                decoration: TextDecoration.none,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final isCompact = MediaQuery.sizeOf(context).width < 620;
-    final accent = isDark ? const Color(0xFFFFB340) : const Color(0xFFB25E00);
-    final bg = isDark
-        ? const Color(0xFF231D14)
-        : const Color(0xFFFFF6E8);
+    final safe = _safeRect(context);
+    final bounds = _playfieldBounds(safe);
+    final left = _dragging
+        ? _dragLeft.clamp(bounds.minX, bounds.maxX)
+        : bounds.minX + (bounds.maxX - bounds.minX) * _xRatio;
+    final top = _dragging
+        ? _dragTop.clamp(bounds.minY, bounds.maxY)
+        : bounds.minY + (bounds.maxY - bounds.minY) * _yRatio;
+    final ballCenter = Offset(
+      left + VaultFloatingBall.kBallSize / 2.0,
+      top + VaultFloatingBall.kBallSize / 2.0,
+    );
 
-    return Material(
-      color: bg,
-      child: Container(
-        padding: EdgeInsets.symmetric(
-          horizontal: isCompact ? 12 : 18,
-          vertical: 6,
-        ),
-        decoration: BoxDecoration(
-          border: Border(
-            bottom: BorderSide(
-              color: accent.withValues(alpha: isDark ? 0.28 : 0.22),
-            ),
-          ),
-        ),
-        child: Row(
-          children: [
-            Icon(Icons.lock_open_rounded, size: 17, color: accent),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                isCompact
-                    ? '隐私空间 · 仅本机加密'
-                    : '隐私空间已开启 · 仅本机加密存储，绝不参与多端同步',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                  color: isDark ? const Color(0xFFF6DFB8) : const Color(0xFF6B3900),
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final accent = isDark ? const Color(0xFFFFB340) : const Color(0xFFB25E00);
+    final fill = isDark
+        ? const Color(0xEA241C12)
+        : const Color(0xF5FFF8EC);
+    final satFill = isDark
+        ? const Color(0xF21F1D1A)
+        : const Color(0xF8FFFFFF);
+    final satFg = isDark ? const Color(0xFFF2ECE2) : const Color(0xFF2B2620);
+
+    final active = _dragging || _hovered || _pressed || _busy || _menuOpen;
+    final opacity = active ? 1.0 : 0.72;
+    final scale = _dragging ? 1.07 : (_pressed ? 0.93 : 1.0);
+
+    final satellites = _buildSatellites();
+    final satTargets = computeVaultSatelliteCenters(
+      ballCenter: ballCenter,
+      safeRect: safe,
+      count: satellites.length,
+    );
+
+    return Positioned.fill(
+      child: AnimatedBuilder(
+        animation: _menuAnim,
+        builder: (context, _) {
+          final showSatellites = _menuOpen || _menuAnim.value > 0.001;
+          final rawT = _menuAnim.value.clamp(0.0, 1.0);
+          final springT = _menuScale.value;
+
+          return Stack(
+            clipBehavior: Clip.none,
+            children: [
+              // Transparent outside-tap dismiss layer active ONLY while radial menu is open
+              if (_menuOpen)
+                Positioned.fill(
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.translucent,
+                    onTap: _closeMenu,
+                    onSecondaryTap: _closeMenu,
+                    child: ColoredBox(
+                      color: Colors.black.withValues(
+                        alpha: (isDark ? 0.22 : 0.08) * rawT,
+                      ),
+                    ),
+                  ),
                 ),
-              ),
-            ),
-            if (_busy)
-              Padding(
-                padding: const EdgeInsets.only(right: 10),
-                child: SizedBox(
-                  width: 15,
-                  height: 15,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: accent,
+
+              // Orbiting satellite action buttons radiating smoothly from the ball center
+              if (showSatellites)
+                for (var i = 0; i < satellites.length; i++)
+                  Builder(
+                    builder: (_) {
+                      final target = satTargets[i];
+                      final cx = ballCenter.dx +
+                          (target.dx - ballCenter.dx) * springT;
+                      final cy = ballCenter.dy +
+                          (target.dy - ballCenter.dy) * springT;
+                      const satBoxW = 60.0;
+                      const satBoxH = 62.0;
+                      return Positioned(
+                        left: cx - satBoxW / 2.0,
+                        top: cy - VaultFloatingBall.kSatelliteSize / 2.0,
+                        width: satBoxW,
+                        height: satBoxH,
+                        child: IgnorePointer(
+                          ignoring: !_menuOpen,
+                          child: Opacity(
+                            opacity: rawT,
+                            child: Transform.scale(
+                              scale: (0.45 + 0.55 * springT).clamp(0.0, 1.15),
+                              alignment: Alignment.topCenter,
+                              child: _buildSatelliteButton(
+                                spec: satellites[i],
+                                isDark: isDark,
+                                accent: accent,
+                                fill: satFill,
+                                fg: satFg,
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+
+              // Center floating ball (always above satellites; tap = instant lock)
+              Positioned(
+                left: left,
+                top: top,
+                child: MouseRegion(
+                  cursor: _dragging
+                      ? SystemMouseCursors.grabbing
+                      : SystemMouseCursors.click,
+                  onEnter: (_) => setState(() => _hovered = true),
+                  onExit: (_) => setState(() => _hovered = false),
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTapDown: (_) => setState(() => _pressed = true),
+                    onTapUp: (_) => setState(() => _pressed = false),
+                    onTapCancel: () => setState(() => _pressed = false),
+                    onTap: _lockNow,
+                    onPanStart: _handlePanStart,
+                    onPanUpdate: _handlePanUpdate,
+                    onPanEnd: (_) => _finishDrag(),
+                    onPanCancel: _finishDrag,
+                    onSecondaryTapUp:
+                        _isDesktop ? (_) => _toggleMenuDesktop() : null,
+                    onLongPress:
+                        _isDesktop ? () {} : () => _openMenu(haptic: true),
+                    child: AnimatedOpacity(
+                      duration: const Duration(milliseconds: 160),
+                      opacity: opacity,
+                      child: AnimatedScale(
+                        duration: const Duration(milliseconds: 130),
+                        scale: scale,
+                        child: Container(
+                          width: VaultFloatingBall.kBallSize,
+                          height: VaultFloatingBall.kBallSize,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: fill,
+                            border: Border.all(
+                              color:
+                                  accent.withValues(alpha: active ? 0.90 : 0.52),
+                              width: _menuOpen ? 1.6 : 1.25,
+                            ),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(
+                                  alpha: isDark ? 0.42 : 0.16,
+                                ),
+                                blurRadius: active ? 14 : 9,
+                                offset: const Offset(0, 3),
+                              ),
+                              if (active)
+                                BoxShadow(
+                                  color: accent.withValues(
+                                    alpha: isDark ? 0.30 : 0.22,
+                                  ),
+                                  blurRadius: 14,
+                                  spreadRadius: 0.5,
+                                ),
+                            ],
+                          ),
+                          alignment: Alignment.center,
+                          child: _busy
+                              ? SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: accent,
+                                  ),
+                                )
+                              : Icon(
+                                  Icons.lock_open_rounded,
+                                  size: 19,
+                                  color: accent,
+                                ),
+                        ),
+                      ),
+                    ),
                   ),
                 ),
               ),
-            TextButton.icon(
-              style: TextButton.styleFrom(
-                foregroundColor: scheme.onSurface,
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              ),
-              onPressed: _busy ? null : _importDirect,
-              icon: const Icon(Icons.add_circle_outline_rounded, size: 16),
-              label: Text(isCompact ? '导入' : '直接导入',
-                  style: const TextStyle(fontSize: 12.5)),
-            ),
-            const SizedBox(width: 2),
-            TextButton.icon(
-              style: TextButton.styleFrom(
-                foregroundColor: scheme.onSurface,
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              ),
-              onPressed: _busy ? null : _openMoveFromPublic,
-              icon: const Icon(Icons.drive_file_move_outlined, size: 16),
-              label: Text(isCompact ? '移入' : '从书库移入',
-                  style: const TextStyle(fontSize: 12.5)),
-            ),
-            if (Platform.isAndroid) ...[
-              const SizedBox(width: 2),
-              IconButton(
-                tooltip: widget.appState.device.vaultPrivacyGuard
-                    ? '防窥保护已开启（点此临时关闭）'
-                    : '防窥保护已关闭（点此开启）',
-                visualDensity: VisualDensity.compact,
-                constraints: const BoxConstraints(
-                  minWidth: 32,
-                  minHeight: 32,
-                ),
-                padding: EdgeInsets.zero,
-                onPressed: _busy ? null : _toggleAndroidPrivacyGuard,
-                icon: Icon(
-                  widget.appState.device.vaultPrivacyGuard
-                      ? Icons.verified_user_rounded
-                      : Icons.gpp_maybe_outlined,
-                  size: 18,
-                  color: widget.appState.device.vaultPrivacyGuard
-                      ? accent
-                      : scheme.onSurfaceVariant,
-                ),
-              ),
             ],
-            const SizedBox(width: 6),
-            FilledButton.icon(
-              style: FilledButton.styleFrom(
-                backgroundColor: accent,
-                foregroundColor: isDark ? const Color(0xFF1A1205) : Colors.white,
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(10),
-                ),
-              ),
-              onPressed: _busy ? null : _lockNow,
-              icon: const Icon(Icons.lock_rounded, size: 15),
-              label: const Text(
-                '锁定',
-                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
-              ),
-            ),
-          ],
-        ),
+          );
+        },
       ),
     );
   }

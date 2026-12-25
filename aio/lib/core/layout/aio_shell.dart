@@ -23,7 +23,6 @@ import 'package:aio/features/sync/sync_queue_sheet.dart';
 import 'package:aio/features/sync/sync_ring_button.dart';
 import 'package:aio/features/tools/tools_tab.dart';
 import 'package:aio/features/update/update_controller.dart';
-import 'package:aio/features/vault/vault_ui.dart';
 import 'package:aio/src/rust/api/models.dart';
 import 'package:aio/src/rust/api/sync.dart';
 
@@ -556,16 +555,7 @@ class _AioShellState extends State<AioShell>
           ],
         );
 
-        final mainContent = Column(
-          children: [
-            if (widget.appState.isVaultUnlocked)
-              VaultBanner(
-                appState: widget.appState,
-                music: widget.music,
-              ),
-            Expanded(child: content),
-          ],
-        );
+        final mainContent = content;
 
         final onToolsTab = Platform.isWindows && _tabIndex == _toolsTabIndex;
         final dropInterceptor =
