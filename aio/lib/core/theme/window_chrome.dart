@@ -64,6 +64,7 @@ class WindowChrome {
   static const _androidChannel = MethodChannel('com.aio.media.aio/device_network');
   static String? _lastSignature;
   static bool? _lastMinimizeToTray;
+  static bool? _lastAndroidSecureFlag;
   static bool _immersive = false;
   static bool _initialized = false;
   static _ChromeSpec? _baseSpec;
@@ -539,6 +540,20 @@ class WindowChrome {
       _applySpec(_scopes.last.spec);
     } else if (_baseSpec != null) {
       _applySpec(_baseSpec!);
+    }
+  }
+
+  /// Toggles Android `WindowManager.LayoutParams.FLAG_SECURE` to protect recents
+  /// previews & prevent screenshots while the local Vault is unlocked.
+  /// Strict no-op on Windows and deduplicated across rebuilds.
+  static Future<void> setAndroidSecureFlag(bool enabled) async {
+    if (!Platform.isAndroid) return;
+    if (_lastAndroidSecureFlag == enabled) return;
+    _lastAndroidSecureFlag = enabled;
+    try {
+      await _androidChannel.invokeMethod<void>('setSecureFlag', enabled);
+    } catch (_) {
+      _lastAndroidSecureFlag = null;
     }
   }
 

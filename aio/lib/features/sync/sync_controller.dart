@@ -68,6 +68,8 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
   DateTime? _lastSyncShelfScanAt;
   bool _hasPendingGlobalStatePush = false;
   bool _wasWsConnected = false;
+  String? _lastKeepAliveSig;
+  DateTime? _lastKeepAlivePushAt;
   String? revokedNotice;
   final Set<String> _deletedDropIds = <String>{};
   bool _disposed = false;
@@ -279,6 +281,8 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       _netChannel.setMethodCallHandler((call) async {
         if (call.method == 'networkChanged') {
           await _handleNetworkChanged();
+        } else if (call.method == 'systemWake') {
+          await _handleSystemWake();
         }
       });
     } else if (Platform.isWindows) {
@@ -367,6 +371,99 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _handleSystemWake() async {
+    if (!Platform.isAndroid) return;
+    if (!appState.device.syncEnabled || !appState.device.hasCloudConfig) return;
+    if (!status.running) {
+      await _startEngine();
+      return;
+    }
+    // Only kick network reset when the socket actually dropped during Doze/screen-off;
+    // never disrupt an already healthy WebSocket connection.
+    if (!status.wsConnected) {
+      await _handleNetworkChanged();
+    }
+  }
+
+  /// Immediately pushes the current Android foreground keep-alive service state.
+  void syncKeepAliveState({bool force = true}) {
+    _syncAndroidKeepAlive(force: force);
+  }
+
+  void _syncAndroidKeepAlive({bool force = false}) {
+    if (!Platform.isAndroid) return;
+    final shouldRun = status.running &&
+        appState.device.syncEnabled &&
+        appState.device.androidBackgroundKeepAlive;
+
+    if (!shouldRun) {
+      if (!force && _lastKeepAliveSig == 'off') return;
+      _lastKeepAliveSig = 'off';
+      _lastKeepAlivePushAt = DateTime.now();
+      unawaited(
+        _netChannel.invokeMethod<void>('updateSyncKeepAlive', {
+          'enabled': false,
+          'title': 'AiO',
+          'text': '',
+          'transferring': false,
+        }).catchError((_) {}),
+      );
+      return;
+    }
+
+    final hasPublicDropTransfer =
+        status.dropItems.any((d) => d.state == 'transferring');
+    final hasPublicTransfer =
+        isDownloading || isUploading || hasPublicDropTransfer;
+    // Keep WakeLock/WifiLock active during silent Vault transfers too,
+    // while keeping notification text 100% neutral (never mentioning Vault).
+    final transferring =
+        hasPublicTransfer || isVaultDownloading || isVaultUploading;
+
+    final String text;
+    if (isDownloading) {
+      final pct = (downloadProgress * 100).round().clamp(0, 100);
+      text = pct > 0 ? '正在同步下载… $pct%' : '正在同步下载…';
+    } else if (isUploading) {
+      final pct = (uploadProgress * 100).round().clamp(0, 100);
+      text = pct > 0 ? '正在同步上传… $pct%' : '正在同步上传…';
+    } else if (hasPublicDropTransfer) {
+      text = '正在跨端传输文件…';
+    } else if (status.wsConnected) {
+      final peers = otherOnlineDevices;
+      text = peers > 0 ? '云同步已连接 · $peers 台设备在线' : '云同步已连接';
+    } else {
+      text = '云同步连接中…';
+    }
+
+    final sig = 'on|$transferring|$text';
+    if (!force && sig == _lastKeepAliveSig) return;
+
+    // Throttle rapidly changing progress-percentage notification updates to >=1.2s
+    // while letting discrete state changes (on/off, transferring, online/reconnecting) flush immediately.
+    final prevWasSameTransferState = _lastKeepAliveSig != null &&
+        _lastKeepAliveSig!.startsWith('on|$transferring|');
+    if (!force &&
+        hasPublicTransfer &&
+        prevWasSameTransferState &&
+        _lastKeepAlivePushAt != null &&
+        DateTime.now().difference(_lastKeepAlivePushAt!) <
+            const Duration(milliseconds: 1200)) {
+      return;
+    }
+
+    _lastKeepAliveSig = sig;
+    _lastKeepAlivePushAt = DateTime.now();
+    unawaited(
+      _netChannel.invokeMethod<void>('updateSyncKeepAlive', {
+        'enabled': true,
+        'title': 'AiO',
+        'text': text,
+        'transferring': transferring,
+      }).catchError((_) {}),
+    );
+  }
+
   /// Renames this device locally and pushes the updated name to the coordinator in-place.
   /// Passing an empty string restores automatic sequential naming (e.g. 电脑 1 / 手机 1 / 平板 1).
   Future<void> renameSelfDevice(String rawName) async {
@@ -451,7 +548,22 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       _handleAppResumed();
     } else if (state == AppLifecycleState.detached && status.running) {
       rust_sync.syncStop().catchError((_) => false);
+      _stopAndroidKeepAliveNow();
     }
+  }
+
+  void _stopAndroidKeepAliveNow() {
+    if (!Platform.isAndroid) return;
+    _lastKeepAliveSig = 'off';
+    _lastKeepAlivePushAt = DateTime.now();
+    unawaited(
+      _netChannel.invokeMethod<void>('updateSyncKeepAlive', {
+        'enabled': false,
+        'title': 'AiO',
+        'text': '',
+        'transferring': false,
+      }).catchError((_) {}),
+    );
   }
 
   Future<void> _handleAppResumed() async {
@@ -462,7 +574,8 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     if (status.running && desiredLimit != _lastMaxAutoPullBytes) {
       await _startEngine();
     } else if (status.running) {
-      if (Platform.isAndroid && bgDuration >= const Duration(seconds: 10)) {
+      if (Platform.isAndroid &&
+          (!status.wsConnected || bgDuration >= const Duration(seconds: 10))) {
         // Android Doze/background sleep frequently drops NAT & relay sockets silently;
         // reset HTTP/QUIC pools & refresh iroh relay immediately on resume.
         rust_sync.syncNetworkChanged();
@@ -472,6 +585,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       } else {
         triggerNow();
       }
+      _syncAndroidKeepAlive(force: true);
     } else {
       await _startEngine();
     }
@@ -606,6 +720,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
           familyKey: forgetConfig ? '' : appState.device.familyKey,
         ),
       );
+      _syncAndroidKeepAlive(force: true);
     } finally {
       _busy = false;
       notifyListeners();
@@ -778,6 +893,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     _boostStartupPolling();
+    _syncAndroidKeepAlive(force: true);
     notifyListeners();
   }
 
@@ -856,9 +972,12 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
       await appState.updateDevice(
         appState.device.copyWith(syncEnabled: false),
       );
+      _syncAndroidKeepAlive(force: true);
       if (!_disposed) notifyListeners();
       return;
     }
+
+    _syncAndroidKeepAlive();
 
     // Adaptive polling:
     // - 120ms during initial startup/reconnect burst so green ring & devices appear instantly
@@ -1109,6 +1228,7 @@ class SyncController extends ChangeNotifier with WidgetsBindingObserver {
   void dispose() {
     _disposed = true;
     if (Platform.isAndroid) {
+      _stopAndroidKeepAliveNow();
       _netChannel.setMethodCallHandler(null);
     } else if (Platform.isWindows) {
       WindowChrome.setNetworkChangedHandler(null);

@@ -54,7 +54,10 @@ class MainActivity : AudioServiceActivity() {
     companion object {
         private const val REQ_CAMERA_PERM = 9401
         private const val REQ_SCAN_QR = 9402
+        private const val REQ_NOTIF_PERM = 9403
         private const val VAULT_KS_ALIAS = "aio_vault_session_key_v1"
+        private const val PREFS_NAME = "aio_native_prefs"
+        private const val KEY_ASKED_NOTIF_PERM = "asked_notif_perm_v1"
     }
 
     private var volumeChannel: MethodChannel? = null
@@ -76,6 +79,10 @@ class MainActivity : AudioServiceActivity() {
     private var cachedPdfMtime: Long = 0L
     private var cachedPdfPfd: ParcelFileDescriptor? = null
     private var cachedPdfRenderer: PdfRenderer? = null
+    private var wantSyncKeepAlive: Boolean = false
+    private var lastKeepAliveTitle: String = "AiO"
+    private var lastKeepAliveText: String = "云同步已连接"
+    private var lastKeepAliveTransferring: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -309,8 +316,36 @@ class MainActivity : AudioServiceActivity() {
                         clearVaultSessionKey()
                         result.success(true)
                     }
+                    "setSecureFlag" -> {
+                        val enable = (call.arguments as? Boolean) == true
+                        mainHandler.post {
+                            if (enable) {
+                                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                            } else {
+                                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                            }
+                        }
+                        result.success(true)
+                    }
+                    "updateSyncKeepAlive" -> {
+                        @Suppress("UNCHECKED_CAST")
+                        val args = call.arguments as? Map<String, Any?>
+                        val enabled = (args?.get("enabled") as? Boolean) == true
+                        val title = (args?.get("title") as? String) ?: "AiO"
+                        val text = (args?.get("text") as? String) ?: "云同步已连接"
+                        val transferring = (args?.get("transferring") as? Boolean) == true
+                        mainHandler.post {
+                            applySyncKeepAlive(enabled, title, text, transferring)
+                        }
+                        result.success(true)
+                    }
                     else -> result.notImplemented()
                 }
+            }
+        }
+        SyncKeepAliveService.onSystemWake = {
+            mainHandler.post {
+                networkChannel?.invokeMethod("systemWake", null)
             }
         }
         registerNetworkWatcher()
@@ -1209,15 +1244,86 @@ class MainActivity : AudioServiceActivity() {
         } catch (_: Exception) {}
     }
 
+    private fun maybeRequestNotificationPermissionOnce() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_ASKED_NOTIF_PERM, false)) return
+        prefs.edit().putBoolean(KEY_ASKED_NOTIF_PERM, true).apply()
+        try {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                REQ_NOTIF_PERM
+            )
+        } catch (_: Exception) {}
+    }
+
+    private fun applySyncKeepAlive(
+        enabled: Boolean,
+        title: String,
+        text: String,
+        transferring: Boolean
+    ) {
+        wantSyncKeepAlive = enabled
+        lastKeepAliveTitle = title
+        lastKeepAliveText = text
+        lastKeepAliveTransferring = transferring
+
+        if (!enabled) {
+            try {
+                stopService(Intent(this, SyncKeepAliveService::class.java))
+            } catch (_: Exception) {}
+            return
+        }
+
+        maybeRequestNotificationPermissionOnce()
+
+        val intent = Intent(this, SyncKeepAliveService::class.java).apply {
+            action = SyncKeepAliveService.ACTION_UPDATE
+            putExtra(SyncKeepAliveService.EXTRA_TITLE, title)
+            putExtra(SyncKeepAliveService.EXTRA_TEXT, text)
+            putExtra(SyncKeepAliveService.EXTRA_TRANSFERRING, transferring)
+        }
+        try {
+            if (SyncKeepAliveService.isRunning) {
+                startService(intent)
+            } else {
+                ContextCompat.startForegroundService(this, intent)
+            }
+        } catch (_: Exception) {
+            // Android 12+ may defer FGS starts if invoked while already backgrounded;
+            // onResume() automatically retries as soon as AiO returns to foreground.
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         val granted = floatingLyrics?.hasPermission() == true
         lyricsChannel?.invokeMethod("onPermissionChanged", granted)
+        if (wantSyncKeepAlive && !SyncKeepAliveService.isRunning) {
+            applySyncKeepAlive(
+                true,
+                lastKeepAliveTitle,
+                lastKeepAliveText,
+                lastKeepAliveTransferring
+            )
+        }
     }
 
     override fun onDestroy() {
+        SyncKeepAliveService.onSystemWake = null
         if (isFinishing) {
             floatingLyrics?.destroy()
+            try {
+                stopService(Intent(this, SyncKeepAliveService::class.java))
+            } catch (_: Exception) {}
         }
         floatingLyrics = null
         lyricsChannel = null

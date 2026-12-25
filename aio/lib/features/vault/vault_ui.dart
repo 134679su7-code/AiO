@@ -133,6 +133,21 @@ class _VaultBannerState extends State<VaultBanner> {
     await VaultMoveFromPublicSheet.show(context, widget.appState);
   }
 
+  Future<void> _toggleAndroidPrivacyGuard() async {
+    if (_busy || !Platform.isAndroid) return;
+    final d = widget.appState.device;
+    final next = !d.vaultPrivacyGuard;
+    await widget.appState.updateDevice(d.copyWith(vaultPrivacyGuard: next));
+    if (!mounted) return;
+    setState(() {});
+    AioToast.show(
+      context,
+      next ? '已开启防窥保护（多任务隐身·防截屏）' : '已临时关闭防窥保护（允许系统截屏）',
+      icon: next ? Icons.verified_user_rounded : Icons.gpp_maybe_outlined,
+      duration: const Duration(milliseconds: 1900),
+    );
+  }
+
   Future<void> _lockNow() async {
     if (_busy) return;
     setState(() => _busy = true);
@@ -228,6 +243,30 @@ class _VaultBannerState extends State<VaultBanner> {
               label: Text(isCompact ? '移入' : '从书库移入',
                   style: const TextStyle(fontSize: 12.5)),
             ),
+            if (Platform.isAndroid) ...[
+              const SizedBox(width: 2),
+              IconButton(
+                tooltip: widget.appState.device.vaultPrivacyGuard
+                    ? '防窥保护已开启（点此临时关闭）'
+                    : '防窥保护已关闭（点此开启）',
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints(
+                  minWidth: 32,
+                  minHeight: 32,
+                ),
+                padding: EdgeInsets.zero,
+                onPressed: _busy ? null : _toggleAndroidPrivacyGuard,
+                icon: Icon(
+                  widget.appState.device.vaultPrivacyGuard
+                      ? Icons.verified_user_rounded
+                      : Icons.gpp_maybe_outlined,
+                  size: 18,
+                  color: widget.appState.device.vaultPrivacyGuard
+                      ? accent
+                      : scheme.onSurfaceVariant,
+                ),
+              ),
+            ],
             const SizedBox(width: 6),
             FilledButton.icon(
               style: FilledButton.styleFrom(

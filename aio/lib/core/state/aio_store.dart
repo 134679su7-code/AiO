@@ -269,6 +269,9 @@ class DeviceSettings {
   final String familyKey;
   final String irohSecretKeyHex;
   final int lastAppliedStateRevision;
+  // Android-only per-device privacy & background keep-alive preferences (never synced)
+  final bool vaultPrivacyGuard;
+  final bool androidBackgroundKeepAlive;
 
   const DeviceSettings({
     this.deviceId = '',
@@ -304,6 +307,8 @@ class DeviceSettings {
     this.familyKey = '',
     this.irohSecretKeyHex = '',
     this.lastAppliedStateRevision = 0,
+    this.vaultPrivacyGuard = true,
+    this.androidBackgroundKeepAlive = true,
   });
 
   static final RegExp _autoNamePattern = RegExp(r'^(电脑|手机|平板)\s*\d+$');
@@ -378,6 +383,8 @@ class DeviceSettings {
     String? familyKey,
     String? irohSecretKeyHex,
     int? lastAppliedStateRevision,
+    bool? vaultPrivacyGuard,
+    bool? androidBackgroundKeepAlive,
   }) {
     return DeviceSettings(
       deviceId: deviceId ?? this.deviceId,
@@ -419,6 +426,9 @@ class DeviceSettings {
       irohSecretKeyHex: irohSecretKeyHex ?? this.irohSecretKeyHex,
       lastAppliedStateRevision:
           lastAppliedStateRevision ?? this.lastAppliedStateRevision,
+      vaultPrivacyGuard: vaultPrivacyGuard ?? this.vaultPrivacyGuard,
+      androidBackgroundKeepAlive:
+          androidBackgroundKeepAlive ?? this.androidBackgroundKeepAlive,
     );
   }
 
@@ -456,6 +466,8 @@ class DeviceSettings {
         'familyKey': familyKey,
         'irohSecretKeyHex': irohSecretKeyHex,
         'lastAppliedStateRevision': lastAppliedStateRevision,
+        'vaultPrivacyGuard': vaultPrivacyGuard,
+        'androidBackgroundKeepAlive': androidBackgroundKeepAlive,
       };
 
   factory DeviceSettings.fromJson(Map<String, dynamic>? json) {
@@ -533,6 +545,9 @@ class DeviceSettings {
       irohSecretKeyHex: (json['irohSecretKeyHex'] as String?) ?? '',
       lastAppliedStateRevision:
           (json['lastAppliedStateRevision'] as num?)?.toInt() ?? 0,
+      vaultPrivacyGuard: (json['vaultPrivacyGuard'] as bool?) ?? true,
+      androidBackgroundKeepAlive:
+          (json['androidBackgroundKeepAlive'] as bool?) ?? true,
     );
   }
 }

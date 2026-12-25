@@ -473,6 +473,21 @@ class _SettingsTabState extends State<SettingsTab> {
                             await widget.sync.reloadIfRunning();
                           },
                         ),
+                        const Divider(),
+                        SwitchListTile(
+                          secondary: const Icon(Icons.cloud_done_outlined),
+                          title: const Text('后台常驻保活'),
+                          subtitle: const Text(
+                            '退后台时通过静默服务保持云端在线，随时接收同步与互传',
+                          ),
+                          value: d.androidBackgroundKeepAlive,
+                          onChanged: (v) async {
+                            await state.updateDevice(
+                              d.copyWith(androidBackgroundKeepAlive: v),
+                            );
+                            widget.sync.syncKeepAliveState(force: true);
+                          },
+                        ),
                       ],
                     ],
                   ),

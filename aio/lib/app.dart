@@ -6,6 +6,7 @@ import 'package:aio/core/layout/aio_shell.dart';
 import 'package:aio/core/state/aio_store.dart';
 import 'package:aio/core/theme/aio_theme.dart';
 import 'package:aio/core/theme/window_chrome.dart';
+import 'package:aio/core/widgets/aio_brand_icon.dart';
 import 'package:aio/core/widgets/windows_title_bar.dart';
 import 'package:aio/features/music/music_controller.dart';
 import 'package:aio/features/sync/sync_controller.dart';
@@ -33,19 +34,32 @@ class AioApp extends StatefulWidget {
   State<AioApp> createState() => _AioAppState();
 }
 
-class _AioAppState extends State<AioApp> {
+class _AioAppState extends State<AioApp> with WidgetsBindingObserver {
   late ThemeMode _themeMode;
   late String _customFont;
   late ThemeData _lightTheme;
   late ThemeData _darkTheme;
+  bool _androidPrivacyProtected = false;
+  bool _androidAppBackgrounded = false;
+
+  bool _computeAndroidPrivacyProtected() {
+    if (!Platform.isAndroid) return false;
+    final guardEnabled = widget.appState.device.vaultPrivacyGuard;
+    if (!guardEnabled) return false;
+    return widget.appState.isVaultUnlocked ||
+        widget.appState.hasPendingVaultSessionRestore;
+  }
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _themeMode = widget.appState.themeMode;
     _customFont = widget.appState.device.customFontFamily;
     _lightTheme = AioTheme.light(customFont: _customFont);
     _darkTheme = AioTheme.dark(customFont: _customFont);
+    _androidPrivacyProtected = _computeAndroidPrivacyProtected();
+    WindowChrome.setAndroidSecureFlag(_androidPrivacyProtected);
     widget.appState.addListener(_onAppStateChanged);
   }
 
@@ -61,16 +75,39 @@ class _AioAppState extends State<AioApp> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.appState.removeListener(_onAppStateChanged);
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!Platform.isAndroid) return;
+    final nextBg = state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused;
+    if (nextBg != _androidAppBackgrounded) {
+      setState(() {
+        _androidAppBackgrounded = nextBg;
+      });
+    }
   }
 
   void _onAppStateChanged() {
     final nextMode = widget.appState.themeMode;
     final nextFont = widget.appState.device.customFontFamily;
-    if (nextMode == _themeMode && nextFont == _customFont) return;
+    final nextPrivacy = _computeAndroidPrivacyProtected();
+    if (nextPrivacy != _androidPrivacyProtected) {
+      WindowChrome.setAndroidSecureFlag(nextPrivacy);
+    }
+    if (nextMode == _themeMode &&
+        nextFont == _customFont &&
+        nextPrivacy == _androidPrivacyProtected) {
+      return;
+    }
     setState(() {
       _themeMode = nextMode;
+      _androidPrivacyProtected = nextPrivacy;
       if (nextFont != _customFont) {
         _customFont = nextFont;
         _lightTheme = AioTheme.light(customFont: _customFont);
@@ -91,9 +128,27 @@ class _AioAppState extends State<AioApp> {
       builder: (context, child) {
         final content = child ?? const SizedBox.shrink();
         if (!Platform.isWindows) {
+          final showVeil = _androidPrivacyProtected && _androidAppBackgrounded;
+          final bg = Theme.of(context).scaffoldBackgroundColor;
           return ColoredBox(
-            color: Theme.of(context).scaffoldBackgroundColor,
-            child: content,
+            color: bg,
+            child: showVeil
+                ? Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      content,
+                      // Neutral background privacy veil (zero Vault hints; never auto-locks)
+                      Positioned.fill(
+                        child: ColoredBox(
+                          color: bg,
+                          child: const Center(
+                            child: AioBrandIcon(size: 56),
+                          ),
+                        ),
+                      ),
+                    ],
+                  )
+                : content,
           );
         }
         // Inject Windows' 32px integrated caption height as MediaQuery top safe inset

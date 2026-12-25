@@ -2572,7 +2572,7 @@ async fn run_ws_loop(
                     }
                     _ = shutdown_rx.changed() => { break; }
                 }
-                backoff_secs = (backoff_secs * 2).min(30);
+                backoff_secs = (backoff_secs * 2).min(15);
                 continue;
             }
         }
@@ -2611,9 +2611,15 @@ async fn run_ws_loop(
                 session.drop_notify.notify_one();
 
                 let (mut writer, mut reader) = ws_stream.split();
-                let mut ping_interval = tokio::time::interval(Duration::from_secs(15));
+                let mut ping_interval = tokio::time::interval_at(
+                    tokio::time::Instant::now() + Duration::from_secs(15),
+                    Duration::from_secs(15),
+                );
                 ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                let mut last_pong_at = Instant::now();
+                // Track when the first unanswered ping was actually sent rather than elapsed
+                // wall-clock since last pong, so a brief OS background pause never kills a
+                // still-healthy socket before even sending a probe ping.
+                let mut awaiting_pong_since: Option<Instant> = None;
 
                 loop {
                     tokio::select! {
@@ -2622,14 +2628,17 @@ async fn run_ws_loop(
                             return;
                         }
                         _ = ping_interval.tick() => {
-                            if last_pong_at.elapsed() > Duration::from_secs(38) {
-                                // Half-open zombie socket (common after silent VPN/NAT route drops)
+                            if awaiting_pong_since
+                                .is_some_and(|sent| sent.elapsed() >= Duration::from_secs(18))
+                            {
+                                // Half-open zombie socket (no reply to an actual ping for >=18s)
                                 let _ = writer.close().await;
                                 break;
                             }
                             if writer.send(WsMessage::Text("ping".into())).await.is_err() {
                                 break;
                             }
+                            awaiting_pong_since.get_or_insert_with(Instant::now);
                         }
                         _ = session.reconnect_notify.notified() => {
                             // OS network or VPN hot-toggle detected: cleanly reset socket immediately
@@ -2640,7 +2649,7 @@ async fn run_ws_loop(
                         incoming = reader.next() => {
                             match incoming {
                                 Some(Ok(WsMessage::Text(txt))) => {
-                                    last_pong_at = Instant::now();
+                                    awaiting_pong_since = None;
                                     if txt.as_str() == "pong" {
                                         continue;
                                     }
@@ -2668,7 +2677,7 @@ async fn run_ws_loop(
                                     }
                                 }
                                 Some(Ok(WsMessage::Pong(_))) => {
-                                    last_pong_at = Instant::now();
+                                    awaiting_pong_since = None;
                                 }
                                 Some(Ok(WsMessage::Close(_))) | None => break,
                                 Some(Err(_)) => break,
@@ -2713,7 +2722,7 @@ async fn run_ws_loop(
             }
             _ = shutdown_rx.changed() => { break; }
         }
-        backoff_secs = (backoff_secs * 2).min(30);
+        backoff_secs = (backoff_secs * 2).min(15);
     }
 }
 
