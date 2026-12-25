@@ -506,8 +506,8 @@ Future<void> showShelfBundlePopover<T>({
       opaque: false,
       barrierDismissible: true,
       barrierColor: Colors.transparent,
-      transitionDuration: const Duration(milliseconds: 260),
-      reverseTransitionDuration: const Duration(milliseconds: 200),
+      transitionDuration: const Duration(milliseconds: 220),
+      reverseTransitionDuration: const Duration(milliseconds: 180),
       pageBuilder: (routeCtx, animation, secondaryAnimation) {
         return _ShelfBundlePopoverRoute<T>(
           animation: animation,
@@ -565,6 +565,42 @@ class _ShelfBundlePopoverRoute<T> extends StatefulWidget {
 class _ShelfBundlePopoverRouteState<T>
     extends State<_ShelfBundlePopoverRoute<T>> {
   bool _closing = false;
+  bool _animationSettled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // Always start deferred: on frame #0 Flutter's HeroController mounts ModalRoute
+    // offstage with kAlwaysCompleteAnimation before the real entrance transition begins.
+    widget.animation.addStatusListener(_onAnimStatus);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncSettledState();
+  }
+
+  @override
+  void dispose() {
+    widget.animation.removeStatusListener(_onAnimStatus);
+    super.dispose();
+  }
+
+  void _syncSettledState() {
+    if (_animationSettled || !mounted) return;
+    final route = ModalRoute.of(context);
+    final isOffstage = route?.offstage ?? false;
+    if (!isOffstage && widget.animation.status == AnimationStatus.completed) {
+      setState(() => _animationSettled = true);
+    }
+  }
+
+  void _onAnimStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed && !_animationSettled && mounted) {
+      _syncSettledState();
+    }
+  }
 
   void _close() {
     if (_closing || !mounted) return;
@@ -579,24 +615,25 @@ class _ShelfBundlePopoverRouteState<T>
     return 2;
   }
 
-  /// Estimates the popover height from item count so we can anchor it directly
-  /// around the tapped card and compute the exact morph translation from [sourceRect].
+  /// Computes exact popover height from member count so the card can use a fixed
+  /// height without `GridView(shrinkWrap: true)` — keeping true lazy viewport
+  /// virtualization even when a bundle holds 30–100+ items.
   double _estimatePopoverHeight({
     required double popoverWidth,
     required double maxHeight,
     required int memberCount,
     required bool hasDescription,
   }) {
-    final headerH = hasDescription ? 74.0 : 60.0;
+    final headerH = hasDescription ? 74.0 : 62.0;
     if (memberCount <= 0) {
-      return math.min(maxHeight, headerH + 170.0);
+      return math.min(maxHeight, headerH + 178.0);
     }
     final innerW = math.max(160.0, popoverWidth - 32.0);
     final cols = _popoverColumns(innerW);
     final rows = (memberCount + cols - 1) ~/ cols;
     final tileW = (innerW - (cols - 1) * 11.0) / cols;
     final tileH = tileW / 0.61;
-    final gridH = 32.0 + rows * tileH + math.max(0, rows - 1) * 13.0;
+    final gridH = 38.0 + rows * tileH + math.max(0, rows - 1) * 13.0;
     return math.min(maxHeight, headerH + gridH);
   }
 
@@ -693,14 +730,18 @@ class _ShelfBundlePopoverRouteState<T>
                   ? (src.width / popoverWidth).clamp(0.24, 0.55)
                   : 0.90;
 
-              final popoverCard = ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxWidth: popoverWidth,
-                  minWidth: popoverWidth,
-                  maxHeight: maxHeight,
-                ),
-                child: DecoratedBox(
-                  key: ValueKey('bundle_popover_${bundle.id}'),
+              final popoverCard = RepaintBoundary(
+                child: SizedBox(
+                  width: popoverWidth,
+                  height: sortedMembers.isEmpty ? null : estHeight,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: popoverWidth,
+                      minWidth: popoverWidth,
+                      maxHeight: maxHeight,
+                    ),
+                    child: DecoratedBox(
+                      key: ValueKey('bundle_popover_${bundle.id}'),
                   decoration: BoxDecoration(
                     color: scheme.surfaceContainer.withValues(
                       alpha: isDark ? 0.92 : 0.96,
@@ -952,38 +993,44 @@ class _ShelfBundlePopoverRouteState<T>
                             ),
                           )
                         else
-                          Flexible(
-                            child: LayoutBuilder(
-                              builder: (ctx, box) {
-                                final cols = _popoverColumns(box.maxWidth);
-                                return GridView.builder(
-                                  shrinkWrap: true,
-                                  padding: const EdgeInsets.fromLTRB(
-                                    16,
-                                    14,
-                                    16,
-                                    18,
-                                  ),
-                                  gridDelegate:
-                                      SliverGridDelegateWithFixedCrossAxisCount(
-                                    crossAxisCount: cols,
-                                    mainAxisSpacing: 13,
-                                    crossAxisSpacing: 11,
-                                    childAspectRatio: 0.61,
-                                  ),
-                                  itemCount: sortedMembers.length,
-                                  itemBuilder: (itemCtx, idx) =>
-                                      widget.compactItemBuilder(
-                                    itemCtx,
-                                    sortedMembers[idx],
-                                  ),
-                                );
-                              },
+                          Expanded(
+                            child: AsyncCoverDeferScope(
+                              deferColdLoads: !_animationSettled,
+                              child: LayoutBuilder(
+                                builder: (ctx, box) {
+                                  final cols = _popoverColumns(box.maxWidth);
+                                  return GridView.builder(
+                                    // True lazy virtualization (NO shrinkWrap!) so 26–100+ items
+                                    // only instantiate visible viewport cards instead of all at once.
+                                    padding: const EdgeInsets.fromLTRB(
+                                      16,
+                                      14,
+                                      16,
+                                      18,
+                                    ),
+                                    gridDelegate:
+                                        SliverGridDelegateWithFixedCrossAxisCount(
+                                      crossAxisCount: cols,
+                                      mainAxisSpacing: 13,
+                                      crossAxisSpacing: 11,
+                                      childAspectRatio: 0.61,
+                                    ),
+                                    itemCount: sortedMembers.length,
+                                    itemBuilder: (itemCtx, idx) =>
+                                        widget.compactItemBuilder(
+                                      itemCtx,
+                                      sortedMembers[idx],
+                                    ),
+                                  );
+                                },
+                              ),
                             ),
                           ),
                       ],
                     ),
                   ),
+                ),
+                ),
                 ),
               );
 
@@ -991,45 +1038,54 @@ class _ShelfBundlePopoverRouteState<T>
                 animation: curved,
                 builder: (context, child) {
                   final t = curved.value.clamp(0.0, 1.0);
-                  final sigma = 16.0 * t;
+                  final sigma = 9.0 * t;
                   final scale = startScale + (1.0 - startScale) * t;
                   final dx = startOffset.dx * (1.0 - t);
                   final dy = startOffset.dy * (1.0 - t);
                   final cardOpacity = (t / 0.35).clamp(0.0, 1.0);
+                  final scrim = ColoredBox(
+                    color: Colors.black.withValues(
+                      alpha: (isDark ? 0.46 : 0.26) * t,
+                    ),
+                  );
+                  final cardWidget = cardOpacity >= 0.999
+                      ? child!
+                      : Opacity(opacity: cardOpacity, child: child);
+                  final morphedCard = (t >= 0.999)
+                      ? cardWidget
+                      : Transform.translate(
+                          offset: Offset(dx, dy),
+                          child: Transform.scale(
+                            scale: scale,
+                            alignment: Alignment.center,
+                            child: cardWidget,
+                          ),
+                        );
                   return Stack(
                     children: [
-                      // Blurred full-screen dismissible backdrop
+                      // Blurred full-screen dismissible backdrop (lightweight sigma<=9, no extra Opacity saveLayer)
                       Positioned.fill(
                         child: GestureDetector(
                           key: const ValueKey('bundle_popover_backdrop'),
                           behavior: HitTestBehavior.opaque,
                           onTap: _close,
-                          child: BackdropFilter(
-                            filter:
-                                ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
-                            child: Container(
-                              color: Colors.black.withValues(
-                                alpha: (isDark ? 0.46 : 0.26) * t,
-                              ),
-                            ),
-                          ),
+                          child: sigma > 0.05
+                              ? BackdropFilter(
+                                  filter: ImageFilter.blur(
+                                    sigmaX: sigma,
+                                    sigmaY: sigma,
+                                    tileMode: TileMode.clamp,
+                                  ),
+                                  child: scrim,
+                                )
+                              : scrim,
                         ),
                       ),
                       // Floating window morphing out from the tapped card's exact position
                       Positioned(
                         left: targetLeft,
                         top: targetTop,
-                        child: Opacity(
-                          opacity: cardOpacity,
-                          child: Transform.translate(
-                            offset: Offset(dx, dy),
-                            child: Transform.scale(
-                              scale: scale,
-                              alignment: Alignment.center,
-                              child: child,
-                            ),
-                          ),
-                        ),
+                        child: morphedCard,
                       ),
                     ],
                   );

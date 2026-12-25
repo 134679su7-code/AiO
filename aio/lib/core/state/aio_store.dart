@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
@@ -995,9 +996,29 @@ class AioAppState extends ChangeNotifier {
   List<String> get recentTrackIds =>
       isVaultUnlocked ? _vaultRecentTrackIds : _pubRecentTrackIds;
 
-  // Bounded LRU in-memory cache + persistent disk cache for thumbnails
+  // Bounded byte-budget True LRU in-memory cache + persistent disk cache for covers.
+  // Keeps 100% original cover bytes (zero quality loss) while strictly capping RAM
+  // (32 MB Android / 64 MB Windows) and throttling concurrent cold cover extractions.
   final LinkedHashMap<String, Uint8List?> _coverCache = LinkedHashMap();
-  static const int _maxCoverCache = 260;
+  int _coverCacheBytes = 0;
+  static const int _maxCoverCacheEntries = 220;
+  int _maxCoverCacheBytes = Platform.isWindows ? (64 << 20) : (32 << 20);
+  final Map<String, Future<Uint8List?>> _inflightCovers = {};
+  static const int _maxConcurrentCoverLoads = 4;
+  int _activeCoverLoads = 0;
+  final Queue<Completer<void>> _coverLoadWaiters = Queue<Completer<void>>();
+
+  @visibleForTesting
+  int get coverCacheBytesForTest => _coverCacheBytes;
+
+  @visibleForTesting
+  int get coverCacheLengthForTest => _coverCache.length;
+
+  @visibleForTesting
+  void setCoverCacheByteBudgetForTest(int maxBytes) {
+    _maxCoverCacheBytes = maxBytes;
+    _evictCoverCacheToBudget();
+  }
 
   File? _stateFile;
   File? _indexCacheFile;
@@ -1597,8 +1618,8 @@ class AioAppState extends ChangeNotifier {
     lastDrainedVaultInboxCount = 0;
     vaultLibrary = null;
     _clearVaultMemoryState();
-    _coverCache.removeWhere(
-      (k, _) => k.contains('vnvl_') || k.contains('vcms_') || k.contains('vtrk_'),
+    _removeCoversWhere(
+      (k) => k.contains('vnvl_') || k.contains('vcms_') || k.contains('vtrk_'),
     );
     NovelSessionCache.instance.clearVaultEntries();
     NativePdfService.instance.clearVaultCaches();
@@ -1618,8 +1639,8 @@ class AioAppState extends ChangeNotifier {
     isVaultUnlocked = false;
     vaultLibrary = null;
     _clearVaultMemoryState();
-    _coverCache.removeWhere(
-      (k, _) => k.contains('vnvl_') || k.contains('vcms_') || k.contains('vtrk_'),
+    _removeCoversWhere(
+      (k) => k.contains('vnvl_') || k.contains('vcms_') || k.contains('vtrk_'),
     );
     NovelSessionCache.instance.clearVaultEntries();
     NativePdfService.instance.clearVaultCaches();
@@ -1672,7 +1693,7 @@ class AioAppState extends ChangeNotifier {
       itemId: itemId,
     );
     if (ok) {
-      _coverCache.removeWhere((k, _) => k.contains(itemId));
+      _removeCoversWhere((k) => k.contains(itemId));
       if (category == 'novel') {
         _vaultNovelExtraGroups.remove(itemId);
         _vaultNovelExtraProgress.remove(itemId);
@@ -1724,7 +1745,7 @@ class AioAppState extends ChangeNotifier {
       removeFromVault: removeFromVault,
     );
     if (removeFromVault) {
-      _coverCache.removeWhere((k, _) => k.contains(itemId));
+      _removeCoversWhere((k) => k.contains(itemId));
     }
     await refreshVaultLibrary();
     await scanLibrary(silent: true);
@@ -2610,7 +2631,7 @@ class AioAppState extends ChangeNotifier {
       await lockVault();
     }
     device = device.copyWith(libraryRootPath: storable);
-    _coverCache.clear();
+    clearCoverMemoryCache();
     library = null;
     notifyListeners();
     await _saveToDisk();
@@ -2701,17 +2722,49 @@ class AioAppState extends ChangeNotifier {
 
   // --- Cover Memory + Disk Cache Helpers ---
 
-  Uint8List? peekCover(String key) => _coverCache[key];
+  Uint8List? peekCover(String key) {
+    if (!_coverCache.containsKey(key)) return null;
+    final val = _coverCache.remove(key);
+    _coverCache[key] = val;
+    return val;
+  }
 
   void clearCoverMemoryCache() {
     _coverCache.clear();
+    _coverCacheBytes = 0;
+  }
+
+  void _removeCoversWhere(bool Function(String key) test) {
+    final toRemove = <String>[
+      for (final k in _coverCache.keys)
+        if (test(k)) k,
+    ];
+    for (final k in toRemove) {
+      final old = _coverCache.remove(k);
+      if (old != null) {
+        _coverCacheBytes = (_coverCacheBytes - old.lengthInBytes).clamp(0, 1 << 30);
+      }
+    }
+  }
+
+  void _evictCoverCacheToBudget() {
+    while (_coverCache.isNotEmpty &&
+        (_coverCache.length > _maxCoverCacheEntries ||
+            _coverCacheBytes > _maxCoverCacheBytes)) {
+      final oldestKey = _coverCache.keys.first;
+      final removed = _coverCache.remove(oldestKey);
+      if (removed != null) {
+        _coverCacheBytes =
+            (_coverCacheBytes - removed.lengthInBytes).clamp(0, 1 << 30);
+      }
+    }
   }
 
   /// Evicts both in-memory and disk thumbnail cache entries matching [prefix]
   /// (e.g. `cms_<id>_`, `nvl_<id>_`, `trk_<id>_`, `art_<id>_`) after a cover/metadata edit.
   Future<void> invalidateCoverCachePrefix(String prefix) async {
     final safePrefix = prefix.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
-    _coverCache.removeWhere((k, _) => k.startsWith(prefix));
+    _removeCoversWhere((k) => k.startsWith(prefix));
     final dir = _thumbsDir;
     if (dir != null && await dir.exists()) {
       try {
@@ -2901,47 +2954,113 @@ class AioAppState extends ChangeNotifier {
   }
 
   void _putCover(String key, Uint8List? bytes) {
-    _coverCache.remove(key);
+    final existing = _coverCache.remove(key);
+    if (existing != null) {
+      _coverCacheBytes =
+          (_coverCacheBytes - existing.lengthInBytes).clamp(0, 1 << 30);
+    }
+    // Guard against a single huge raw cover (e.g. >1/3 of budget, such as an
+    // uncompressed 15MB AVIF BMP) evicting dozens of normal cached covers.
+    if (bytes != null && bytes.lengthInBytes > (_maxCoverCacheBytes ~/ 3)) {
+      return;
+    }
     _coverCache[key] = bytes;
-    while (_coverCache.length > _maxCoverCache) {
-      _coverCache.remove(_coverCache.keys.first);
+    if (bytes != null) {
+      _coverCacheBytes += bytes.lengthInBytes;
+    }
+    _evictCoverCacheToBudget();
+  }
+
+  Future<void> _acquireCoverLoadSlot() {
+    if (_activeCoverLoads < _maxConcurrentCoverLoads) {
+      _activeCoverLoads++;
+      return Future<void>.value();
+    }
+    final c = Completer<void>();
+    _coverLoadWaiters.addLast(c);
+    return c.future;
+  }
+
+  void _releaseCoverLoadSlot() {
+    if (_coverLoadWaiters.isNotEmpty) {
+      final next = _coverLoadWaiters.removeFirst();
+      if (!next.isCompleted) {
+        next.complete();
+      }
+      return;
+    }
+    if (_activeCoverLoads > 0) {
+      _activeCoverLoads--;
     }
   }
+
+  @visibleForTesting
+  Future<Uint8List?> loadCoverCachedForTest(
+    String key,
+    Future<Uint8List?> Function() extractor,
+  ) =>
+      _loadCoverCached(key, extractor);
 
   Future<Uint8List?> _loadCoverCached(
     String key,
     Future<Uint8List?> Function() extractor,
-  ) async {
-    if (_coverCache.containsKey(key)) return _coverCache[key];
+  ) {
+    if (_coverCache.containsKey(key)) {
+      // Promote to most-recently-used without touching the concurrency queue.
+      final hit = _coverCache.remove(key);
+      _coverCache[key] = hit;
+      return Future<Uint8List?>.value(hit);
+    }
+    final existing = _inflightCovers[key];
+    if (existing != null) return existing;
 
-    // NEVER write decrypted Vault thumbnails to plaintext disk cache!
-    final ramOnly = isVaultUnlocked ||
-        key.contains('vnvl_') ||
-        key.contains('vcms_') ||
-        key.contains('vtrk_');
-
-    final diskFile = ramOnly ? null : _diskThumbFile(key);
-    if (diskFile != null && await diskFile.exists()) {
+    final future = () async {
+      await _acquireCoverLoadSlot();
       try {
-        final bytes = await diskFile.readAsBytes();
-        if (bytes.isNotEmpty) {
-          _putCover(key, bytes);
-          return bytes;
+        if (_coverCache.containsKey(key)) {
+          final hit = _coverCache.remove(key);
+          _coverCache[key] = hit;
+          return hit;
         }
-      } catch (_) {}
-    }
 
-    try {
-      final bytes = await extractor();
-      _putCover(key, bytes);
-      if (bytes != null && bytes.isNotEmpty && diskFile != null) {
-        diskFile.writeAsBytes(bytes, flush: false).catchError((_) => diskFile);
+        // NEVER write decrypted Vault thumbnails to plaintext disk cache!
+        final ramOnly = isVaultUnlocked ||
+            key.contains('vnvl_') ||
+            key.contains('vcms_') ||
+            key.contains('vtrk_');
+
+        final diskFile = ramOnly ? null : _diskThumbFile(key);
+        if (diskFile != null && await diskFile.exists()) {
+          try {
+            final bytes = await diskFile.readAsBytes();
+            if (bytes.isNotEmpty) {
+              _putCover(key, bytes);
+              return bytes;
+            }
+          } catch (_) {}
+        }
+
+        try {
+          final bytes = await extractor();
+          _putCover(key, bytes);
+          if (bytes != null && bytes.isNotEmpty && diskFile != null) {
+            diskFile
+                .writeAsBytes(bytes, flush: false)
+                .catchError((_) => diskFile);
+          }
+          return bytes;
+        } catch (_) {
+          _putCover(key, null);
+          return null;
+        }
+      } finally {
+        _releaseCoverLoadSlot();
+        _inflightCovers.remove(key);
       }
-      return bytes;
-    } catch (_) {
-      _putCover(key, null);
-      return null;
-    }
+    }();
+
+    _inflightCovers[key] = future;
+    return future;
   }
 
   Future<Uint8List?> loadTrackCover(MusicTrack track) {
